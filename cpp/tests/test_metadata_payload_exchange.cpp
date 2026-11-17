@@ -7,7 +7,10 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <stdexcept>
+#include <tuple>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -19,11 +22,15 @@
 #include <rmm/resource_ref.hpp>
 
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/factory.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
+#include <rapidsmpf/communicator/single.hpp>
+#include <rapidsmpf/config.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
 #include <rapidsmpf/memory/reservation_events.hpp>
+#include <rapidsmpf/progress_thread.hpp>
 #include <rapidsmpf/statistics.hpp>
 
 #include "environment.hpp"
@@ -203,6 +210,57 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
     std::shared_ptr<Communicator> exchange_comm;
     std::unique_ptr<TagMetadataPayloadExchange> comm_interface;
 };
+
+namespace {
+/// `default_allocate_buffer()` as an `AllocateBufferFn` (it has an extra, defaulted
+/// parameter, so it does not convert to one directly).
+std::unique_ptr<Buffer> allocate_with_default(
+    BufferResource* br, std::size_t size, AllocationMode mode
+) {
+    return default_allocate_buffer(br, size, mode);
+}
+}  // namespace
+
+// With default options, the factory creates a `TagMetadataPayloadExchange`.
+TEST_F(MetadataPayloadExchangeTest, FactoryDefaultsToTagExchange) {
+    auto exchange = make_metadata_payload_exchange(
+        GlobalEnvironment->comm_,
+        OpID{43},
+        {},
+        allocate_with_default,
+        std::chrono::hours{1},
+        br.get(),
+        config::Options{}
+    );
+    EXPECT_NE(dynamic_cast<TagMetadataPayloadExchange*>(exchange.get()), nullptr);
+    exchange->finish();
+    EXPECT_TRUE(exchange->is_idle());
+}
+
+// The overload without options, used by the shuffler and the collectives, reads
+// `comm->options()` (here empty: `Single` keeps no options) and requires a communicator.
+TEST_F(MetadataPayloadExchangeTest, FactoryReadsCommunicatorOptions) {
+    auto const single = std::make_shared<Single>(
+        std::make_shared<ProgressThread>(), Logger::from_options(config::Options{})
+    );
+    auto exchange = make_metadata_payload_exchange(
+        single, OpID{47}, {}, allocate_with_default, std::chrono::hours{1}, br.get()
+    );
+    EXPECT_NE(dynamic_cast<TagMetadataPayloadExchange*>(exchange.get()), nullptr);
+    exchange->finish();
+    EXPECT_TRUE(exchange->is_idle());
+    EXPECT_THROW(
+        std::ignore = make_metadata_payload_exchange(
+            nullptr,
+            OpID{47},
+            {},
+            allocate_with_default,
+            std::chrono::hours{1},
+            br.get()
+        ),
+        std::invalid_argument
+    );
+}
 
 TEST_F(MetadataPayloadExchangeTest, InitialState) {
     // Communication interface should start in idle state

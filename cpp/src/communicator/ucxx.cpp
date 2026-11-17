@@ -1243,6 +1243,10 @@ std::shared_ptr<Logger> const& UCXX::logger() {
     return shared_resources_->logger;
 }
 
+config::Options UCXX::options() const {
+    return shared_resources_->options;
+}
+
 [[nodiscard]] Rank UCXX::rank() const {
     return shared_resources_->rank();
 }

@@ -6,12 +6,19 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
+#include <unordered_map>
 
 #include <gtest/gtest.h>
+#include <mpi.h>
 #include <ucp/api/ucp.h>
 #include <ucxx/context.h>
 
+#include <rapidsmpf/communicator/logger.hpp>
 #include <rapidsmpf/communicator/ucxx.hpp>
+#include <rapidsmpf/communicator/ucxx_utils.hpp>
+#include <rapidsmpf/config.hpp>
+#include <rapidsmpf/progress_thread.hpp>
 
 #include "communicator/ucxx_internal.hpp"
 
@@ -73,6 +80,25 @@ TEST(UCXXLifetimeTest, ReleasesWorkerAndContextWhenCommunicatorIsDestroyed) {
     EXPECT_TRUE(weak_resources.expired());
     EXPECT_TRUE(weak_worker.expired());
     EXPECT_TRUE(weak_context.expired());
+}
+
+// The communicator returns the options it was created with, as a shared handle: a value
+// inserted through it is visible in the creation options. Uses its own communicator and
+// options, so that the environment's shared options are not modified.
+TEST(UCXXOptions, ReturnsCreationOptions) {
+    rapidsmpf::config::Options options{
+        std::unordered_map<std::string, std::string>{{"test_ucxx_options_probe", "1"}}
+    };
+    auto comm = rapidsmpf::ucxx::init_using_mpi(
+        MPI_COMM_WORLD,
+        options,
+        std::make_shared<rapidsmpf::ProgressThread>(),
+        rapidsmpf::Logger::from_options(options)
+    );
+    EXPECT_EQ(comm->options().get_strings().at("test_ucxx_options_probe"), "1");
+    auto handle = comm->options();
+    ASSERT_TRUE(handle.insert_if_absent("test_ucxx_options_inserted", "2"));
+    EXPECT_EQ(options.get_strings().at("test_ucxx_options_inserted"), "2");
 }
 
 }  // namespace

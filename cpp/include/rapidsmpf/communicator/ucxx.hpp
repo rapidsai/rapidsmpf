@@ -319,6 +319,13 @@ class UCXX final : public Communicator {
     [[nodiscard]] std::shared_ptr<Logger> const& logger() override;
 
     /**
+     * @copydoc Communicator::options
+     *
+     * Returns the options this communicator was created with.
+     */
+    [[nodiscard]] config::Options options() const override;
+
+    /**
      * @copydoc Communicator::progress_thread
      */
     [[nodiscard]] std::shared_ptr<ProgressThread> const&

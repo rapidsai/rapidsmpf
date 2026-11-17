@@ -16,6 +16,7 @@
 
 #include <rapidsmpf/coll/allgather.hpp>
 #include <rapidsmpf/communicator/communicator.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/factory.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
@@ -164,7 +165,7 @@ AllGather::AllGather(
         peers.insert((comm_->rank() + comm_->nranks() - 1) % comm_->nranks());
     }
     // Received chunks are forwarded, so forced receives are not moved to disk.
-    exchange_ = std::make_unique<communicator::TagMetadataPayloadExchange>(
+    exchange_ = communicator::make_metadata_payload_exchange(
         comm_,
         op_id,
         std::vector<Rank>(peers.begin(), peers.end()),
