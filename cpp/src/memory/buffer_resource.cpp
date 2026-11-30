@@ -503,7 +503,7 @@ std::unique_ptr<Buffer> BufferResource::move(
 }
 
 std::unique_ptr<Buffer> BufferResource::ensure_memory_type(
-    std::unique_ptr<Buffer> buffer,
+    std::unique_ptr<Buffer>&& buffer,
     std::span<MemoryType const> accepted,
     ReservationContext reservation_context
 ) {
@@ -516,7 +516,7 @@ std::unique_ptr<Buffer> BufferResource::ensure_memory_type(
         std::invalid_argument
     );
     if (contains(accepted, buffer->mem_type())) {
-        return buffer;
+        return std::move(buffer);
     }
     auto res =
         try_reserve(buffer->size, accepted | std::views::reverse, reservation_context);

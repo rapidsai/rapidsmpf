@@ -382,12 +382,15 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
                 packed_data.data->size, spill_targets, reservation_context_
             );
             auto chunk = create_chunk(pid, std::move(packed_data));
-            // Spill the new chunk before inserting. If no target has room, the chunk
-            // is left on the device.
+            // Spill the new chunk before inserting. This is opportunistic: if no target
+            // has room or the move fails, insert the intact chunk on the device.
             if (reservation) {
-                chunk.set_data_buffer(
-                    br_->move(chunk.release_data_buffer(), *reservation)
-                );
+                auto data = chunk.release_data_buffer();
+                try {
+                    data = br_->move(std::move(data), *reservation);
+                } catch (...) {
+                }
+                chunk.set_data_buffer(std::move(data));
             }
             insert(std::move(chunk));
         } else {
@@ -395,8 +398,13 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
         }
     }
 
-    // Spill if current available device memory is still negative.
-    br_->spill_manager().spill_to_make_headroom(0);
+    // Spill if current available device memory is still negative. All chunks have been
+    // inserted at this point, so this is best effort: propagating an error would make a
+    // caller retry and insert them twice.
+    try {
+        std::ignore = br_->spill_manager().spill_to_make_headroom(0);
+    } catch (...) {
+    }
 }
 
 void Shuffler::insert_finished() {

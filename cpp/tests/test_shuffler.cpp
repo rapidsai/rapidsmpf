@@ -933,6 +933,37 @@ TEST(Shuffler, InsertsDiskBackedData) {
     }
 }
 
+TEST(Shuffler, FailedOpportunisticSpillStillInsertsTheChunk) {
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    constexpr std::size_t n_elements = 1024;
+    auto br = create_br();
+    auto comm = GlobalEnvironment->split_comm();
+    ASSERT_EQ(comm->nranks(), 1);
+    rapidsmpf::shuffler::Shuffler shuffler(comm, /* op_id = */ 0, 1, br.get());
+
+    std::unordered_map<rapidsmpf::shuffler::PartID, rapidsmpf::PackedData> input;
+    auto [it, inserted] =
+        input.emplace(0, generate_packed_data(n_elements, 7, stream, *br));
+    ASSERT_TRUE(inserted);
+    auto const* const source = it->second.data.get();
+
+    // Force the opportunistic DEVICE -> HOST move, then make its copy throw. The
+    // trailing spill after insertion encounters the same locked buffer and throws too.
+    stream.sync();
+    std::ignore = it->second.data->exclusive_data_access();
+    br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, -(1LL << 40));
+    EXPECT_NO_THROW(shuffler.insert(std::move(input)));
+    br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, 1LL << 40);
+
+    auto extracted = shuffler.extract(0);
+    ASSERT_EQ(extracted.size(), 1);
+    ASSERT_EQ(extracted[0].data.get(), source);
+    EXPECT_EQ(extracted[0].data->mem_type(), rapidsmpf::MemoryType::DEVICE);
+    extracted[0].data->unlock();
+    validate_packed_data(std::move(extracted[0]), n_elements, 7, stream, *br);
+    shuffler.insert_finished();
+}
+
 TEST(Shuffler, SpillOnInsertAndExtraction) {
     rapidsmpf::shuffler::PartID const total_num_partitions = 2;
     auto stream = cuda::stream_ref{cudaStreamLegacy};

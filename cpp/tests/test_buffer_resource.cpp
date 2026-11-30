@@ -5,6 +5,7 @@
 
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -520,6 +521,30 @@ TEST(BufferResource, EnsureMemoryTypeRejectsInvalidArguments) {
             br->ensure_memory_type(std::move(data), std::span<MemoryType const>{}),
         std::invalid_argument
     );
+}
+
+TEST(BufferResource, EnsureMemoryTypeKeepsSourceIfMoveFails) {
+    auto br = create_br();
+    auto stream = br->stream_pool()->get_stream();
+    constexpr std::size_t n_elements = 1024;
+    auto packed = generate_packed_data(n_elements, 7, stream, *br);
+    auto& data = packed.data;
+    auto const* const source = data.get();
+
+    // Locking the source makes the copy to HOST fail after its allocation succeeds.
+    stream.sync();
+    std::ignore = data->exclusive_data_access();
+    constexpr std::array accepted{MemoryType::HOST};
+    EXPECT_THROW(
+        std::ignore = br->ensure_memory_type(std::move(data), accepted), std::logic_error
+    );
+
+    // `ensure_memory_type()` still refers to the caller's unique_ptr, so it can preserve
+    // the source just like the underlying `move()`.
+    ASSERT_EQ(data.get(), source);
+    EXPECT_EQ(data->mem_type(), MemoryType::DEVICE);
+    data->unlock();
+    validate_packed_data(std::move(packed), n_elements, 7, stream, *br);
 }
 
 TEST(BufferResource, EnsureMemoryTypeTriesInReverseOrder) {

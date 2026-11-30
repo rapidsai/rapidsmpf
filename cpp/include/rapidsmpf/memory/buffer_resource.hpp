@@ -698,7 +698,8 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * @param buffer Buffer to move. Only consumed on success: if the move throws, e.g.
      * because the allocation in the target memory type or the copy fails, @p buffer and
      * @p reservation are left unchanged, so the caller still owns the data and can retry
-     * with the same reservation.
+     * with the same reservation. This guarantee requires passing a caller-owned
+     * `unique_ptr`; a temporary still compiles, but is destroyed when the call throws.
      * @param reservation Memory reservation used if a copy is required. Consumed only
      * once the copy has been issued successfully.
      * @return Unique pointer to the resulting Buffer.
@@ -718,7 +719,9 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * `allow_overbooking_by_default()` allows it. The move may block the calling
      * thread.
      *
-     * @param buffer The buffer. Must not be `nullptr`.
+     * @param buffer The buffer. Must not be `nullptr`. Only consumed on success, so a
+     * caller-owned `unique_ptr` is unchanged if the move throws. A temporary still
+     * compiles, but is destroyed when the call throws.
      * @param accepted The accepted memory types in decreasing order of preference.
      * Must not be empty.
      * @param reservation_context Opaque telemetry attribution token for the
@@ -731,7 +734,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * @p accepted fits, and overbooking is not allowed.
      */
     [[nodiscard]] std::unique_ptr<Buffer> ensure_memory_type(
-        std::unique_ptr<Buffer> buffer,
+        std::unique_ptr<Buffer>&& buffer,
         std::span<MemoryType const> accepted,
         ReservationContext reservation_context = {}
     );
