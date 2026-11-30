@@ -171,14 +171,14 @@ std::size_t SpillManager::spill_unsafe(std::size_t amount, MemoryType mem_type) 
             spilled += spill_functions_.at(fid)(amount - spilled, mem_type);
         } catch (...) {
             // A failed target must not prevent lower-priority spill functions from
-            // making headroom. Preserve the public on-demand behavior by rethrowing the
-            // first error after every eligible function has been tried.
+            // making headroom. Keep the first error in case they cannot satisfy the
+            // request.
             if (first_error == nullptr) {
                 first_error = std::current_exception();
             }
         }
     }
-    if (first_error != nullptr) {
+    if (first_error != nullptr && spilled < amount) {
         std::rethrow_exception(first_error);
     }
     return spilled;
