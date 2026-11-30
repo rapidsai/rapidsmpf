@@ -19,6 +19,7 @@
 
 #include <cuda/stream>
 
+#include <rmm/error.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
@@ -688,6 +689,44 @@ TEST(BufferResource, MoveKeepsTheSourceIfTheAllocationFails) {
     data->latest_write_event().host_wait();
     auto const* bytes = reinterpret_cast<std::uint8_t const*>(data->data());
     EXPECT_TRUE(std::ranges::equal(*packed.metadata, std::span{bytes, size}));
+}
+
+TEST(BufferResource, MoveKeepsTheSourceIfTheDeviceAllocationFails) {
+    constexpr std::size_t size = 4_KiB;
+    rmm::mr::limiting_resource_adaptor limited_mr{
+        rmm::mr::get_current_device_resource_ref(), 0
+    };
+    auto br = BufferResource::create(limited_mr, PinnedMemoryDisabled);
+    auto stream = br->stream_pool()->get_stream();
+    auto host_res = br->reserve_or_fail(size, MemoryType::HOST);
+    auto data = br->make_buffer(size, stream, host_res);
+    auto const* const source = data.get();
+    auto device_res = br->reserve_or_fail(size, MemoryType::DEVICE);
+
+    EXPECT_THROW(std::ignore = br->move(std::move(data), device_res), rmm::out_of_memory);
+    ASSERT_EQ(data.get(), source);
+    EXPECT_EQ(data->mem_type(), MemoryType::HOST);
+    EXPECT_EQ(device_res.size(), size);
+}
+
+TEST(BufferResource, MoveKeepsTheSourceIfTheDiskAllocationFails) {
+    constexpr std::size_t size = 4_KiB;
+    TempDir temp_dir;
+    auto br = create_br(temp_dir.path());
+    auto stream = br->stream_pool()->get_stream();
+    auto [device_res, _] = br->reserve(MemoryType::DEVICE, size, AllowOverbooking::YES);
+    auto data = br->make_buffer(size, stream, device_res);
+    auto const* const source = data.get();
+    auto disk_res = br->reserve_or_fail(size, MemoryType::DISK);
+
+    // DiskResource creates one unique per-process directory under `temp_dir`. Removing
+    // it makes the destination's mkstemp fail before the source is touched.
+    auto const spill_dir = std::filesystem::directory_iterator{temp_dir.path()}->path();
+    ASSERT_TRUE(std::filesystem::remove(spill_dir));
+    EXPECT_THROW(std::ignore = br->move(std::move(data), disk_res), std::runtime_error);
+    ASSERT_EQ(data.get(), source);
+    EXPECT_EQ(data->mem_type(), MemoryType::DEVICE);
+    EXPECT_EQ(disk_res.size(), size);
 }
 
 TEST(BufferResource, MoveKeepsTheSourceAndReservationIfTheCopyFails) {
