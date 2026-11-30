@@ -292,9 +292,11 @@ bool is_network_fs(std::string_view fs_type) noexcept {
 }
 
 std::vector<Mount> detail::parse_mounts(std::istream& mounts) {
-    // A row is "<source> <mount point> <fs type> <options> <dump> <pass>". Whitespace
-    // inside the source and the mount point is escaped as octal (`\040` for a space,
-    // `\134` for a backslash, ...), so splitting on whitespace is safe.
+    // A row is "<id> <parent id> <major:minor> <root> <mount point> <options>
+    // [<optional fields>...] - <fs type> <source> <super options>". Whitespace inside
+    // the root, the mount point and the source is escaped as octal (`\040` for a space,
+    // `\134` for a backslash, ...), so splitting on whitespace is safe. The number of
+    // optional fields varies, and a lone "-" ends them.
     auto const unescape = [](std::string_view field) {
         std::string decoded;
         decoded.reserve(field.size());  // Decoding never makes the field longer.
@@ -326,16 +328,20 @@ std::vector<Mount> detail::parse_mounts(std::istream& mounts) {
     std::string line;
     while (std::getline(mounts, line)) {
         std::istringstream row{line};
-        std::string source;
-        std::string mount_point;
-        std::string fs_type;
-        if (!(row >> source >> mount_point >> fs_type)) {
+        std::vector<std::string> fields{
+            std::istream_iterator<std::string>{row}, std::istream_iterator<std::string>{}
+        };
+        // Fixed fields up to the options, then the separator, the fs type and the source.
+        constexpr std::size_t n_fixed = 6;
+        auto const separator = std::find(fields.begin() + n_fixed, fields.end(), "-");
+        if (fields.size() <= n_fixed || fields.end() - separator < 3) {
             continue;
         }
         ret.push_back(
-            {.mount_point = unescape(mount_point),
-             .fs_type = std::move(fs_type),
-             .source = unescape(source)}
+            {.mount_point = unescape(fields[4]),
+             .fs_type = std::move(separator[1]),
+             .source = unescape(separator[2]),
+             .root = unescape(fields[3])}
         );
     }
     return ret;
@@ -343,7 +349,7 @@ std::vector<Mount> detail::parse_mounts(std::istream& mounts) {
 
 std::vector<Mount> get_mounts() {
     // An unreadable mount table (e.g. no /proc) gives no mounts.
-    std::ifstream mounts{"/proc/self/mounts"};
+    std::ifstream mounts{"/proc/self/mountinfo"};
     return detail::parse_mounts(mounts);
 }
 

@@ -19,7 +19,7 @@ namespace rapidsmpf::detail {
  *
  * Rows that cannot be parsed are skipped.
  *
- * @param mounts Stream with a mount table in the format of `/proc/self/mounts`.
+ * @param mounts Stream with a mount table in the format of `/proc/self/mountinfo`.
  * @return All mounts, in table order.
  */
 [[nodiscard]] std::vector<Mount> parse_mounts(std::istream& mounts);

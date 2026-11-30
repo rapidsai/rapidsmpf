@@ -32,7 +32,14 @@ class BufferResource;
  *  - the reader is on the same node and in the same mount namespace as the owner (the
  *    reader needs no `DiskResource` of its own), or
  *  - the spill directories of both ranks are on the same network mount (same filesystem
- *    type, source and mount point), so the reader needs a `DiskResource` too.
+ *    type, source, mount root and mount point), so the reader needs a `DiskResource` too.
+ *
+ * The spill directory is classified by its canonical path (symlinks resolved), because
+ * that is where the files are. A node-local symlink into a network mount is therefore
+ * classified by the mount it points to. Visibility holds for the canonical path only, so
+ * a rank that hands over a file must send the canonical path (the canonical directory
+ * from `std::filesystem::weakly_canonical()`, joined with the file name), not the
+ * spelling of `DiskResource::directory()`.
  *
  * The rule can be wrong, for example when two mount namespaces bind-mount the same
  * directory. Users of the result must be able to fall back to sending the data.
@@ -61,8 +68,10 @@ class RankTopology {
      */
     struct SpillDirInfo {
         /// Fingerprint of the network mount holding the spill directory: a hash of the
-        /// filesystem type, the mount source and the mount point. Two ranks with the same
-        /// non-zero value see the same files at the same absolute paths. Zero unless
+        /// filesystem type, the mount source, the mount root (which tells bind mounts of
+        /// different subdirectories of one export apart) and the mount point. Two ranks
+        /// with the same non-zero value see the same files at the same canonical absolute
+        /// paths (symlinks resolved, see `RankTopology`). Zero unless
         /// `fs_type == FsType::NETWORK`.
         std::uint64_t mount_id;
 
@@ -236,9 +245,13 @@ class RankTopology {
      * `DiskResource` qualifies), or if both ranks have their spill directory on the same
      * network mount (the reader must have a `DiskResource` too).
      *
+     * The answer holds for the canonical path of a file (symlinks resolved), not for the
+     * spelling of `DiskResource::directory()`, which may go through a node-local symlink
+     * that the reader does not have.
+     *
      * @param reader The rank that would open the file.
      * @return True if @p reader is expected to see the files of the calling rank at the
-     * same absolute paths.
+     * same canonical absolute paths.
      *
      * @throws std::out_of_range If @p reader is not a valid rank.
      */

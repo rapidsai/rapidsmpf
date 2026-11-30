@@ -337,7 +337,7 @@ TEST(HostMemoryPerGpuTest, ReportsZeroWhenNoGpusAreVisible) {
 
 namespace {
 
-/// Parse @p table, given in the format of `/proc/self/mounts`.
+/// Parse @p table, given in the format of `/proc/self/mountinfo`.
 std::vector<Mount> parse_mount_table(std::string const& table) {
     std::istringstream stream{table};
     return detail::parse_mounts(stream);
@@ -347,31 +347,44 @@ std::vector<Mount> parse_mount_table(std::string const& table) {
 
 TEST(MountsTest, ParsesAllMountsAndSkipsMalformedRows) {
     auto const mounts = parse_mount_table(
-        "/dev/root / ext4 rw,relatime 0 0\n"
-        "proc /proc proc rw,nosuid 0 0\n"
-        "srv:/export /scratch nfs4 rw,relatime,vers=4.2 0 0\n"
-        // Octal escapes in the mount point and the source.
-        "user@host:/a\\134b /mnt/with\\040space fuse.sshfs rw 0 0\n"
+        "26 1 8:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+        "27 26 0:5 / /proc rw,nosuid shared:14 - proc proc rw\n"
+        // No optional fields, and several of them.
+        "30 26 0:40 / /scratch rw,relatime - nfs4 srv:/export rw,vers=4.2\n"
+        "31 26 0:41 / /multi rw shared:3 master:2 propagate_from:1 - nfs srv:/m rw\n"
+        // A bind mount of a subdirectory has a root other than "/".
+        "32 26 0:40 /a /bound rw,relatime - nfs4 srv:/export rw\n"
+        // Octal escapes in the root, the mount point and the source.
+        "33 26 0:42 /r\\040t /mnt/with\\040space rw - fuse.sshfs user@host:/a\\134b rw\n"
         // A backslash that does not start an octal escape is kept.
-        "srv:/c\\9d /odd\\ nfs rw 0 0\n"
+        "34 26 0:43 / /odd\\ rw - nfs srv:/c\\9d rw\n"
         // Blank lines and malformed rows are skipped.
         "\n"
         "garbage\n"
-        "two fields\n"
+        "35 26 0:44 / /nosep rw - nfs\n"
+        "36 26 0:45 / /noseparator rw nfs srv:/x rw\n"
     );
 
-    ASSERT_EQ(mounts.size(), 5u);
+    ASSERT_EQ(mounts.size(), 7u);
     EXPECT_EQ(mounts[0].mount_point, "/");
+    EXPECT_EQ(mounts[0].root, "/");
     EXPECT_EQ(mounts[0].fs_type, "ext4");
     EXPECT_EQ(mounts[0].source, "/dev/root");
     EXPECT_EQ(mounts[1].fs_type, "proc");
     EXPECT_EQ(mounts[2].mount_point, "/scratch");
     EXPECT_EQ(mounts[2].fs_type, "nfs4");
     EXPECT_EQ(mounts[2].source, "srv:/export");
-    EXPECT_EQ(mounts[3].mount_point, "/mnt/with space");
-    EXPECT_EQ(mounts[3].source, "user@host:/a\\b");
-    EXPECT_EQ(mounts[4].mount_point, "/odd\\");
-    EXPECT_EQ(mounts[4].source, "srv:/c\\9d");
+    EXPECT_EQ(mounts[3].mount_point, "/multi");
+    EXPECT_EQ(mounts[3].fs_type, "nfs");
+    EXPECT_EQ(mounts[3].source, "srv:/m");
+    EXPECT_EQ(mounts[4].mount_point, "/bound");
+    EXPECT_EQ(mounts[4].root, "/a");
+    EXPECT_EQ(mounts[4].source, "srv:/export");
+    EXPECT_EQ(mounts[5].root, "/r t");
+    EXPECT_EQ(mounts[5].mount_point, "/mnt/with space");
+    EXPECT_EQ(mounts[5].source, "user@host:/a\\b");
+    EXPECT_EQ(mounts[6].mount_point, "/odd\\");
+    EXPECT_EQ(mounts[6].source, "srv:/c\\9d");
 }
 
 TEST(MountsTest, IsNetworkFs) {

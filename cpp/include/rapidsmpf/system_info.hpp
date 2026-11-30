@@ -130,6 +130,9 @@ struct Mount {
     std::string mount_point;  ///< Where the filesystem is mounted, e.g. "/scratch".
     std::string fs_type;  ///< Filesystem type, e.g. "nfs4" or "tmpfs".
     std::string source;  ///< Mount source, e.g. "server:/export" or "/dev/sda1".
+    /// Path inside the filesystem that this mount exposes. It is "/" unless the mount is
+    /// a bind mount of a subdirectory, e.g. "/a" for `mount --bind /nfs/a /scratch`.
+    std::string root = "/";
 };
 
 /**
@@ -140,7 +143,7 @@ struct Mount {
  * trigger of an automount, and the real filesystem shows up as its own mount once the
  * path has been accessed.
  *
- * @param fs_type Filesystem type, as in the third column of `/proc/self/mounts`.
+ * @param fs_type Filesystem type, as in the mount table.
  * @return True if @p fs_type is a network filesystem.
  */
 [[nodiscard]] bool is_network_fs(std::string_view fs_type) noexcept;
@@ -148,7 +151,7 @@ struct Mount {
 /**
  * @brief Get the current mounts of this host.
  *
- * The mounts are read from `/proc/self/mounts` on every call, so a filesystem mounted
+ * The mounts are read from `/proc/self/mountinfo` on every call, so a filesystem mounted
  * after an earlier call (e.g. by autofs) is seen. Only the kernel's mount table is
  * read, so an unreachable server cannot block this call. Note that this guarantee does
  * not extend to touching a path on such a server, e.g. canonicalizing it.

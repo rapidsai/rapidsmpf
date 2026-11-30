@@ -86,7 +86,7 @@ RankTopology::SpillDirInfo detail::classify_spill_dir(
         return {.mount_id = 0, .fs_type = FsType::LOCAL};
     }
     return {
-        .mount_id = fnv1a({best->fs_type, best->source, best->mount_point}),
+        .mount_id = fnv1a({best->fs_type, best->source, best->root, best->mount_point}),
         .fs_type = FsType::NETWORK
     };
 }
@@ -101,7 +101,8 @@ std::string read_first_line(char const* path) {
     return line;
 }
 
-/// Classify @p spill_dir (nullptr if no `DiskResource`) against the current mounts.
+/// Classify @p spill_dir (nullptr if no `DiskResource`) against the current mounts. The
+/// canonical path is classified, since that is where the files are.
 SpillDirInfo classify_spill_dir(std::filesystem::path const* spill_dir) {
     if (spill_dir == nullptr) {
         return {.mount_id = 0, .fs_type = FsType::NONE};

@@ -230,6 +230,21 @@ TEST(SpillDirClassificationTest, ClassifiesByTheDeepestMount) {
     EXPECT_NE(classify("/var/spill").mount_id, 0u);
 }
 
+TEST(SpillDirClassificationTest, BindMountsOfDifferentRootsHaveDifferentFingerprints) {
+    // Two nodes bind different subdirectories of one export to the same mount point.
+    // `/proc/self/mounts` shows the same source and mount point for both.
+    std::vector<Mount> const node_a{{"/scratch", "nfs4", "srv:/export", "/a"}};
+    std::vector<Mount> const node_b{{"/scratch", "nfs4", "srv:/export", "/b"}};
+    std::vector<Mount> const node_c{{"/scratch", "nfs4", "srv:/export", "/a"}};
+
+    auto const a = detail::classify_spill_dir("/scratch/x", node_a);
+    auto const b = detail::classify_spill_dir("/scratch/x", node_b);
+    auto const c = detail::classify_spill_dir("/scratch/x", node_c);
+    EXPECT_EQ(a.fs_type, FsType::NETWORK);
+    EXPECT_NE(a.mount_id, b.mount_id);
+    EXPECT_EQ(a.mount_id, c.mount_id);
+}
+
 TEST(SpillDirClassificationTest, LaterMountWinsOnTheSameMountPoint) {
     std::vector<Mount> const mounts{
         {"/data", "nfs4", "srv:/a"}, {"/data", "ext4", "/dev/sdb"},  // Overmount.
