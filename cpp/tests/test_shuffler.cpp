@@ -1033,6 +1033,96 @@ TEST(Shuffler, SpillToDiskOnInsert) {
     shuffler.insert_finished();
 }
 
+// A receive buffer allocation forced by the exchange's timeout overbooks host memory.
+// The exchange delivers the payload in memory, and the periodic spill check then makes
+// headroom by spilling the received chunks, which are at rest, to disk.
+TEST(Shuffler, PeriodicSpillMovesForcedReceivesToDisk) {
+    auto const& comm = GlobalEnvironment->comm_;
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires multiple ranks";
+    }
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    constexpr std::size_t n_elements = 100;
+    TempDir temp_dir;
+    auto statistics = rapidsmpf::Statistics::create();
+    // No device or host memory is available, so every receive allocation has to wait
+    // for the timeout and is then forced by overbooking host memory.
+    auto full_br = rapidsmpf::BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(),
+        rapidsmpf::PinnedMemoryDisabled,
+        {{rapidsmpf::MemoryType::DEVICE, 0}, {rapidsmpf::MemoryType::HOST, 0}},
+        std::chrono::milliseconds{1},  // The default periodic spill check.
+        std::make_shared<rapidsmpf::StreamPool>(1),
+        statistics,
+        temp_dir.path(),
+        std::chrono::milliseconds{1}
+    );
+    // The inserted data is allocated from another buffer resource, so `full_br` only
+    // holds the received payloads.
+    auto data_br = create_br();
+    auto const total_num_partitions =
+        rapidsmpf::safe_cast<rapidsmpf::shuffler::PartID>(comm->nranks());
+    rapidsmpf::shuffler::Shuffler shuffler(comm, 0, total_num_partitions, full_br.get());
+
+    // The offset encodes the inserting rank and the partition.
+    auto offset = [&](rapidsmpf::Rank rank, rapidsmpf::shuffler::PartID pid) {
+        return rapidsmpf::safe_cast<int>(rank) * 1000
+               + rapidsmpf::safe_cast<int>(pid) * 10;
+    };
+    std::unordered_map<rapidsmpf::shuffler::PartID, rapidsmpf::PackedData> chunks;
+    for (rapidsmpf::shuffler::PartID pid = 0; pid < total_num_partitions; ++pid) {
+        chunks.emplace(
+            pid,
+            generate_packed_data(n_elements, offset(comm->rank(), pid), stream, *data_br)
+        );
+    }
+    shuffler.insert(std::move(chunks));
+    shuffler.insert_finished();
+    shuffler.wait(wait_timeout);
+
+    EXPECT_GT(
+        statistics->get_stat("metadata-payload-exchange-forced-allocations").value(), 0
+    );
+    // All payloads have been received. The host limit is zero and only the received
+    // payloads are allocated from `full_br`, so host memory stops being overbooked once
+    // the periodic spill check has moved all of them to disk.
+    auto const deadline = std::chrono::steady_clock::now() + wait_timeout;
+    while (full_br->memory_available(rapidsmpf::MemoryType::HOST) < 0
+           && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    ASSERT_GE(full_br->memory_available(rapidsmpf::MemoryType::HOST), 0)
+        << "the periodic spill check did not make headroom in time";
+    for (auto pid : shuffler.local_partitions()) {
+        auto extracted = shuffler.extract(pid);
+        ASSERT_EQ(extracted.size(), rapidsmpf::safe_cast<std::size_t>(comm->nranks()));
+        // Only the local chunk was never received, so it stays in device memory.
+        auto const n_on_disk = std::ranges::count_if(extracted, [](auto const& p) {
+            return p.data->mem_type() == rapidsmpf::MemoryType::DISK;
+        });
+        EXPECT_EQ(n_on_disk, comm->nranks() - 1);
+        auto unspilled = rapidsmpf::unspill_partitions(
+            std::move(extracted), data_br.get(), rapidsmpf::AllowOverbooking::YES
+        );
+        std::vector<int> offsets;
+        for (auto& packed_data : unspilled) {
+            int first;
+            std::memcpy(&first, packed_data.metadata->data(), sizeof(first));
+            offsets.push_back(first);
+            EXPECT_NO_FATAL_FAILURE(validate_packed_data(
+                std::move(packed_data), n_elements, first, stream, *data_br
+            ));
+        }
+        std::ranges::sort(offsets);
+        for (rapidsmpf::Rank rank = 0; rank < comm->nranks(); ++rank) {
+            EXPECT_EQ(
+                offsets[rapidsmpf::safe_cast<std::size_t>(rank)], offset(rank, pid)
+            );
+        }
+    }
+}
+
 TEST(Shuffler, SpillOnInsertAccountsForReservations) {
     auto stream = cuda::stream_ref{cudaStreamLegacy};
 

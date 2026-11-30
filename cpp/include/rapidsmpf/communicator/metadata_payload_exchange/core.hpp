@@ -82,13 +82,11 @@ namespace rapidsmpf::communicator {
  *   a message can wait longer while other allocations keep succeeding.
  * - The order in which pending allocations are retried is implementation defined.
  *
- * Payloads at rest may live on disk:
- * - When `br` has a disk resource, implementations may move the payload of a message
- *   whose receive buffer was forced by the timeout to disk before the message is
- *   delivered, so received messages may be disk-backed. The move blocks `progress()`
- *   while the payload is written. Without a disk resource, the payload is delivered in
- *   the forced buffer.
- * - Only payloads in `sendable_memory_types()` of their destination can be sent.
+ * A received payload is delivered in the buffer returned by `allocate_buffer_fn`. A
+ * forced allocation may overbook memory. The exchange does not make room again, that
+ * is left to the caller, for example through the spill manager of `br`.
+ *
+ * Only payloads in `sendable_memory_types()` of their destination can be sent.
  */
 class MetadataPayloadExchange {
   public:

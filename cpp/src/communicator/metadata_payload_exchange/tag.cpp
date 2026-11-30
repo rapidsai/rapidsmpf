@@ -51,9 +51,7 @@ TagMetadataPayloadExchange::TagMetadataPayloadExchange(
     std::vector<Rank> peers,
     AllocateBufferFn allocate_buffer_fn,
     Duration allocation_timeout,
-    BufferResource* br,
-    ForcedReceive forced_receive,
-    ReservationContext reservation_context
+    BufferResource* br
 )
     : comm_(std::move(comm)),
       nranks_(comm_->nranks()),
@@ -62,9 +60,7 @@ TagMetadataPayloadExchange::TagMetadataPayloadExchange(
       gpu_data_tag_{op_id, 1},
       allocate_buffer_fn_(std::move(allocate_buffer_fn)),
       allocation_timeout_(allocation_timeout),
-      br_(br),
-      forced_receive_(forced_receive),
-      reservation_context_(reservation_context) {
+      br_(br) {
     RAPIDSMPF_EXPECTS(br_ != nullptr, "the buffer resource pointer cannot be NULL");
     for (Rank peer : peers) {
         RAPIDSMPF_EXPECTS(
@@ -448,13 +444,7 @@ TagMetadataPayloadExchange::complete_data_transfers() {
                 if (node.empty()) {
                     break;
                 }
-                auto received_buffer = comm_->release_data(std::move(node.mapped()));
-                if (tag_msg.forced_allocation
-                    && forced_receive_ == ForcedReceive::MOVE_TO_DISK)
-                {
-                    try_move_to_disk(received_buffer);
-                }
-                tag_msg.message->set_data(std::move(received_buffer));
+                tag_msg.message->set_data(comm_->release_data(std::move(node.mapped())));
                 completed_messages.push_back(std::move(tag_msg.message));
                 messages.pop_front();
             }
@@ -523,20 +513,6 @@ void TagMetadataPayloadExchange::force_allocation_progress_if_stalled() {
     }
     try_attach_receive_buffer(*oldest, AllocationMode::MUST_SUCCEED);
     statistics_->add_stat("metadata-payload-exchange-forced-allocations", 1);
-    oldest->forced_allocation = true;
-}
-
-void TagMetadataPayloadExchange::try_move_to_disk(std::unique_ptr<Buffer>& buffer) {
-    if (br_->disk_resource() == nullptr) {
-        return;
-    }
-    auto reservation =
-        br_->try_reserve(buffer->size, MemoryType::DISK, reservation_context_);
-    if (!reservation.has_value()) {
-        return;
-    }
-    statistics_->add_bytes_stat("metadata-payload-exchange-moved-to-disk", buffer->size);
-    buffer = br_->move(std::move(buffer), *reservation);
 }
 
 void TagMetadataPayloadExchange::cleanup_completed_operations() {

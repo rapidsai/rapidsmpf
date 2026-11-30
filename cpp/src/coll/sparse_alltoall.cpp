@@ -90,9 +90,7 @@ SparseAlltoall::SparseAlltoall(
             );
         },
         br_->memory_reserve_timeout(),
-        br_,
-        communicator::TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
-        reservation_context
+        br_
     );
     function_id_ =
         comm_->progress_thread()->add_function([this]() { return event_loop(); });

@@ -659,8 +659,9 @@ TEST_F(BaseAllGatherTest, forces_receive_allocations_without_memory) {
     constexpr int n_elements = 10;
     constexpr int n_inserts = 3;
     // No device or host memory is available, so every receive allocation has to wait
-    // for the timeout and is then forced by overbooking host memory. Forced receives
-    // are forwarded, so they must not be moved to disk although disk is available.
+    // for the timeout and is then forced by overbooking host memory. The exchange
+    // delivers forced receives in memory and the periodic spill check is disabled, so
+    // the results are not on disk although disk is available.
     TempDir temp_dir;
     auto full_br = rapidsmpf::BufferResource::create(
         rmm::mr::cuda_memory_resource{},

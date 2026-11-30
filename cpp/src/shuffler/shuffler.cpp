@@ -249,9 +249,7 @@ Shuffler::Shuffler(
               );
           },
           br->memory_reserve_timeout(),
-          br,
-          communicator::TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
-          reservation_context
+          br
       )},
       local_partitions_{local_partitions(comm_, total_num_partitions, partition_owner)},
       finish_counter_{comm_->nranks(), safe_cast<PartID>(local_partitions_.size())},

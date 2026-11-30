@@ -163,7 +163,6 @@ AllGather::AllGather(
         peers.insert((comm_->rank() + 1) % comm_->nranks());
         peers.insert((comm_->rank() + comm_->nranks() - 1) % comm_->nranks());
     }
-    // Received chunks are forwarded, so forced receives are not moved to disk.
     exchange_ = std::make_unique<communicator::TagMetadataPayloadExchange>(
         comm_,
         op_id,
@@ -174,9 +173,7 @@ AllGather::AllGather(
             );
         },
         br_->memory_reserve_timeout(),
-        br_,
-        communicator::TagMetadataPayloadExchange::ForcedReceive::KEEP_IN_MEMORY,
-        reservation_context
+        br_
     );
     function_id_ =
         comm_->progress_thread()->add_function([this]() { return event_loop(); });
