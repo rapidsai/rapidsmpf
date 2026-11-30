@@ -214,9 +214,11 @@ std::shared_ptr<RankTopology> RankTopology::create(
 }
 
 std::shared_ptr<RankTopology const> create_and_attach_rank_topology(
-    std::shared_ptr<Communicator> const& comm, std::shared_ptr<BufferResource> const& br
+    std::shared_ptr<Communicator> const& comm,
+    std::shared_ptr<BufferResource> const& br,
+    OpID op_id
 ) {
-    std::shared_ptr<RankTopology const> topology = RankTopology::create(comm, br);
+    std::shared_ptr<RankTopology const> topology = RankTopology::create(comm, br, op_id);
     br->set_rank_topology(topology);
     return topology;
 }

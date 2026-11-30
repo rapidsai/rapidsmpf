@@ -290,10 +290,13 @@ class RankTopology {
  *
  * @param comm The communicator; every rank must call this.
  * @param br The buffer resource whose spill files the topology describes.
+ * @param op_id The OpID of the allgather (see `RankTopology::create()`).
  * @return The attached topology.
  */
 std::shared_ptr<RankTopology const> create_and_attach_rank_topology(
-    std::shared_ptr<Communicator> const& comm, std::shared_ptr<BufferResource> const& br
+    std::shared_ptr<Communicator> const& comm,
+    std::shared_ptr<BufferResource> const& br,
+    OpID op_id = 0
 );
 
 }  // namespace rapidsmpf
