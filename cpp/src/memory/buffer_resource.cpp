@@ -395,6 +395,9 @@ std::unique_ptr<Buffer> BufferResource::allocate(
     default:
         RAPIDSMPF_FAIL("MemoryType: unknown");
     }
+    // This records the physical allocation even if a later copy into the buffer fails
+    // and immediately frees it. Allocation statistics describe resource activity, not
+    // only buffers that reach their caller.
     statistics_->record_alloc(mem_type, size, std::move(timing));
     return ret;
 }

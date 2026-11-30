@@ -120,11 +120,12 @@ class TempDir {
 }
 
 /// @brief Pinned pool cap used by `create_br_with_capped_pinned_pool()`. CUDA rounds
-/// small caps up (to 32 MiB on the systems tested), so don't go lower.
+/// small caps up (to 32 MiB on the systems tested), so don't go lower. Tests skip if a
+/// platform rounds this to a pool that can serve `exceeds_capped_pinned_pool`.
 constexpr std::size_t capped_pinned_pool_size = 32ull << 20;
 
-/// @brief An allocation size that a pool capped at `capped_pinned_pool_size` cannot
-/// serve.
+/// @brief An allocation expected to exceed a pool capped at
+/// `capped_pinned_pool_size`. Tests verify that it does and skip otherwise.
 constexpr std::size_t exceeds_capped_pinned_pool = 4 * capped_pinned_pool_size;
 
 /**
