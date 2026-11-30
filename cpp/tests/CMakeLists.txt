@@ -97,6 +97,7 @@ target_sources(
           test_pausable_thread_loop.cpp
           test_progress_thread.cpp
           test_rank_topology.cpp
+          test_reservation_events.cpp
           test_rmm_resource_adaptor.cpp
           test_shuffler.cpp
           test_shuffler_many_streams.cpp
