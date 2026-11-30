@@ -122,6 +122,37 @@ TEST(SpillManager, SpillFunction) {
     EXPECT_EQ(br->memory_available(MemoryType::DEVICE), 100_KiB);
 }
 
+TEST(SpillManager, ThrowingFunctionDoesNotBlockLowerPriorityFunctions) {
+    auto br = BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(), PinnedMemoryDisabled
+    );
+    bool high_priority_called{false};
+    bool low_priority_called{false};
+    br->spill_manager().add_spill_function(
+        [&](std::size_t, MemoryType) -> std::size_t {
+            high_priority_called = true;
+            throw std::runtime_error("injected high-priority failure");
+        },
+        /* priority = */ 1
+    );
+    br->spill_manager().add_spill_function(
+        [&](std::size_t amount, MemoryType) -> std::size_t {
+            low_priority_called = true;
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    // On-demand spilling still propagates the first error, but only after giving the
+    // lower-priority function a chance to make headroom.
+    EXPECT_THROW(
+        std::ignore = br->spill_manager().spill(10_KiB, MemoryType::DEVICE),
+        std::runtime_error
+    );
+    EXPECT_TRUE(high_priority_called);
+    EXPECT_TRUE(low_priority_called);
+}
+
 TEST(SpillManager, HeadroomAccountsForReservations) {
     // As in `SpillFunction`, availability is driven by the DEVICE limit since no real
     // allocations occur.
