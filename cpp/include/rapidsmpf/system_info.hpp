@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rapidsmpf {
@@ -123,24 +124,38 @@ std::uint64_t get_numa_node_host_memory(int numa_id = get_current_numa_node()) n
 std::uint64_t get_host_memory_per_gpu();
 
 /**
- * @brief A network filesystem mount, as reported by the mount table.
+ * @brief A mounted filesystem, as reported by the mount table.
  */
-struct NetworkMount {
+struct Mount {
     std::string mount_point;  ///< Where the filesystem is mounted, e.g. "/scratch".
-    std::string fs_type;  ///< Filesystem type, e.g. "nfs4".
-    std::string source;  ///< Remote source, e.g. "server:/export".
+    std::string fs_type;  ///< Filesystem type, e.g. "nfs4" or "tmpfs".
+    std::string source;  ///< Mount source, e.g. "server:/export" or "/dev/sda1".
 };
 
 /**
- * @brief Get the network filesystem mounts of this host.
+ * @brief Whether a filesystem type is network-backed (NFS, Lustre, GPFS, ...).
  *
- * The mounts are read from `/proc/self/mounts` once per process and cached for its
- * lifetime. Only the kernel's mount table is read, so an unreachable server cannot block
- * the call.
+ * This is an explicit allow-list, so local and pseudo filesystems, including other FUSE
+ * mounts, are not network filesystems. `autofs` is not on the list: it is only the
+ * trigger of an automount, and the real filesystem shows up as its own mount once the
+ * path has been accessed.
  *
- * @return The mounts of network filesystems (NFS, Lustre, GPFS, ...), or none if the
- * mount table cannot be read. The view is valid for the lifetime of the process.
+ * @param fs_type Filesystem type, as in the third column of `/proc/self/mounts`.
+ * @return True if @p fs_type is a network filesystem.
  */
-std::span<NetworkMount const> get_network_mounts();
+[[nodiscard]] bool is_network_fs(std::string_view fs_type) noexcept;
+
+/**
+ * @brief Get the current mounts of this host.
+ *
+ * The mounts are read from `/proc/self/mounts` on every call, so a filesystem mounted
+ * after an earlier call (e.g. by autofs) is seen. Only the kernel's mount table is
+ * read, so an unreachable server cannot block this call. Note that this guarantee does
+ * not extend to touching a path on such a server, e.g. canonicalizing it.
+ *
+ * @return All mounts, in table order, or none if the mount table cannot be read. When
+ * several mounts share a mount point, the later one is the one in effect.
+ */
+[[nodiscard]] std::vector<Mount> get_mounts();
 
 }  // namespace rapidsmpf

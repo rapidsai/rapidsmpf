@@ -20,105 +20,19 @@ namespace rapidsmpf {
 class BufferResource;
 
 /**
- * @brief Kind of filesystem that holds a rank's spill directory.
- */
-enum class FsType : std::uint8_t {
-    NONE,  ///< The rank has no `DiskResource`.
-    LOCAL,  ///< The spill directory is on a node-local filesystem.
-    NETWORK,  ///< The spill directory is on a network filesystem (NFS, Lustre, ...).
-};
-
-/**
- * @brief Get the name of a filesystem kind.
- *
- * @param type The filesystem kind.
- * @return "none", "local" or "network".
- */
-[[nodiscard]] std::string_view to_string(FsType type) noexcept;
-
-/**
- * @brief Filesystem kind and mount fingerprint of a rank's spill directory.
- */
-struct SpillDirInfo {
-    /// Fingerprint of the network mount holding the spill directory: a hash of the
-    /// filesystem type, the mount source and the mount point. Two ranks with the same
-    /// non-zero value see the same files at the same absolute paths. Zero unless
-    /// `fs_type == FsType::NETWORK`.
-    std::uint64_t mount_id;
-
-    /// Kind of filesystem holding the spill directory.
-    FsType fs_type;
-};
-
-/**
- * @brief Per-rank information exchanged when building a `RankTopology`.
- *
- * The struct is flat and trivially copyable so that it can be exchanged as raw bytes.
- * All ranks must therefore run the same build on the same ABI.
- */
-struct RankInfo {
-    /// Identifies the machine: a hash of the hostname and the kernel boot id.
-    std::uint64_t node_id;
-
-    /// Mount-namespace id (inode of `/proc/self/ns/mnt`). Processes on the same node but
-    /// in different containers usually have different mount namespaces, and may see
-    /// different files at the same path.
-    std::uint64_t mount_ns;
-
-    /// Filesystem kind and mount fingerprint of the spill directory.
-    SpillDirInfo spill_dir;
-
-    /// Hostname, NUL-terminated (`HOST_NAME_MAX + 1` bytes). Used for diagnostics only.
-    std::array<char, 65> hostname;
-
-    /// The rank this information describes.
-    Rank rank;
-
-    /// CUDA device ordinal of the rank (`cudaGetDevice()`), or -1 if it has none. The
-    /// ordinal is relative to the rank's `CUDA_VISIBLE_DEVICES`.
-    std::int32_t gpu_device;
-
-    /**
-     * @brief Get the hostname.
-     *
-     * @return A view of the NUL-terminated hostname.
-     */
-    [[nodiscard]] std::string_view hostname_view() const noexcept;
-
-    /**
-     * @brief Whether the rank has a `DiskResource`.
-     *
-     * @return True if the rank can spill to disk.
-     */
-    [[nodiscard]] constexpr bool has_disk() const noexcept {
-        return spill_dir.fs_type != FsType::NONE;
-    }
-
-    /**
-     * @brief Whether the rank's spill directory is on a network filesystem.
-     *
-     * @return True if `spill_dir.fs_type == FsType::NETWORK`.
-     */
-    [[nodiscard]] constexpr bool spill_is_network_fs() const noexcept {
-        return spill_dir.fs_type == FsType::NETWORK;
-    }
-};
-
-static_assert(std::is_trivially_copyable_v<RankInfo>);
-static_assert(std::is_standard_layout_v<RankInfo>);
-
-/**
  * @brief How the ranks of a communicator are placed relative to each other.
  *
  * Every rank holds the `RankInfo` of all ranks. From it, a rank can find which ranks
  * share its node, and whether another rank can read the spill files it writes. The latter
  * is the basis for handing disk buffers over by path instead of sending their bytes.
  *
- * Spill-file visibility is decided by a rule, not by testing files: a rank `reader` can
- * read the spill files of the calling rank if it has a `DiskResource` and either
- *  - both ranks are on the same node and in the same mount namespace, or
- *  - both spill directories are on the same network mount (same filesystem type,
- *    source and mount point).
+ * Spill-file visibility is decided by a rule, not by testing files. The calling rank is
+ * the owner of the files and must have a `DiskResource`. Another rank, the `reader`, can
+ * read them if either
+ *  - the reader is on the same node and in the same mount namespace as the owner (the
+ *    reader needs no `DiskResource` of its own), or
+ *  - the spill directories of both ranks are on the same network mount (same filesystem
+ *    type, source and mount point), so the reader needs a `DiskResource` too.
  *
  * The rule can be wrong, for example when two mount namespaces bind-mount the same
  * directory. Users of the result must be able to fall back to sending the data.
@@ -126,21 +40,115 @@ static_assert(std::is_standard_layout_v<RankInfo>);
 class RankTopology {
   public:
     /**
+     * @brief Kind of filesystem that holds a rank's spill directory.
+     */
+    enum class FsType : std::uint8_t {
+        NONE,  ///< The rank has no `DiskResource`.
+        LOCAL,  ///< The spill directory is on a node-local filesystem.
+        NETWORK,  ///< The spill directory is on a network filesystem (NFS, Lustre, ...).
+    };
+
+    /**
+     * @brief Get the name of a filesystem kind.
+     *
+     * @param type The filesystem kind.
+     * @return "none", "local" or "network".
+     */
+    [[nodiscard]] static std::string_view to_string(FsType type) noexcept;
+
+    /**
+     * @brief Filesystem kind and mount fingerprint of a rank's spill directory.
+     */
+    struct SpillDirInfo {
+        /// Fingerprint of the network mount holding the spill directory: a hash of the
+        /// filesystem type, the mount source and the mount point. Two ranks with the same
+        /// non-zero value see the same files at the same absolute paths. Zero unless
+        /// `fs_type == FsType::NETWORK`.
+        std::uint64_t mount_id;
+
+        /// Kind of filesystem holding the spill directory.
+        FsType fs_type;
+    };
+
+    /**
+     * @brief Per-rank information exchanged when building a `RankTopology`.
+     *
+     * The struct is flat and trivially copyable so that it can be exchanged as raw bytes.
+     * All ranks must therefore run the same build on the same ABI.
+     */
+    struct RankInfo {
+        /// Identifies the node: a hash of the kernel boot id, so ranks in different
+        /// containers on the same machine share a node. Falls back to a hash of the
+        /// hostname if the boot id cannot be read.
+        std::uint64_t node_id;
+
+        /// Mount-namespace id (inode of `/proc/self/ns/mnt`). Processes on the same node
+        /// but in different containers usually have different mount namespaces, and may
+        /// see different files at the same path.
+        std::uint64_t mount_ns;
+
+        /// Filesystem kind and mount fingerprint of the spill directory.
+        SpillDirInfo spill_dir;
+
+        /// Hostname, NUL-terminated (`HOST_NAME_MAX + 1` bytes). Used for diagnostics
+        /// only.
+        std::array<char, 65> hostname;
+
+        /// The rank this information describes.
+        Rank rank;
+
+        /// CUDA device ordinal of the rank (`cudaGetDevice()`), or -1 if it has none. The
+        /// ordinal is relative to the rank's `CUDA_VISIBLE_DEVICES`.
+        std::int32_t gpu_device;
+
+        /**
+         * @brief Get the hostname.
+         *
+         * @return A view of the NUL-terminated hostname.
+         */
+        [[nodiscard]] std::string_view hostname_view() const noexcept;
+
+        /**
+         * @brief Whether the rank has a `DiskResource`.
+         *
+         * @return True if the rank can spill to disk.
+         */
+        [[nodiscard]] constexpr bool has_disk() const noexcept {
+            return spill_dir.fs_type != FsType::NONE;
+        }
+
+        /**
+         * @brief Whether the rank's spill directory is on a network filesystem.
+         *
+         * @return True if `spill_dir.fs_type == FsType::NETWORK`.
+         */
+        [[nodiscard]] constexpr bool spill_is_network_fs() const noexcept {
+            return spill_dir.fs_type == FsType::NETWORK;
+        }
+    };
+
+    static_assert(std::is_trivially_copyable_v<RankInfo>);
+    static_assert(std::is_standard_layout_v<RankInfo>);
+
+    /**
      * @brief Build the topology of a communicator.
      *
-     * Collective: every rank of @p comm must call this. It runs one allgather with the
-     * reserved OpID `detail::rank_topology_op_id`, so it must not run concurrently with
-     * another `create()` on the same communicator. A single-rank communicator skips the
-     * allgather and builds the topology from the local information only.
+     * Collective: every rank of @p comm must call this with the same @p op_id. It runs
+     * one allgather, so @p op_id must not be used by another operation on @p comm while
+     * `create()` runs. It can be reused as soon as `create()` returns. A single-rank
+     * communicator skips the allgather and builds the topology from the local information
+     * only.
      *
      * @param comm The communicator.
      * @param br Buffer resource. Its `DiskResource`, if any, describes this rank's
      * spill directory.
+     * @param op_id The OpID of the allgather. Unused for a single-rank communicator.
      * @return The topology, identical on every rank except for which rank is local.
      */
     [[nodiscard]] static std::shared_ptr<RankTopology> create(
         std::shared_ptr<Communicator> const& comm,
-        std::shared_ptr<BufferResource> const& br
+        std::shared_ptr<BufferResource> const& br,
+        OpID op_id
     );
 
     /**
@@ -206,6 +214,9 @@ class RankTopology {
     /**
      * @brief Whether two ranks run on the same node.
      *
+     * A node is a kernel instance, so containers on the same machine are on the same
+     * node even though they may not share a hostname or a mount namespace.
+     *
      * @param a A rank.
      * @param b A rank.
      * @return True if @p a and @p b run on the same node.
@@ -218,6 +229,12 @@ class RankTopology {
 
     /**
      * @brief Whether a rank can read the spill files written by the calling rank.
+     *
+     * The calling rank is the owner of the files. Without a `DiskResource` it has no
+     * files, so the result is false for every reader. Otherwise @p reader can read them
+     * if it is on the same node and in the same mount namespace (a reader without a
+     * `DiskResource` qualifies), or if both ranks have their spill directory on the same
+     * network mount (the reader must have a `DiskResource` too).
      *
      * @param reader The rank that would open the file.
      * @return True if @p reader is expected to see the files of the calling rank at the

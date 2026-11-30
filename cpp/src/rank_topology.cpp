@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iterator>
 #include <ranges>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -23,6 +24,7 @@
 #include <unistd.h>
 
 #include <rapidsmpf/coll/allgather.hpp>
+#include <rapidsmpf/detail/rank_topology.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
@@ -32,7 +34,7 @@
 
 namespace rapidsmpf {
 
-std::string_view to_string(FsType type) noexcept {
+std::string_view RankTopology::to_string(FsType type) noexcept {
     switch (type) {
     case FsType::NONE:
         return "none";
@@ -44,11 +46,15 @@ std::string_view to_string(FsType type) noexcept {
     return "unknown";
 }
 
-std::string_view RankInfo::hostname_view() const noexcept {
+std::string_view RankTopology::RankInfo::hostname_view() const noexcept {
     return {hostname.data(), ::strnlen(hostname.data(), hostname.size())};
 }
 
 namespace {
+
+using FsType = RankTopology::FsType;
+using RankInfo = RankTopology::RankInfo;
+using SpillDirInfo = RankTopology::SpillDirInfo;
 
 /// Component count of @p prefix if it is a path prefix of @p path, else -1.
 std::ptrdiff_t prefix_length(
@@ -58,6 +64,35 @@ std::ptrdiff_t prefix_length(
     return prefix_end == prefix.end() ? std::distance(prefix.begin(), prefix_end) : -1;
 }
 
+}  // namespace
+
+RankTopology::SpillDirInfo detail::classify_spill_dir(
+    std::filesystem::path const& dir, std::span<Mount const> mounts
+) {
+    Mount const* best = nullptr;
+    std::ptrdiff_t best_len = -1;
+    for (auto const& mount : mounts) {
+        auto const len = prefix_length(
+            std::filesystem::path{mount.mount_point}.lexically_normal(), dir
+        );
+        // A mount that isn't a prefix has length -1. On a tie the later mount is the one
+        // in effect (an overmount), hence `>=`.
+        if (len >= 0 && len >= best_len) {
+            best = &mount;
+            best_len = len;
+        }
+    }
+    if (best == nullptr || !is_network_fs(best->fs_type)) {
+        return {.mount_id = 0, .fs_type = FsType::LOCAL};
+    }
+    return {
+        .mount_id = fnv1a({best->fs_type, best->source, best->mount_point}),
+        .fs_type = FsType::NETWORK
+    };
+}
+
+namespace {
+
 /// First line of a file, or "" if unreadable.
 std::string read_first_line(char const* path) {
     std::ifstream file{path};
@@ -66,8 +101,7 @@ std::string read_first_line(char const* path) {
     return line;
 }
 
-/// Classify @p spill_dir (nullptr if no `DiskResource`) by the longest network mount
-/// that contains it; `LOCAL` if none does.
+/// Classify @p spill_dir (nullptr if no `DiskResource`) against the current mounts.
 SpillDirInfo classify_spill_dir(std::filesystem::path const* spill_dir) {
     if (spill_dir == nullptr) {
         return {.mount_id = 0, .fs_type = FsType::NONE};
@@ -77,25 +111,7 @@ SpillDirInfo classify_spill_dir(std::filesystem::path const* spill_dir) {
     if (ec) {
         dir = std::filesystem::absolute(*spill_dir).lexically_normal();
     }
-
-    NetworkMount const* best = nullptr;
-    std::ptrdiff_t best_len = -1;
-    for (auto const& mount : get_network_mounts()) {
-        auto const len = prefix_length(
-            std::filesystem::path{mount.mount_point}.lexically_normal(), dir
-        );
-        if (len > best_len) {  // A mount that isn't a prefix has length -1.
-            best = &mount;
-            best_len = len;
-        }
-    }
-    if (best == nullptr) {
-        return {.mount_id = 0, .fs_type = FsType::LOCAL};
-    }
-    return {
-        .mount_id = fnv1a({best->fs_type, best->source, best->mount_point}),
-        .fs_type = FsType::NETWORK
-    };
+    return detail::classify_spill_dir(dir, get_mounts());
 }
 
 /// Collect the `RankInfo` of the calling process.
@@ -107,8 +123,10 @@ RankInfo local_rank_info(Rank rank, std::filesystem::path const* spill_dir) {
         info.hostname.fill('\0');
     }
     info.hostname.back() = '\0';
-    info.node_id =
-        fnv1a({info.hostname_view(), read_first_line("/proc/sys/kernel/random/boot_id")});
+    // The kernel boot id identifies the machine, also across containers that share the
+    // kernel but not the hostname. Fall back to the hostname if it cannot be read.
+    auto const boot_id = read_first_line("/proc/sys/kernel/random/boot_id");
+    info.node_id = boot_id.empty() ? fnv1a({info.hostname_view()}) : fnv1a({boot_id});
 
     int device = -1;
     if (cudaGetDevice(&device) != cudaSuccess) {
@@ -122,7 +140,11 @@ RankInfo local_rank_info(Rank rank, std::filesystem::path const* spill_dir) {
         info.mount_ns = static_cast<std::uint64_t>(ns_stat.st_ino);
     }
 
-    info.spill_dir = classify_spill_dir(spill_dir);
+    // Assign member-wise: copying a whole `SpillDirInfo` would also copy the
+    // indeterminate padding of the temporary over the zeroed padding of `info`.
+    auto const spill = classify_spill_dir(spill_dir);
+    info.spill_dir.mount_id = spill.mount_id;
+    info.spill_dir.fs_type = spill.fs_type;
     return info;
 }
 
@@ -167,7 +189,9 @@ std::vector<RankInfo> allgather_rankinfo(
 }  // namespace
 
 std::shared_ptr<RankTopology> RankTopology::create(
-    std::shared_ptr<Communicator> const& comm, std::shared_ptr<BufferResource> const& br
+    std::shared_ptr<Communicator> const& comm,
+    std::shared_ptr<BufferResource> const& br,
+    OpID op_id
 ) {
     RAPIDSMPF_EXPECTS(comm != nullptr, "comm cannot be null", std::invalid_argument);
     RAPIDSMPF_EXPECTS(br != nullptr, "br cannot be null", std::invalid_argument);
@@ -177,15 +201,14 @@ std::shared_ptr<RankTopology> RankTopology::create(
         local_rank_info(comm->rank(), disk != nullptr ? &disk->directory() : nullptr);
 
     // A single rank has nothing to gather. Skip setting up an AllGather, which would
-    // use the reserved OpID and reserve a zero-size buffer.
+    // reserve a zero-size buffer.
     if (comm->nranks() == 1) {
         return std::make_shared<RankTopology>(comm->rank(), std::vector<RankInfo>{local});
     }
 
     // The constructor checks `ranks[r].rank == r`.
     return std::make_shared<RankTopology>(
-        comm->rank(),
-        allgather_rankinfo(comm, detail::rank_topology_op_id, br.get(), local)
+        comm->rank(), allgather_rankinfo(comm, op_id, br.get(), local)
     );
 }
 

@@ -18,6 +18,7 @@
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/communicator/single.hpp>
 #include <rapidsmpf/config.hpp>
+#include <rapidsmpf/detail/rank_topology.hpp>
 #include <rapidsmpf/progress_thread.hpp>
 #include <rapidsmpf/rank_topology.hpp>
 
@@ -25,6 +26,9 @@
 #include "utils.hpp"
 
 using namespace rapidsmpf;
+
+using FsType = RankTopology::FsType;
+using RankInfo = RankTopology::RankInfo;
 
 extern Environment* GlobalEnvironment;
 
@@ -82,6 +86,11 @@ TEST(RankTopologyLocal, SpillVisibilityRule) {
 
     // Only one side on the network mount.
     EXPECT_FALSE(visible(make_info(0, 7), nfs_b));
+
+    // A reader without a disk can read local files of a rank on its node, but not the
+    // files on a network mount of a rank on another node.
+    EXPECT_TRUE(visible(make_info(0, 7, FsType::NONE), make_info(1, 7)));
+    EXPECT_FALSE(visible(make_info(0, 8, FsType::NONE), nfs_b));
 }
 
 TEST(RankTopologyLocal, ConstructorValidatesRanks) {
@@ -114,7 +123,7 @@ TEST(RankTopologyLocal, GroupsRanksByNode) {
 TEST(RankTopology, CreateWithoutDisk) {
     auto const& comm = GlobalEnvironment->comm_;
     auto br = create_br();
-    auto const topo = RankTopology::create(comm, br);
+    auto const topo = RankTopology::create(comm, br, 0);
 
     ASSERT_EQ(topo->ranks().size(), static_cast<std::size_t>(comm->nranks()));
     EXPECT_EQ(topo->local().rank, comm->rank());
@@ -153,7 +162,7 @@ TEST(RankTopology, CreateWithDisk) {
     auto const& comm = GlobalEnvironment->comm_;
     TempDir dir;  // Declared before `br` so it outlives the buffer resource.
     auto br = create_br(dir.path());
-    auto const topo = RankTopology::create(comm, br);
+    auto const topo = RankTopology::create(comm, br, 0);
 
     // The test temp dir may itself be on a network filesystem.
     auto const& local = topo->local();
@@ -166,16 +175,17 @@ TEST(RankTopology, CreateWithDisk) {
 
     for (Rank r = 0; r < comm->nranks(); ++r) {
         EXPECT_TRUE(topo->info(r).has_disk());
-        // Same node and, in these tests, the same mount namespace.
+        // All test ranks run on this machine, so they share the node and, in these tests,
+        // the mount namespace.
         EXPECT_TRUE(topo->can_read_spill_files(r));
     }
 }
 
-TEST(RankTopology, CreateTwiceReusesOpID) {
+TEST(RankTopology, CreateTwiceWithTheSameOpID) {
     auto const& comm = GlobalEnvironment->comm_;
     auto br = create_br();
-    auto const first = RankTopology::create(comm, br);
-    auto const second = RankTopology::create(comm, br);
+    auto const first = RankTopology::create(comm, br, 0);
+    auto const second = RankTopology::create(comm, br, 0);
     ASSERT_EQ(first->ranks().size(), second->ranks().size());
     for (Rank r = 0; r < comm->nranks(); ++r) {
         EXPECT_EQ(first->info(r).node_id, second->info(r).node_id);
@@ -188,8 +198,45 @@ TEST(RankTopology, CreateSingleRank) {
         std::make_shared<ProgressThread>(), Logger::from_options(config::Options{})
     );
     auto br = create_br();
-    auto const topo = RankTopology::create(comm, br);
+    auto const topo = RankTopology::create(comm, br, 0);
     ASSERT_EQ(topo->ranks().size(), std::size_t{1});
     EXPECT_TRUE(std::ranges::equal(topo->node_local_ranks(), std::array<Rank, 1>{0}));
     EXPECT_EQ(topo->local().rank, 0);
+}
+
+TEST(SpillDirClassificationTest, ClassifiesByTheDeepestMount) {
+    std::vector<Mount> const mounts{
+        {"/", "nfs4", "srv:/root"},  // NFS root (diskless node).
+        {"/tmp", "tmpfs", "tmpfs"},
+        {"/home", "nfs4", "srv:/home"},
+        {"/home/scratch", "ext4", "/dev/nvme0n1"},  // Local disk under the NFS home.
+        {"/home/scratch/remote", "lustre", "mgs@tcp:/fs"},  // Network under local.
+    };
+    auto const classify = [&](char const* dir) {
+        return detail::classify_spill_dir(dir, mounts);
+    };
+
+    EXPECT_EQ(classify("/var/spill").fs_type, FsType::NETWORK);
+    EXPECT_EQ(classify("/home/u/spill").fs_type, FsType::NETWORK);
+    EXPECT_EQ(classify("/tmp/spill").fs_type, FsType::LOCAL);
+    EXPECT_EQ(classify("/tmp/spill").mount_id, 0u);
+    EXPECT_EQ(classify("/home/scratch/spill").fs_type, FsType::LOCAL);
+    EXPECT_EQ(classify("/home/scratch/remote/spill").fs_type, FsType::NETWORK);
+    // Matching is by path component, not by string prefix.
+    EXPECT_EQ(classify("/tmp2/spill").fs_type, FsType::NETWORK);
+
+    // Different network mounts have different fingerprints.
+    EXPECT_NE(classify("/var/spill").mount_id, classify("/home/u/spill").mount_id);
+    EXPECT_NE(classify("/var/spill").mount_id, 0u);
+}
+
+TEST(SpillDirClassificationTest, LaterMountWinsOnTheSameMountPoint) {
+    std::vector<Mount> const mounts{
+        {"/data", "nfs4", "srv:/a"}, {"/data", "ext4", "/dev/sdb"},  // Overmount.
+    };
+    EXPECT_EQ(detail::classify_spill_dir("/data/x", mounts).fs_type, FsType::LOCAL);
+}
+
+TEST(SpillDirClassificationTest, NoMountsIsLocal) {
+    EXPECT_EQ(detail::classify_spill_dir("/data/x", {}).fs_type, FsType::LOCAL);
 }

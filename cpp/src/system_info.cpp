@@ -25,6 +25,7 @@
 #include <rapidsmpf/detail/system_info.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/system_info.hpp>
+#include <rapidsmpf/utils/misc.hpp>
 
 
 #if RAPIDSMPF_HAVE_NUMA
@@ -266,30 +267,31 @@ std::uint64_t get_host_memory_per_gpu() {
     return ret;
 }
 
-namespace {
+bool is_network_fs(std::string_view fs_type) noexcept {
+    static constexpr std::array<std::string_view, 18> network_fs_types{
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb3",
+        "smbfs",
+        "ceph",
+        "lustre",
+        "gpfs",
+        "beegfs",
+        "glusterfs",
+        "afs",
+        "wekafs",
+        "orangefs",
+        "pvfs2",
+        "fuse.glusterfs",
+        "fuse.juicefs",
+        "fuse.sshfs",
+        "fuse.s3fs"
+    };
+    return contains(network_fs_types, fs_type);
+}
 
-/// Filesystem types of `/proc/self/mounts` that are network-backed. An explicit
-/// allow-list, so local and pseudo filesystems (including other FUSE mounts) are skipped.
-constexpr std::array<std::string_view, 14> network_fs_types{
-    "nfs",
-    "nfs4",
-    "cifs",
-    "smb3",
-    "smbfs",
-    "ceph",
-    "lustre",
-    "gpfs",
-    "beegfs",
-    "glusterfs",
-    "afs",
-    "fuse.glusterfs",
-    "fuse.sshfs",
-    "fuse.s3fs"
-};
-
-}  // namespace
-
-std::vector<NetworkMount> detail::parse_network_mounts(std::istream& mounts) {
+std::vector<Mount> detail::parse_mounts(std::istream& mounts) {
     // A row is "<source> <mount point> <fs type> <options> <dump> <pass>". Whitespace
     // inside the source and the mount point is escaped as octal (`\040` for a space,
     // `\134` for a backslash, ...), so splitting on whitespace is safe.
@@ -320,16 +322,14 @@ std::vector<NetworkMount> detail::parse_network_mounts(std::istream& mounts) {
         return decoded;
     };
 
-    std::vector<NetworkMount> ret;
+    std::vector<Mount> ret;
     std::string line;
     while (std::getline(mounts, line)) {
         std::istringstream row{line};
         std::string source;
         std::string mount_point;
         std::string fs_type;
-        if (!(row >> source >> mount_point >> fs_type)
-            || std::ranges::find(network_fs_types, fs_type) == network_fs_types.end())
-        {
+        if (!(row >> source >> mount_point >> fs_type)) {
             continue;
         }
         ret.push_back(
@@ -341,13 +341,10 @@ std::vector<NetworkMount> detail::parse_network_mounts(std::istream& mounts) {
     return ret;
 }
 
-std::span<NetworkMount const> get_network_mounts() {
-    static std::vector<NetworkMount> const ret = [] {
-        // An unreadable mount table (e.g. no /proc) gives no mounts.
-        std::ifstream mounts{"/proc/self/mounts"};
-        return detail::parse_network_mounts(mounts);
-    }();
-    return ret;
+std::vector<Mount> get_mounts() {
+    // An unreadable mount table (e.g. no /proc) gives no mounts.
+    std::ifstream mounts{"/proc/self/mounts"};
+    return detail::parse_mounts(mounts);
 }
 
 }  // namespace rapidsmpf

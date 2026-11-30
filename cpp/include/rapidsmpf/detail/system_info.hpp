@@ -15,14 +15,14 @@
 namespace rapidsmpf::detail {
 
 /**
- * @brief Parse the network filesystem mounts out of a mount table.
+ * @brief Parse a mount table.
  *
- * Rows of non-network filesystems, and rows that cannot be parsed, are skipped.
+ * Rows that cannot be parsed are skipped.
  *
  * @param mounts Stream with a mount table in the format of `/proc/self/mounts`.
- * @return The network mounts, in table order.
+ * @return All mounts, in table order.
  */
-[[nodiscard]] std::vector<NetworkMount> parse_network_mounts(std::istream& mounts);
+[[nodiscard]] std::vector<Mount> parse_mounts(std::istream& mounts);
 
 /**
  * @brief Number of GPUs that share the host memory of a NUMA node.
