@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <ranges>
@@ -17,6 +18,7 @@
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
+#include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
@@ -349,9 +351,13 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
         !locally_finished_.load(std::memory_order_acquire),
         "Can't insert after locally indicating finished"
     );
-    // Insert each chunk into the inbox.
-    for (auto& [pid, packed_data] : chunks) {
+    // Insert each chunk into the inbox. Erase entries as they are consumed, so if a
+    // later one throws, the caller can retry the map without duplicating earlier chunks
+    // or dereferencing their moved-from PackedData.
+    for (auto it = chunks.begin(); it != chunks.end();) {
+        auto& [pid, packed_data] = *it;
         if (packed_data.empty()) {  // skip empty packed data
+            it = chunks.erase(it);
             continue;
         }
 
@@ -389,6 +395,16 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
                 try {
                     data = br_->move(std::move(data), *reservation);
                 } catch (...) {
+                    try {
+                        comm_->logger()->warn(
+                            "opportunistic spill while inserting partition ",
+                            pid,
+                            " failed; keeping it in device memory: ",
+                            rapidsmpf::detail::exception_message(std::current_exception())
+                        );
+                    } catch (...) {
+                        // Reporting is best effort under memory pressure.
+                    }
                 }
                 chunk.set_data_buffer(std::move(data));
             }
@@ -396,6 +412,7 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
         } else {
             insert(create_chunk(pid, std::move(packed_data)));
         }
+        it = chunks.erase(it);
     }
 
     // Spill if current available device memory is still negative. All chunks have been
@@ -404,6 +421,14 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
     try {
         std::ignore = br_->spill_manager().spill_to_make_headroom(0);
     } catch (...) {
+        try {
+            comm_->logger()->warn(
+                "post-insert spill failed: ",
+                rapidsmpf::detail::exception_message(std::current_exception())
+            );
+        } catch (...) {
+            // Reporting is best effort under memory pressure.
+        }
     }
 }
 
