@@ -386,10 +386,14 @@ cdef class Channel:
     Notes
     -----
     Every channel must eventually be drained (``drain``) or shut down
-    (``shutdown``). Until then, a consumer waiting in ``recv`` does not return.
-    ``drain`` delivers every message already sent. After ``shutdown``, messages
-    sent but not yet received are never delivered and are discarded no later
-    than when the channel is destroyed.
+    (``shutdown``). Until then, a ``recv`` on an empty channel waits
+    indefinitely (it never returns an empty message). ``drain`` delivers every
+    message whose ``send`` completed before ``drain`` was called. After
+    ``shutdown``, messages sent but not yet received are never delivered and
+    are discarded no later than when the channel is destroyed.
+
+    There is no implied ordering between metadata messages (``send_metadata``)
+    and ordinary messages.
     """
     def __init__(self):
         raise ValueError(

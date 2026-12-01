@@ -45,9 +45,10 @@ using Semaphore = coro::semaphore<std::numeric_limits<std::ptrdiff_t>::max()>;
  * most once.
  *
  * @note Every channel must eventually be drained (`drain`) or shut down (`shutdown`).
- * Until then, a consumer waiting in `receive` does not return. `drain` delivers every
- * message already sent. After `shutdown`, messages sent but not yet received are never
- * delivered and are discarded no later than when the channel is destroyed.
+ * Until then, a `receive` on an empty channel waits indefinitely (it never returns an
+ * empty message). `drain` delivers every message whose `send` returned `true`. After
+ * `shutdown`, messages sent but not yet received are never delivered and are discarded
+ * no later than when the channel is destroyed.
  *
  * @note The `Channel` is bounded for the purposes of sending messages (via `send`), but
  * the side-channel is unbounded for the purposes of sending metadata (via
