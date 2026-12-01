@@ -379,6 +379,17 @@ cdef class Channel:
     """
     A coroutine-based, bounded channel for asynchronously sending and
     receiving `Message` objects.
+
+    Messages from a single sender are received in the order they were sent,
+    each at most once.
+
+    Notes
+    -----
+    Every channel must eventually be drained (``drain``) or shut down
+    (``shutdown``). Until then, a consumer waiting in ``recv`` does not return.
+    ``drain`` delivers every message already sent. After ``shutdown``, messages
+    sent but not yet received are never delivered and are discarded no later
+    than when the channel is destroyed.
     """
     def __init__(self):
         raise ValueError(
@@ -464,6 +475,8 @@ cdef class Channel:
         Notes
         -----
         Pending and future ``send``/``recv`` operations will complete with failure.
+        Messages sent but not yet received are never delivered and are
+        discarded no later than when the channel is destroyed.
         """
         ret = asyncio.get_running_loop().create_future()
         Py_INCREF(ret)

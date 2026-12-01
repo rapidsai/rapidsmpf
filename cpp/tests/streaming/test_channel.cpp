@@ -352,3 +352,94 @@ TEST_F(StreamingChannel, ProducerAndConsumerThrow) {
     actors.emplace_back(consumer());
     EXPECT_THROW(run_actor_network(std::move(actors)), std::runtime_error);
 }
+
+// A send that fails because the channel is shut down discards its message.
+TEST_F(StreamingChannel, SendAfterShutdownLeavesNoMessage) {
+    auto ch = ctx->create_channel();
+    coro::sync_wait(ch->shutdown());
+    bool const sent = coro::sync_wait(ch->send(Message{0, std::make_unique<int>(1), {}}));
+    EXPECT_FALSE(sent);
+    EXPECT_THAT(
+        ctx->spillable_messages()->get_content_descriptions(), ::testing::IsEmpty()
+    );
+}
+
+// A send that is suspended (the slot is full) when the channel is shut down discards
+// its message.
+TEST_F(StreamingChannel, SuspendedSendAtShutdownLeavesNoMessage) {
+    auto ch = ctx->create_channel();
+    // Fill the single slot so the next send suspends.
+    EXPECT_TRUE(coro::sync_wait(ch->send(Message{0, std::make_unique<int>(1), {}})));
+    bool sent = true;
+    auto send_task = [&]() -> Actor {
+        sent = co_await ch->send(Message{1, std::make_unique<int>(2), {}});
+    };
+    auto shutdown_task = [&]() -> Actor { co_await ch->shutdown(); };
+    coro_results(coro::sync_wait(coro::when_all(send_task(), shutdown_task())));
+    EXPECT_FALSE(sent);
+    // The failed send discarded its message. The message in the slot is discarded
+    // when the channel is destroyed.
+    EXPECT_THAT(
+        ctx->spillable_messages()->get_content_descriptions(),
+        ::testing::ElementsAre(::testing::Key(0))
+    );
+    ch.reset();
+    EXPECT_THAT(
+        ctx->spillable_messages()->get_content_descriptions(), ::testing::IsEmpty()
+    );
+}
+
+// A message the channel holds when it is shut down is discarded when the channel is
+// destroyed.
+TEST_F(StreamingChannel, ShutdownWithPendingMessageLeavesNoMessage) {
+    {
+        auto ch = ctx->create_channel();
+        EXPECT_TRUE(coro::sync_wait(ch->send(Message{0, std::make_unique<int>(1), {}})));
+        coro::sync_wait(ch->shutdown());
+    }
+    EXPECT_THAT(
+        ctx->spillable_messages()->get_content_descriptions(), ::testing::IsEmpty()
+    );
+}
+
+// A channel destroyed without being drained or shut down discards the message it
+// still holds.
+TEST_F(StreamingChannel, DestroyWithPendingMessageLeavesNoMessage) {
+    {
+        auto ch = ctx->create_channel();
+        EXPECT_TRUE(coro::sync_wait(ch->send(Message{0, std::make_unique<int>(1), {}})));
+    }
+    EXPECT_THAT(
+        ctx->spillable_messages()->get_content_descriptions(), ::testing::IsEmpty()
+    );
+}
+
+// A drain delivers every message in send order and leaves nothing in
+// `SpillableMessages`.
+TEST_F(StreamingChannel, DrainDeliversEverything) {
+    static constexpr std::uint64_t num_messages = 32;
+    auto ch = ctx->create_channel();
+    std::vector<Message> outputs;
+
+    auto producer = [this, ch]() -> Actor {
+        ShutdownAtExit c{ch};
+        co_await ctx->executor()->schedule();
+        for (std::uint64_t i = 0; i < num_messages; ++i) {
+            EXPECT_TRUE(co_await ch->send(Message{i, std::make_unique<int>(0), {}}));
+        }
+        co_await ch->drain(ctx->executor());
+    };
+
+    std::vector<Actor> actors;
+    actors.emplace_back(producer());
+    actors.emplace_back(actor::pull_from_channel(ctx, ch, outputs));
+    run_actor_network(std::move(actors));
+
+    ASSERT_EQ(outputs.size(), num_messages);
+    for (std::uint64_t i = 0; i < num_messages; ++i) {
+        EXPECT_EQ(outputs[i].sequence_number(), i);
+    }
+    EXPECT_THAT(
+        ctx->spillable_messages()->get_content_descriptions(), ::testing::IsEmpty()
+    );
+}

@@ -41,6 +41,14 @@ using Semaphore = coro::semaphore<std::numeric_limits<std::ptrdiff_t>::max()>;
  * In addition to sending messages through a channel, channel producers can communicate
  * metadata to consumers through a metadata side-channel.
  *
+ * Messages from a single sender are received in the order they were sent, each at
+ * most once.
+ *
+ * @note Every channel must eventually be drained (`drain`) or shut down (`shutdown`).
+ * Until then, a consumer waiting in `receive` does not return. `drain` delivers every
+ * message already sent. After `shutdown`, messages sent but not yet received are never
+ * delivered and are discarded no later than when the channel is destroyed.
+ *
  * @note The `Channel` is bounded for the purposes of sending messages (via `send`), but
  * the side-channel is unbounded for the purposes of sending metadata (via
  * `send_metadata`). There is no implied ordering between metadata messages and ordinary
@@ -158,7 +166,8 @@ class Channel {
      * @brief Immediately shuts down the channel.
      *
      * Any pending or future send/receive operations (including metadata messages) will
-     * complete with failure.
+     * complete with failure. Messages sent but not yet received are never delivered
+     * and are discarded no later than when the channel is destroyed.
      *
      * @return A coroutine representing the completion of the shutdown.
      */
@@ -219,8 +228,47 @@ class Channel {
     Channel(std::shared_ptr<SpillableMessages> spillable_messages)
         : sm_{std::move(spillable_messages)} {}
 
-    coro::ring_buffer<SpillableMessages::MessageId, 1> rb_;
+    /**
+     * @brief The ID of a message in `SpillableMessages`, owned by this handle.
+     *
+     * Destroying a handle that still owns its message extracts and destroys the
+     * message. Moving a handle moves the ownership.
+     */
+    class OwnedId {
+      public:
+        /**
+         * @brief Take ownership of the message with ID `id` in `sm`.
+         *
+         * @param sm The messages container, which must outlive the handle.
+         * @param id The message ID.
+         */
+        OwnedId(SpillableMessages* sm, SpillableMessages::MessageId id) noexcept
+            : sm_{sm}, id_{id} {}
+
+        ~OwnedId() noexcept;
+        OwnedId(OwnedId&& other) noexcept;
+        OwnedId& operator=(OwnedId&& other) noexcept;
+        OwnedId(OwnedId const&) = delete;
+        OwnedId& operator=(OwnedId const&) = delete;
+
+        /**
+         * @brief Extract the message and give up ownership.
+         *
+         * @return The message.
+         */
+        [[nodiscard]] Message release();
+
+      private:
+        /// @brief Extract and destroy the message, if the handle owns one.
+        void reset() noexcept;
+
+        SpillableMessages* sm_;
+        SpillableMessages::MessageId id_;
+    };
+
+    /// Declared before `rb_`, so it outlives the handles in `rb_`.
     std::shared_ptr<SpillableMessages> sm_;
+    coro::ring_buffer<OwnedId, 1> rb_;
     coro::queue<Message> metadata_;
     Metrics metrics_{};
 };
