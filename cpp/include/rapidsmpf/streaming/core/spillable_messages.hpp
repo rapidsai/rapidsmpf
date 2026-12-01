@@ -103,6 +103,16 @@ class SpillableMessages {
     [[nodiscard]] Message extract(MessageId mid);
 
     /**
+     * @brief Discard a message, if it still exists, without rethrowing a failed spill.
+     *
+     * Context shutdown can clear messages before their channels are destroyed.
+     * This cleanup operation tolerates those already-removed IDs.
+     *
+     * @param mid Message identifier.
+     */
+    void discard(MessageId mid) noexcept;
+
+    /**
      * @brief Create a deep copy of a message without removing it.
      *
      * This method duplicates the message identified by `mid` while leaving the

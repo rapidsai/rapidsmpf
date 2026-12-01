@@ -3,8 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <exception>
-#include <tuple>
 #include <utility>
 
 #include <rapidsmpf/memory/memory_type.hpp>
@@ -36,16 +34,7 @@ Message Channel::OwnedId::release() {
 
 void Channel::OwnedId::reset() noexcept {
     if (auto* sm = std::exchange(sm_, nullptr)) {
-        try {
-            std::ignore = sm->extract(id_);
-        } catch (...) {
-            // Each message has exactly one owning handle, so `extract` only throws
-            // because of an internal bug. We accept that this is fatal.
-            RAPIDSMPF_FATAL(
-                "failed to discard a channel message: "
-                + detail::exception_message(std::current_exception())
-            );
-        }
+        sm->discard(id_);
     }
 }
 

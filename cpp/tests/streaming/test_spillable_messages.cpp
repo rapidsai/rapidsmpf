@@ -515,6 +515,28 @@ TEST_F(StreamingSpillableMessages, FailedSpillIsReportedByExtract) {
     EXPECT_THROW(std::ignore = msgs.extract(mid), std::out_of_range);  // Removed.
 }
 
+TEST_F(StreamingSpillableMessages, DiscardAfterFailedSpill) {
+    SpillableMessages msgs;
+    auto cd = ContentDescription{
+        {{MemoryType::DEVICE, sizeof(int)}}, ContentDescription::Spillable::YES
+    };
+    auto mid = msgs.insert(
+        Message{
+            0,
+            std::make_unique<int>(42),
+            cd,
+            Message::Callbacks{.move = [](Message&&, MemoryReservation&) -> Message {
+                throw std::runtime_error("move failed");
+            }}
+        }
+    );
+    EXPECT_THROW(std::ignore = msgs.spill(mid, br.get()), std::runtime_error);
+    EXPECT_NO_THROW(msgs.discard(mid));
+    EXPECT_TRUE(msgs.get_content_descriptions().empty());
+    EXPECT_NO_THROW(msgs.discard(mid));
+    EXPECT_THROW(std::ignore = msgs.extract(mid), std::out_of_range);
+}
+
 TEST_F(StreamingSpillableMessages, SpillThatFailsBeforeMovingKeepsTheMessage) {
     // Without a move callback, `Message::move()` throws before touching the message.
     auto cd = ContentDescription{
