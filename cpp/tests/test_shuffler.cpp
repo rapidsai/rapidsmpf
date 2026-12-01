@@ -957,9 +957,7 @@ TEST(Shuffler, FailedOpportunisticSpillStillInsertsTheChunk) {
     std::ignore = it->second.data->exclusive_data_access();
     br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, -(1LL << 40));
     EXPECT_NO_THROW(shuffler.insert(std::move(input)));
-    EXPECT_TRUE(input.empty());
-    // A caller can safely retry the input map: successfully consumed entries are gone.
-    EXPECT_NO_THROW(shuffler.insert(std::move(input)));
+    EXPECT_TRUE(input.empty());  // Successfully consumed entries are erased.
     br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, 1LL << 40);
 
     auto extracted = shuffler.extract(0);

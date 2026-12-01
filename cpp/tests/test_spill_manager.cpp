@@ -124,7 +124,7 @@ TEST(SpillManager, SpillFunction) {
 
 TEST(SpillManager, ThrowingFunctionDoesNotBlockLowerPriorityFunctions) {
     auto br = BufferResource::create(
-        rmm::mr::get_current_device_resource_ref(), PinnedMemoryDisabled
+        rmm::mr::get_current_device_resource_ref(), PinnedMemoryDisabled, {}, std::nullopt
     );
     bool high_priority_called{false};
     bool low_priority_called{false};
@@ -152,7 +152,7 @@ TEST(SpillManager, ThrowingFunctionDoesNotBlockLowerPriorityFunctions) {
 
 TEST(SpillManager, ThrowingFunctionRethrowsIfLowerPrioritiesFallShort) {
     auto br = BufferResource::create(
-        rmm::mr::get_current_device_resource_ref(), PinnedMemoryDisabled
+        rmm::mr::get_current_device_resource_ref(), PinnedMemoryDisabled, {}, std::nullopt
     );
     br->spill_manager().add_spill_function(
         [](std::size_t, MemoryType) -> std::size_t {
