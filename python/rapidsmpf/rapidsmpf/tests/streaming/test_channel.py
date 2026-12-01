@@ -3,19 +3,26 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from typing import TYPE_CHECKING
 
 import pytest
 
+import rmm.mr
+
+from rapidsmpf.config import Options, get_environment_variables
+from rapidsmpf.memory.buffer_resource import BufferResource
 from rapidsmpf.streaming.chunks.arbitrary import ArbitraryChunk
 from rapidsmpf.streaming.core.actor import define_actor, run_actor_network
+from rapidsmpf.streaming.core.context import Context
 from rapidsmpf.streaming.core.message import Message
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
 
+    from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.streaming.core.channel import Channel
-    from rapidsmpf.streaming.core.context import Context
 
 
 def make_messages(start: int, count: int) -> list[Message[ArbitraryChunk[int]]]:
@@ -194,3 +201,35 @@ def test_consumer_raises_with_metadata(context: Context) -> None:
     ]
     with pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match="consumer failed")):
         run_actor_network(context, actors=actors)
+
+
+class Payload:
+    pass
+
+
+def test_channel_outlives_context_shutdown(comm: Communicator) -> None:
+    # Not using the `context` fixture: the channel has to outlive the context.
+    br = BufferResource(rmm.mr.CudaMemoryResource())
+    payload = Payload()
+    payload_ref = weakref.ref(payload)
+
+    @define_actor()
+    async def send_one_then_shutdown(
+        ctx: Context, ch_out: Channel[ArbitraryChunk[Payload]], chunk: Payload
+    ) -> None:
+        # Nobody receives, so the message stays in the channel after shutdown.
+        await ch_out.send(ctx, Message(0, ArbitraryChunk(chunk)))
+        await ch_out.shutdown(ctx)
+
+    with Context(comm.logger, br, Options(get_environment_variables())) as ctx:
+        ch: Channel[ArbitraryChunk[Payload]] = ctx.create_channel()
+        run_actor_network(ctx, actors=[send_one_then_shutdown(ctx, ch, payload)])
+
+    # Context shutdown frees the payload, even though `ch` is still alive.
+    del payload
+    gc.collect()
+    assert payload_ref() is None
+
+    # Destroying the channel afterwards must not abort the process.
+    del ch
+    gc.collect()
