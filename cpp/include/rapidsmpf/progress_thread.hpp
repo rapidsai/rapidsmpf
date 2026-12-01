@@ -172,7 +172,8 @@ class ProgressThread {
      *
      * Blocks until the current iteration of the event loop is done and the thread has
      * exited. Afterwards, `remove_function` returns without waiting, `add_function`
-     * throws, and functions that are not done are never called again.
+     * throws, and functions that are not done are never called again. These functions
+     * are not failed, so their error callbacks are not called.
      */
     void stop();
 

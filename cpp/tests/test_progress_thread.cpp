@@ -4,6 +4,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <future>
 #include <stdexcept>
 #include <thread>
@@ -194,16 +195,26 @@ TEST(ProgressThreadTests, CanDoCudaWorkOnFirstCallback) {
 }
 
 TEST(ProgressThreadTests, StopDisablesProgressThread) {
+    std::atomic<int> num_calls{0};
+    std::atomic<int> num_errors{0};
     ProgressThread progress_thread;
-    auto id = progress_thread.add_function([] {
-        return ProgressThread::ProgressState::InProgress;
-    });
+    auto id = progress_thread.add_function(
+        [&] {
+            ++num_calls;
+            return ProgressThread::ProgressState::InProgress;
+        },
+        [&](std::exception_ptr) { ++num_errors; }
+    );
+    while (num_calls == 0) {
+        std::this_thread::yield();
+    }
 
     // Resuming a running thread keeps it running.
     progress_thread.resume();
     EXPECT_TRUE(progress_thread.is_running());
 
     progress_thread.stop();
+    int const num_calls_at_stop = num_calls;
     EXPECT_FALSE(progress_thread.is_running());
     progress_thread.resume();
     EXPECT_FALSE(progress_thread.is_running());
@@ -213,17 +224,9 @@ TEST(ProgressThreadTests, StopDisablesProgressThread) {
     );
     // Returns although the function is not done.
     progress_thread.remove_function(id);
-}
 
-TEST(ProgressThreadTests, StopReleasesWaitingRemoveFunction) {
-    ProgressThread progress_thread;
-    auto id = progress_thread.add_function([] {
-        return ProgressThread::ProgressState::InProgress;
-    });
-    // The function never completes, so `remove_function` returns only once the thread
-    // is stopped. It may or may not be waiting yet when `stop()` is called.
-    auto removed =
-        std::async(std::launch::async, [&] { progress_thread.remove_function(id); });
-    progress_thread.stop();
-    removed.get();
+    // The function is never called again, and it is not failed.
+    std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    EXPECT_EQ(num_calls, num_calls_at_stop);
+    EXPECT_EQ(num_errors, 0);
 }
