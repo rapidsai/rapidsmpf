@@ -4,12 +4,16 @@
  */
 
 #include <cstdint>
+#include <exception>
+#include <iostream>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 
+#include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/spill_manager.hpp>
 #include <rapidsmpf/nvtx.hpp>
@@ -37,13 +41,61 @@ SpillManager::SpillManager(
     : br_{br} {
     if (periodic_spill_check.has_value()) {
         periodic_spill_thread_.emplace(
-            [this]() {
+            // Only the spill thread touches `failures`.
+            [this, failures = PerMemoryType<std::size_t>{}]() mutable {
                 for (auto const mem_type : ADDRESSABLE_MEMORY_TYPES) {
-                    spill_to_make_headroom(0, mem_type);
+                    periodic_spill(mem_type, failures[mem_type]);
                 }
             },
-            *periodic_spill_check
+            *periodic_spill_check,
+            // Only reached if the loop itself fails, e.g. initializing its CUDA context,
+            // since `periodic_spill()` doesn't throw. Spilling on demand is unaffected.
+            [](std::exception_ptr error) {
+                try {
+                    std::cerr
+                        << "RapidsMPF warning: the periodic spill thread failed and "
+                           "stopped, spilling continues on demand only: "
+                        << detail::exception_message(error) << std::endl;
+                } catch (...) {
+                    // Reporting must not turn a recoverable thread failure into a fatal
+                    // error, especially when the process is under memory pressure.
+                }
+            }
         );
+    }
+}
+
+void SpillManager::periodic_spill(MemoryType mem_type, std::size_t& failures) noexcept {
+    try {
+        std::ignore = spill_to_make_headroom(0, mem_type);
+    } catch (...) {
+        // A spill function threw, e.g. because a buffer could not be allocated in the
+        // memory type it spills to. The spill functions leave data they could not move
+        // where it is (or, for streaming messages, report the loss on extraction), so
+        // keep going: the next periodic or on-demand spill retries. Report the first
+        // failure of a streak, not every iteration.
+        if (failures++ == 0) {
+            try {
+                std::cerr << "RapidsMPF warning: periodic spill from "
+                          << to_string(mem_type) << " failed, will retry: "
+                          << detail::exception_message(std::current_exception())
+                          << std::endl;
+            } catch (...) {
+                // This function is noexcept and runs under memory pressure. Failure to
+                // report a recoverable spill error must not terminate the process.
+            }
+        }
+        return;
+    }
+    if (failures > 0) {
+        try {
+            std::cerr << "RapidsMPF warning: periodic spill from " << to_string(mem_type)
+                      << " no longer fails, after " << failures << " failed attempt(s)"
+                      << std::endl;
+        } catch (...) {
+            // Best-effort reporting, as above.
+        }
+        failures = 0;
     }
 }
 
@@ -110,11 +162,24 @@ std::size_t SpillManager::spill_unsafe(std::size_t amount, MemoryType mem_type) 
     InFlightGuard const in_flight{.self = this, .mem_type = mem_type};
 
     std::size_t spilled{0};
+    std::exception_ptr first_error;
     for (auto const [_, fid] : spill_function_priorities_) {
         if (spilled >= amount) {
             break;
         }
-        spilled += spill_functions_.at(fid)(amount - spilled, mem_type);
+        try {
+            spilled += spill_functions_.at(fid)(amount - spilled, mem_type);
+        } catch (...) {
+            // A failed target must not prevent lower-priority spill functions from
+            // making headroom. Keep the first error in case they cannot satisfy the
+            // request.
+            if (first_error == nullptr) {
+                first_error = std::current_exception();
+            }
+        }
+    }
+    if (first_error != nullptr && spilled < amount) {
+        std::rethrow_exception(first_error);
     }
     return spilled;
 }
