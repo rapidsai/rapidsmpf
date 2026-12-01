@@ -110,7 +110,7 @@ class SpillableMessages {
      *
      * @param mid Message identifier.
      */
-    void discard(MessageId mid);
+    void discard(MessageId mid) noexcept;
 
     /**
      * @brief Create a deep copy of a message without removing it.
