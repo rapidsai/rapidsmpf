@@ -192,3 +192,38 @@ TEST(ProgressThreadTests, CanDoCudaWorkOnFirstCallback) {
         std::rethrow_exception(eptr);
     }
 }
+
+TEST(ProgressThreadTests, StopDisablesProgressThread) {
+    ProgressThread progress_thread;
+    auto id = progress_thread.add_function([] {
+        return ProgressThread::ProgressState::InProgress;
+    });
+
+    // Resuming a running thread keeps it running.
+    progress_thread.resume();
+    EXPECT_TRUE(progress_thread.is_running());
+
+    progress_thread.stop();
+    EXPECT_FALSE(progress_thread.is_running());
+    progress_thread.resume();
+    EXPECT_FALSE(progress_thread.is_running());
+    EXPECT_THROW(
+        progress_thread.add_function([] { return ProgressThread::ProgressState::Done; }),
+        std::logic_error
+    );
+    // Returns although the function is not done.
+    progress_thread.remove_function(id);
+}
+
+TEST(ProgressThreadTests, StopReleasesWaitingRemoveFunction) {
+    ProgressThread progress_thread;
+    auto id = progress_thread.add_function([] {
+        return ProgressThread::ProgressState::InProgress;
+    });
+    // The function never completes, so `remove_function` returns only once the thread
+    // is stopped. It may or may not be waiting yet when `stop()` is called.
+    auto removed =
+        std::async(std::launch::async, [&] { progress_thread.remove_function(id); });
+    progress_thread.stop();
+    removed.get();
+}

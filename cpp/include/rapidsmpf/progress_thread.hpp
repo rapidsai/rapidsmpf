@@ -168,7 +168,11 @@ class ProgressThread {
     ~ProgressThread();
 
     /**
-     * @brief Stop the thread, blocking until all functions are done.
+     * @brief Stop the thread.
+     *
+     * Blocks until the current iteration of the event loop is done and the thread has
+     * exited. Afterwards, `remove_function` returns without waiting, `add_function`
+     * throws, and functions that are not done are never called again.
      */
     void stop();
 
@@ -187,6 +191,7 @@ class ProgressThread {
      * @return The unique ID of the function that was registered.
      *
      * @throws Rethrows the exception that made the progress thread fail, if any.
+     * @throws std::logic_error if the progress thread is stopped.
      */
     FunctionID add_function(Function&& function, ErrorCallback&& on_error = nullptr);
 
@@ -249,6 +254,7 @@ class ProgressThread {
     std::shared_ptr<Statistics> statistics_;
     std::exception_ptr thread_error_{};  ///< Set if the progress thread itself failed.
     bool active_{false};
+    bool stopped_{false};  ///< Set by `stop()`, the thread never runs again.
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     FunctionIndex next_function_id_{0};
