@@ -4,9 +4,11 @@
  */
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <optional>
+#include <string_view>
 
 #include <cuda/stream>
 
@@ -24,9 +26,27 @@ class BufferResource;
  *
  * Each resource atomically creates and exclusively owns its directory. The directory
  * is removed when the resource is destroyed.
+ *
+ * A file can be handed over to another resource, possibly in another process, by
+ * marking it with `mark_handed_over()` and passing the marked path to the new owner,
+ * which takes it with `adopt()`. The destructor waits for marked files to be adopted
+ * before it removes the directory.
  */
 class DiskResource : public BackRefMixin<BufferResource> {
   public:
+    /// Suffix of files under `directory()` that were handed over but not yet adopted.
+    static constexpr std::string_view handoff_suffix = ".handoff";
+
+    /// How long the destructor waits for handed-over files to be adopted.
+    static constexpr std::chrono::seconds handoff_timeout{60};
+
+    /**
+     * @brief Wait for handed-over files to be adopted, then remove the directory.
+     *
+     * Polls once a second for files marked with `mark_handed_over()` to leave
+     * `directory()`, for up to `handoff_timeout`. Returns at once if there are none.
+     * Files still there after the timeout are left in place and an error is logged.
+     */
     ~DiskResource() noexcept;
 
     DiskResource(DiskResource const&) = delete;
@@ -143,11 +163,30 @@ class DiskResource : public BackRefMixin<BufferResource> {
     ) const;
 
     /**
+     * @brief Mark a file under `directory()` as handed over to another owner.
+     *
+     * Renames @p path in place to @p path + `handoff_suffix`. The new owner takes the
+     * marked file with `adopt()`, which moves it out of this directory. Until then, the
+     * destructor of this resource waits for it (see `~DiskResource()`).
+     *
+     * @param path Existing regular file directly under `directory()`, not yet marked.
+     * @return The marked path, to pass to the new owner.
+     * @throws std::invalid_argument if @p path is not an existing regular file or is
+     *         already marked.
+     * @throws std::runtime_error if the rename fails.
+     */
+    [[nodiscard]] std::filesystem::path mark_handed_over(
+        std::filesystem::path const& path
+    ) const;
+
+    /**
      * @brief Take ownership of a file by placing it under `directory()`.
      *
      * If @p path is already directly under `directory()` (compared by device and inode,
-     * so equivalent spellings of the directory match), it is returned unchanged.
-     * Otherwise the file is relocated to a new unique path under `directory()`.
+     * so equivalent spellings of the directory match) and is not marked as handed over,
+     * it is returned unchanged.
+     * Otherwise the file is relocated to a new unique path under `directory()`, which
+     * also drops the `handoff_suffix` of a handed-over file.
      * This uses `rename(2)` (atomic, no copy) and, if @p path is on a different
      * filesystem, falls back to copying the file and removing the source, which is
      * proportional to the file size. If relocation fails, the source is left in place

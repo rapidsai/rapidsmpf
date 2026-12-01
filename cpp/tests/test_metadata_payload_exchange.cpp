@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -21,6 +23,7 @@
 
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
+#include <rapidsmpf/disk/disk_resource.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
@@ -980,7 +983,7 @@ TEST_F(MetadataPayloadExchangeTest, SendsDiskPayloadByPath) {
     finish_and_wait();
 }
 
-TEST_F(MetadataPayloadExchangeTest, IsNotIdleUntilHandoffIsTakenOver) {
+TEST_F(MetadataPayloadExchangeTest, SenderWaitsUntilHandoffIsTakenOver) {
     if (comm->nranks() < 2) {
         GTEST_SKIP() << "Test requires at least 2 ranks";
     }
@@ -993,6 +996,10 @@ TEST_F(MetadataPayloadExchangeTest, IsNotIdleUntilHandoffIsTakenOver) {
 
     auto msg = make_disk_message(*disk_br, next_rank, {0x07}, data_size);
     auto const sent_path = msg->data()->get_storage<Buffer::DiskBufferT>()->path();
+    std::filesystem::path const marked_path{
+        sent_path.native() + std::string{DiskResource::handoff_suffix}
+    };
+    auto const disk_dir = disk_br->disk_resource()->directory();
     comm_interface->send(std::move(msg));
     comm_interface->finish();
 
@@ -1005,11 +1012,18 @@ TEST_F(MetadataPayloadExchangeTest, IsNotIdleUntilHandoffIsTakenOver) {
     }
     ASSERT_TRUE(comm_interface->is_idle());
 
-    // Without any barrier: once this rank is idle, its receiver has taken over the file,
-    // so the sender's spill directory may be removed.
+    // The file was handed over under its marked path.
     EXPECT_FALSE(std::filesystem::exists(sent_path));
     ASSERT_EQ(received.size(), 1);
     verify_disk_content(*disk_br, received[0]->release_data(), data_size);
+
+    // Without any barrier: destroying this rank's disk resource waits until its receiver
+    // has taken over the marked file, after which the spill directory is gone.
+    received.clear();
+    comm_interface.reset();
+    disk_br.reset();
+    EXPECT_FALSE(std::filesystem::exists(marked_path));
+    EXPECT_FALSE(std::filesystem::exists(disk_dir));
 }
 
 TEST_F(MetadataPayloadExchangeTest, RetainsDiskPayload) {
@@ -1044,6 +1058,52 @@ TEST_F(MetadataPayloadExchangeTest, RetainsDiskPayload) {
     EXPECT_TRUE(std::filesystem::exists(sent_path));
     verify_disk_content(*disk_br, sent[0]->release_data(), data_size);
     finish_and_wait();
+}
+
+TEST_F(MetadataPayloadExchangeTest, SenderWaitsUntilRetainedHandoffIsTakenOver) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr std::size_t data_size = 4096;
+
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+    use_disk_handoff(*disk_br);
+    auto const disk_dir = disk_br->disk_resource()->directory();
+
+    auto msg = make_disk_message(
+        *disk_br, next_rank, {0x07}, data_size, MetadataPayloadExchange::AfterSend::RETAIN
+    );
+    auto const sent_path = msg->data()->get_storage<Buffer::DiskBufferT>()->path();
+    comm_interface->send(std::move(msg));
+
+    auto received = receive(1);
+    auto sent = release_sent(1);
+    ASSERT_EQ(received.size(), 1);
+    ASSERT_EQ(sent.size(), 1);
+    verify_disk_content(*disk_br, received[0]->release_data(), data_size);
+
+    // Only the clone is marked as handed over. The retained original keeps its name,
+    // and the clone may or may not have been taken over by the receiver yet.
+    for (auto const& entry : std::filesystem::directory_iterator{disk_dir}) {
+        EXPECT_TRUE(
+            entry.path() == sent_path
+            || entry.path().native().ends_with(DiskResource::handoff_suffix)
+        ) << "unexpected file "
+          << entry.path();
+    }
+    EXPECT_TRUE(std::filesystem::exists(sent_path));
+    verify_disk_content(*disk_br, sent[0]->release_data(), data_size);
+    EXPECT_FALSE(std::filesystem::exists(sent_path));
+
+    // Without any barrier: destroying this rank's disk resource waits until its receiver
+    // has taken over the clone. The directory is removed only if it is empty, so its
+    // removal shows that no handed-over file was left behind.
+    finish_and_wait();
+    comm_interface.reset();
+    disk_br.reset();
+    EXPECT_FALSE(std::filesystem::exists(disk_dir));
 }
 
 TEST_F(MetadataPayloadExchangeTest, KeepsOrderWithDiskPayloads) {

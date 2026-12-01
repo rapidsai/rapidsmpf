@@ -4,12 +4,14 @@
  */
 
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -36,6 +38,20 @@ namespace {
 void remove_ignoring_errors(std::filesystem::path const& path) noexcept {
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+}
+
+/// Number of files under @p dir marked as handed over, or 0 if @p dir cannot be read.
+std::size_t count_handed_over(std::filesystem::path const& dir) noexcept {
+    std::size_t count{0};
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it{dir, ec}, end; !ec && it != end;
+         it.increment(ec))
+    {
+        if (it->path().native().ends_with(DiskResource::handoff_suffix)) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 }  // namespace
@@ -65,6 +81,19 @@ DiskResource::DiskResource(std::filesystem::path dir_prefix) {
 }
 
 DiskResource::~DiskResource() noexcept {
+    // Wait for the new owners of handed-over files to move them out of `dir_`, so that
+    // removing `dir_` (or a parent of it) does not lose them.
+    auto pending = count_handed_over(dir_);
+    auto const deadline = std::chrono::steady_clock::now() + handoff_timeout;
+    while (pending > 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::seconds{1});
+        pending = count_handed_over(dir_);
+    }
+    if (pending > 0) {
+        std::cerr << "Error: " << pending << " handed-over file(s) in DiskResource "
+                  << "directory '" << dir_ << "' were not adopted within "
+                  << handoff_timeout.count() << "s; leaving them in place\n";
+    }
     std::error_code ec;
     std::filesystem::remove(dir_, ec);
     if (ec) {
@@ -319,6 +348,31 @@ std::filesystem::path DiskResource::clone(
     return new_path.release();
 }
 
+std::filesystem::path DiskResource::mark_handed_over(
+    std::filesystem::path const& path
+) const {
+    RAPIDSMPF_EXPECTS(
+        std::filesystem::is_regular_file(path),
+        "cannot hand over " + path.string() + ": not a regular file",
+        std::invalid_argument
+    );
+    RAPIDSMPF_EXPECTS(
+        !path.native().ends_with(handoff_suffix),
+        "cannot hand over " + path.string() + ": already handed over",
+        std::invalid_argument
+    );
+    auto marked = path;
+    marked += handoff_suffix;
+    std::error_code ec;
+    std::filesystem::rename(path, marked, ec);
+    RAPIDSMPF_EXPECTS(
+        !ec,
+        "failed to hand over " + path.string() + ": " + ec.message(),
+        std::runtime_error
+    );
+    return marked;
+}
+
 std::filesystem::path DiskResource::adopt(std::filesystem::path const& path) const {
     RAPIDSMPF_EXPECTS(
         std::filesystem::is_regular_file(path),
@@ -328,8 +382,10 @@ std::filesystem::path DiskResource::adopt(std::filesystem::path const& path) con
     // Compare directories by device and inode, not by path text, so that relative paths,
     // `./` and symlinked parents of `dir_` are recognized. On error `equivalent()`
     // returns false and we fall through to relocation, which is always safe.
+    // A handed-over file is always relocated, which drops its `handoff_suffix`.
     std::error_code ec;
-    if (std::filesystem::equivalent(
+    if (!path.native().ends_with(handoff_suffix)
+        && std::filesystem::equivalent(
             std::filesystem::absolute(path, ec).parent_path(), dir_, ec
         ))
     {

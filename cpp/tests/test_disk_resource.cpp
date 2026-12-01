@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -338,6 +339,70 @@ TEST_F(DiskResourceTest, CloneRejectsMissingSource) {
     );
     // Nothing is left behind.
     EXPECT_TRUE(std::filesystem::is_empty(disk_->directory()));
+}
+
+TEST_F(DiskResourceTest, MarkHandedOverRenamesInPlace) {
+    auto const path = disk_->create_unique_path();
+    auto const pattern = make_pattern(1024);
+    EXPECT_EQ(
+        disk_->write(path, pattern.data(), pattern.size(), stream_), pattern.size()
+    );
+
+    auto const marked = disk_->mark_handed_over(path);
+    EXPECT_EQ(marked.native(), path.native() + std::string{DiskResource::handoff_suffix});
+    EXPECT_FALSE(std::filesystem::exists(path));
+    check_file_contents(marked, 0, pattern);
+
+    // Marking twice or marking a missing file is rejected.
+    EXPECT_THROW(std::ignore = disk_->mark_handed_over(marked), std::invalid_argument);
+    EXPECT_THROW(std::ignore = disk_->mark_handed_over(path), std::invalid_argument);
+
+    // Adopting the marked file, even into the same resource, drops the suffix.
+    auto const adopted = disk_->adopt(marked);
+    EXPECT_EQ(adopted.parent_path(), disk_->directory());
+    EXPECT_FALSE(adopted.native().ends_with(DiskResource::handoff_suffix));
+    EXPECT_FALSE(std::filesystem::exists(marked));
+    check_file_contents(adopted, 0, pattern);
+    ASSERT_TRUE(std::filesystem::remove(adopted));
+}
+
+TEST(DiskResource, DestructorWaitsForHandedOverFiles) {
+    if (GlobalEnvironment->type() != TestEnvironmentType::SINGLE) {
+        GTEST_SKIP() << "Disk I/O tests run only in the single-process environment";
+    }
+    TempDir disk_dir;
+    auto make_br = [&] {
+        return BufferResource::create(
+            rmm::mr::get_current_device_resource_ref(),
+            PinnedMemoryDisabled,
+            {},
+            std::nullopt,
+            std::make_shared<StreamPool>(1),
+            Statistics::disabled(),
+            disk_dir.path()
+        );
+    };
+    auto sender = make_br();
+    auto receiver = make_br();
+    auto const sender_dir = sender->disk_resource()->directory();
+    auto const marked = sender->disk_resource()->mark_handed_over(
+        sender->disk_resource()->create_unique_path()
+    );
+
+    // The receiver adopts the file only after the sender started to destroy its resource.
+    std::atomic<bool> adopted{false};
+    std::filesystem::path adopted_path;
+    std::thread adopter{[&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1500});
+        adopted_path = receiver->disk_resource()->adopt(marked);
+        adopted = true;
+    }};
+    sender.reset();
+    EXPECT_TRUE(adopted) << "the destructor did not wait for the handed-over file";
+    EXPECT_FALSE(std::filesystem::exists(sender_dir));
+    adopter.join();
+    EXPECT_TRUE(std::filesystem::exists(adopted_path));
+    ASSERT_TRUE(std::filesystem::remove(adopted_path));
 }
 
 TEST_F(DiskResourceTest, FlushDoesNotThrow) {
