@@ -416,8 +416,6 @@ TEST_F(StreamingChannel, DestroyWithPendingMessageLeavesNoMessage) {
     );
 }
 
-// A drain delivers every message in send order and leaves nothing in
-// `SpillableMessages`.
 TEST_F(StreamingChannel, ChannelOutlivesContextShutdown) {
     auto ch = ctx->create_channel();
     auto payload = std::make_shared<int>(42);
@@ -435,6 +433,8 @@ TEST_F(StreamingChannel, ChannelOutlivesContextShutdown) {
     ch.reset();
 }
 
+// A drain delivers every message in send order and leaves nothing in
+// `SpillableMessages`.
 TEST_F(StreamingChannel, DrainDeliversEverything) {
     static constexpr std::uint64_t num_messages = 32;
     auto ch = ctx->create_channel();
