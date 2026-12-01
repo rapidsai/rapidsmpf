@@ -647,6 +647,19 @@ TEST_P(StreamingMemoryReserveOrWait, ReserveMemoryHelperDefaultOverbookingDisabl
     }(ctx_with_no_overbook));
 }
 
+TEST_P(StreamingMemoryReserveOrWait, InvalidTimeoutLeavesNoSpillFunction) {
+    config::Options options{{{"memory_reserve_timeout", config::OptionValue("5x")}}};
+    EXPECT_THROW(
+        std::ignore = std::make_shared<Context>(
+            options, GlobalEnvironment->comm_->logger(), ctx->executor(), ctx->br()
+        ),
+        std::invalid_argument
+    );
+    // A spill function left by the failed construction would access the destroyed
+    // `Context` here.
+    EXPECT_NO_THROW(std::ignore = br->spill_manager().spill(1, MemoryType::DEVICE));
+}
+
 TEST_P(StreamingMemoryReserveOrWait, StatisticsRecordWaitAvoided) {
     auto [br_stats, stats] = make_br_with_stats(/* limit = */ 1024);
     MemoryReserveOrWait mrow{

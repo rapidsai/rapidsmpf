@@ -70,13 +70,6 @@ SparseAlltoall::SparseAlltoall(
             std::invalid_argument
         );
     }
-    // SparseAlltoall isn't movable, so the spill function can capture `this`.
-    spill_function_id_ = br_->spill_manager().add_spill_function(
-        [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
-            return spill(amount, mem_type);
-        },
-        /* priority = */ 0
-    );
     // The peers are the union of the sources and the destinations.
     std::set<Rank> peers{srcs_.begin(), srcs_.end()};
     peers.insert(dsts_.begin(), dsts_.end());
@@ -96,6 +89,14 @@ SparseAlltoall::SparseAlltoall(
     );
     function_id_ =
         comm_->progress_thread()->add_function([this]() { return event_loop(); });
+    // SparseAlltoall isn't movable, so the spill function can capture `this`. This
+    // must be the last statement that can throw, since only the destructor removes it.
+    spill_function_id_ = br_->spill_manager().add_spill_function(
+        [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
+            return spill(amount, mem_type);
+        },
+        /* priority = */ 0
+    );
 }
 
 SparseAlltoall::~SparseAlltoall() noexcept {
