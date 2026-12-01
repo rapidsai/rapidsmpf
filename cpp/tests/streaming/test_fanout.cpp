@@ -670,3 +670,69 @@ TEST_P(StreamingFanoutWithMemType, OutputsInDestMemType) {
         }));
     }
 }
+
+// An unbounded fanout purges a staged message whose spill failed after every output
+// received its copy, without an error.
+TEST_F(BaseStreamingFanout, PurgeAfterFailedSpill) {
+    auto cd = ContentDescription{
+        {{MemoryType::DEVICE, sizeof(int)}}, ContentDescription::Spillable::YES
+    };
+    Message::Callbacks callbacks{
+        .copy =
+            [](Message const& msg, MemoryReservation&) {
+                return Message{
+                    msg.sequence_number(),
+                    std::make_unique<int>(msg.get<int>()),
+                    ContentDescription{},
+                    msg.callbacks()
+                };
+            },
+        // `Message::move()` resets the message when the callback throws, so the spill
+        // loses the payload.
+        .move = [](Message&&, MemoryReservation&) -> Message {
+            throw std::runtime_error("move failed");
+        }
+    };
+
+    auto in = ctx->create_channel();
+    std::vector<std::shared_ptr<Channel>> outs{
+        ctx->create_channel(), ctx->create_channel()
+    };
+    auto driver = [&]() -> Actor {
+        ShutdownAtExit shutdown{in, outs[0], outs[1]};
+        co_await ctx->executor()->schedule();
+        // Each input is received from every output before the next is sent. The
+        // fanout purges message 0 at the latest when it receives message 3.
+        for (std::uint64_t seq = 0; seq < 4; ++seq) {
+            EXPECT_TRUE(
+                co_await in->send(
+                    Message{
+                        seq, std::make_unique<int>(static_cast<int>(seq)), cd, callbacks
+                    }
+                )
+            );
+            for (auto& out : outs) {
+                EXPECT_EQ((co_await out->receive()).sequence_number(), seq);
+            }
+            if (seq == 0) {
+                // Every output received a copy, only the staged message remains.
+                EXPECT_THROW(
+                    std::ignore =
+                        ctx->br()->spill_manager().spill(sizeof(int), MemoryType::DEVICE),
+                    std::runtime_error
+                );
+            }
+        }
+        co_await in->drain(ctx->executor());
+        for (auto& out : outs) {
+            EXPECT_TRUE((co_await out->receive()).empty());
+        }
+    };
+    coro_results(
+        coro::sync_wait(
+            coro::when_all(
+                actor::fanout(ctx, in, outs, FanoutPolicy::UNBOUNDED), driver()
+            )
+        )
+    );
+}
