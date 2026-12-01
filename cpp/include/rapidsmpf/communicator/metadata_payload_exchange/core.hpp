@@ -88,7 +88,9 @@ namespace rapidsmpf::communicator {
  *   delivered, so received messages may be disk-backed. The move blocks `progress()`
  *   while the payload is written. Without a disk resource, the payload is delivered in
  *   the forced buffer.
- * - Only payloads in `sendable_memory_types()` of their destination can be sent.
+ * - Only payloads in `sendable_memory_types()` of their destination can be sent. It
+ *   may include `DISK` when the destination can read this rank's spill files, in which
+ *   case the destination receives a disk-backed payload.
  */
 class MetadataPayloadExchange {
   public:
@@ -146,6 +148,24 @@ class MetadataPayloadExchange {
             std::unique_ptr<Buffer> data = nullptr,
             AfterSend after_send = AfterSend::DISCARD
         );
+
+        /**
+         * @brief Destructor.
+         *
+         * Virtual, so that an exchange may send instances of a derived class, for example
+         * to keep state with a message until `release_sent()` returns it.
+         */
+        virtual ~Message() noexcept = default;
+
+        Message(Message&&) = default;  ///< Movable.
+        /**
+         * @brief Move assignment.
+         *
+         * @return This message.
+         */
+        Message& operator=(Message&&) = default;
+        Message(Message const&) = delete;  ///< Not copyable.
+        Message& operator=(Message const&) = delete;  ///< Not copy-assignable.
 
         /**
          * @brief Get the destination rank for outgoing or source rank for incoming
@@ -225,8 +245,8 @@ class MetadataPayloadExchange {
      * @brief Get the memory types of payloads that can be sent to a remote rank.
      *
      * Callers must only send payloads in one of these memory types. The result
-     * includes at least `ADDRESSABLE_MEMORY_TYPES`, is fixed at construction, and this
-     * method may be called from any thread.
+     * includes at least `ADDRESSABLE_MEMORY_TYPES`, and may include `DISK`. It is
+     * fixed at construction, and this method may be called from any thread.
      *
      * @param dst The destination rank.
      * @return The sendable memory types in decreasing order of preference.
@@ -290,10 +310,10 @@ class MetadataPayloadExchange {
      * @brief Release retained messages whose send has completed.
      *
      * Returns the messages sent with `AfterSend::RETAIN` whose send has completed, as
-     * detected by `progress()`. A released message is unchanged: it has its peer rank,
-     * metadata and payload, which can be reused. Messages to the same destination rank
-     * are returned in the order they were sent. No ordering is guaranteed between
-     * messages sent to different ranks.
+     * detected by `progress()`. A released message is the same `Message` object that was
+     * sent, unchanged: it has its peer rank, metadata and payload, which can be reused.
+     * Messages to the same destination rank are returned in the order they were sent. No
+     * ordering is guaranteed between messages sent to different ranks.
      *
      * @return Vector of sent messages.
      */
