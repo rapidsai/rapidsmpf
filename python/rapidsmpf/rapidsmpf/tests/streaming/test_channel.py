@@ -215,10 +215,10 @@ def test_channel_outlives_context_shutdown(comm: Communicator) -> None:
 
     @define_actor()
     async def send_one_then_shutdown(
-        ctx: Context, ch_out: Channel[ArbitraryChunk[Payload]], chunk: Payload
+        ctx: Context, ch_out: Channel[ArbitraryChunk[Payload]], obj: Payload
     ) -> None:
         # Nobody receives, so the message stays in the channel after shutdown.
-        await ch_out.send(ctx, Message(0, ArbitraryChunk(chunk)))
+        await ch_out.send(ctx, Message(0, ArbitraryChunk(obj)))
         await ch_out.shutdown(ctx)
 
     with Context(comm.logger, br, Options(get_environment_variables())) as ctx:
