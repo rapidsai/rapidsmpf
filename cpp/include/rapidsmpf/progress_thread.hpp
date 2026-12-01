@@ -199,8 +199,9 @@ class ProgressThread {
      * @brief Remove a function and stop processing it as part of the event loop.
      *
      * This function blocks until the function is done (returning `ProgressState::Done`)
-     * or has failed. The exception of a failed function is not rethrown, it is reported
-     * to the function's error callback instead.
+     * or has failed, or until the progress thread is paused, stopped or failed. The
+     * exception of a failed function is not rethrown, it is reported to the function's
+     * error callback instead.
      *
      * @param function_id The unique function ID returned by `add_function`.
      *
