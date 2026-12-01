@@ -495,6 +495,16 @@ TEST(BufferResource, AllocStatistics) {
     EXPECT_EQ(stats->get_stat("alloc-host-time").count(), 1u);
 }
 
+TEST(PackedData, MovedFromIsEmpty) {
+    auto br = create_br();
+    auto stream = br->stream_pool()->get_stream();
+    auto packed = generate_packed_data(1024, 7, stream, *br);
+    auto moved = std::move(packed);
+
+    EXPECT_TRUE(packed.empty());
+    validate_packed_data(std::move(moved), 1024, 7, stream, *br);
+}
+
 TEST(BufferResource, EnsureMemoryTypeKeepsBufferInAcceptedType) {
     auto br = BufferResource::create(rmm::mr::get_current_device_resource_ref());
     cuda::stream_ref stream{cudaStreamLegacy};
