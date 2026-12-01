@@ -10,9 +10,17 @@
 namespace rapidsmpf::streaming {
 
 SpillableMessages::MessageId SpillableMessages::insert(Message&& message) {
+    return insert(std::move(message), default_reservation_context_);
+}
+
+SpillableMessages::MessageId SpillableMessages::insert(
+    Message&& message, ReservationContext reservation_context
+) {
     std::lock_guard<std::mutex> lock(global_mutex_);
     content_descriptions_.insert({counter_, message.content_description()});
-    items_.insert({counter_, std::make_shared<Item>(std::move(message))});
+    items_.insert(
+        {counter_, std::make_shared<Item>(std::move(message), reservation_context)}
+    );
     return counter_++;
 }
 
@@ -24,7 +32,26 @@ Message SpillableMessages::extract(MessageId mid) {
 
     // If the item is being spilled, we block here until the spilling is done.
     std::unique_lock item_lock(item->mutex);
+    if (item->spill_error) {
+        std::rethrow_exception(item->spill_error);
+    }
     return std::exchange(item->message, std::nullopt).value();
+}
+
+void SpillableMessages::discard(MessageId mid) noexcept {
+    std::unique_lock global_lock(global_mutex_);
+    auto node = items_.extract(mid);
+    content_descriptions_.erase(mid);
+    global_lock.unlock();
+
+    if (node) {
+        auto& item = node.mapped();
+        std::unique_lock item_lock(item->mutex);
+        // A spill or copy may already hold this item. Taking the payload out leaves
+        // them an empty message, and it is destroyed below, after the locks are released.
+        auto doomed = std::exchange(item->message, std::nullopt);
+        item_lock.unlock();
+    }
 }
 
 Message SpillableMessages::copy(MessageId mid, MemoryReservation& reservation) {
@@ -47,6 +74,9 @@ Message SpillableMessages::copy(MessageId mid, MemoryReservation& reservation) {
         "message not found " + std::to_string(mid),
         std::out_of_range
     );
+    if (item->spill_error) {
+        std::rethrow_exception(item->spill_error);
+    }
     return item->message->copy(reservation);
 }
 
@@ -68,7 +98,7 @@ std::size_t SpillableMessages::spill(
     if (!item_lock.owns_lock()) {
         return 0;
     }
-    if (!item->message.has_value()) {
+    if (!item->message.has_value() || item->spill_error) {
         return 0;
     }
 
@@ -80,12 +110,32 @@ std::size_t SpillableMessages::spill(
     }
 
     // Spill item in-place.
-    auto res = br->try_reserve(msg.copy_cost(), preference_lt(mem_type, MEMORY_TYPES));
+    auto res = br->try_reserve(
+        msg.copy_cost(), preference_lt(mem_type, MEMORY_TYPES), item->reservation_context
+    );
     if (!res) {
         return 0;  // No target has room, leave the message where it is.
     }
-    item->message = msg.move(*res);
-    auto const new_cd = item->message.value().content_description();
+    ContentDescription new_cd;
+    try {
+        item->message = msg.move(*res);
+        new_cd = item->message.value().content_description();
+    } catch (...) {
+        if (!msg.empty()) {
+            throw;  // Failed before the move started, the message is intact.
+        }
+        // `Message::move()` has reset the message, so its payload is lost. Record the
+        // error for `extract()` and `copy()`, and describe the message as empty so that
+        // it is not picked for spilling again.
+        item->spill_error = std::current_exception();
+        item_lock.unlock();
+        std::scoped_lock lock(global_lock);
+        if (auto it = content_descriptions_.find(mid); it != content_descriptions_.end())
+        {
+            it->second = ContentDescription{};
+        }
+        throw;
+    }
     item_lock.unlock();
 
     // Update the content descriptions only if `mid` still exists.

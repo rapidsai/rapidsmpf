@@ -22,6 +22,7 @@
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
+#include <rapidsmpf/memory/reservation_events.hpp>
 #include <rapidsmpf/memory/spill.hpp>
 #include <rapidsmpf/progress_thread.hpp>
 #include <rapidsmpf/shuffler/finish_counter.hpp>
@@ -276,6 +277,43 @@ TEST(ReceivedChunks, spill_from_pinned_host_to_host) {
     EXPECT_EQ(received.spill(br.get(), data_size, MemoryType::PINNED_HOST), data_size);
     EXPECT_EQ(received.data_size(MemoryType::PINNED_HOST), 0UL);
     EXPECT_EQ(received.data_size(MemoryType::HOST), data_size);
+}
+
+TEST(ReceivedChunks, failed_spill_keeps_the_chunk) {
+    using rapidsmpf::MemoryType;
+    if (!rapidsmpf::is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "PinnedMemoryResource is not supported";
+    }
+    constexpr std::size_t n_elements = exceeds_capped_pinned_pool / sizeof(int);
+    constexpr std::size_t data_size = n_elements * sizeof(int);
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    // PINNED_HOST is the first spill target, and its allocation fails.
+    auto br = create_br_with_capped_pinned_pool();
+
+    rapidsmpf::shuffler::detail::ReceivedChunks received;
+    received.insert(
+        rapidsmpf::shuffler::detail::Chunk::from_packed_data(
+            0, 0, generate_packed_data(n_elements, 3, stream, *br)
+        )
+    );
+    try {
+        std::ignore = received.spill(br.get(), data_size);
+        GTEST_SKIP() << "the capped pinned pool served " << data_size << " bytes";
+    } catch (cuda::cuda_error const&) {
+    }
+
+    // The chunk, its payload and the accounting are unchanged.
+    EXPECT_EQ(received.data_size(MemoryType::DEVICE), data_size);
+    EXPECT_EQ(received.data_size(MemoryType::PINNED_HOST), 0UL);
+    auto chunks = received.extract(0);
+    ASSERT_EQ(chunks.size(), 1);
+    EXPECT_EQ(chunks[0].data_memory_type(), MemoryType::DEVICE);
+    rapidsmpf::PackedData packed{
+        chunks[0].release_metadata_buffer(), chunks[0].release_data_buffer()
+    };
+    EXPECT_NO_FATAL_FAILURE(
+        validate_packed_data(std::move(packed), n_elements, 3, stream, *br)
+    );
 }
 
 TEST(MetadataMessage, round_trip) {
@@ -899,6 +937,38 @@ TEST(Shuffler, InsertsDiskBackedData) {
     }
 }
 
+TEST(Shuffler, FailedOpportunisticSpillStillInsertsTheChunk) {
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    constexpr std::size_t n_elements = 1024;
+    auto br = create_br();
+    auto comm = GlobalEnvironment->split_comm();
+    ASSERT_EQ(comm->nranks(), 1);
+    rapidsmpf::shuffler::Shuffler shuffler(comm, /* op_id = */ 0, 1, br.get());
+
+    std::unordered_map<rapidsmpf::shuffler::PartID, rapidsmpf::PackedData> input;
+    auto [it, inserted] =
+        input.emplace(0, generate_packed_data(n_elements, 7, stream, *br));
+    ASSERT_TRUE(inserted);
+    auto const* const source = it->second.data.get();
+
+    // Force the opportunistic DEVICE -> HOST move, then make its copy throw. The
+    // trailing spill after insertion encounters the same locked buffer and throws too.
+    stream.sync();
+    std::ignore = it->second.data->exclusive_data_access();
+    br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, -(1LL << 40));
+    EXPECT_NO_THROW(shuffler.insert(std::move(input)));
+    EXPECT_TRUE(input.empty());  // Successfully consumed entries are erased.
+    br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, 1LL << 40);
+
+    auto extracted = shuffler.extract(0);
+    ASSERT_EQ(extracted.size(), 1);
+    ASSERT_EQ(extracted[0].data.get(), source);
+    EXPECT_EQ(extracted[0].data->mem_type(), rapidsmpf::MemoryType::DEVICE);
+    extracted[0].data->unlock();
+    validate_packed_data(std::move(extracted[0]), n_elements, 7, stream, *br);
+    shuffler.insert_finished();
+}
+
 TEST(Shuffler, SpillOnInsertAndExtraction) {
     rapidsmpf::shuffler::PartID const total_num_partitions = 2;
     auto stream = cuda::stream_ref{cudaStreamLegacy};
@@ -1071,6 +1141,61 @@ TEST(Shuffler, SpillOnInsertAccountsForReservations) {
     EXPECT_EQ(mr.get_main_record().num_current_allocs(), 0);
 
     shuffler.insert_finished();
+}
+
+// The reservations made by a Shuffler carry the context it was constructed with. With a
+// negative device limit, insert() spills every chunk through such a reservation. With
+// more than one rank, the receive buffers that the progress thread allocates carry it
+// too.
+TEST(Shuffler, ReservationContextIsRecorded) {
+    auto const context = rapidsmpf::ReservationContextCreator{}.create();
+    constexpr std::size_t n_elements = 100;
+    auto const& comm = GlobalEnvironment->comm_;
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    auto br = create_br();
+    auto const total_num_partitions =
+        rapidsmpf::safe_cast<rapidsmpf::shuffler::PartID>(comm->nranks());
+
+    // Generate the data first, since `generate_packed_data()` makes its own reservations
+    // without a context.
+    std::unordered_map<rapidsmpf::shuffler::PartID, rapidsmpf::PackedData> chunks;
+    for (rapidsmpf::shuffler::PartID pid = 0; pid < total_num_partitions; ++pid) {
+        chunks.emplace(pid, generate_packed_data(n_elements, 0, stream, *br));
+    }
+
+    br->start_reservation_event_recording();
+    {
+        rapidsmpf::shuffler::Shuffler shuffler(
+            comm,
+            0,
+            total_num_partitions,
+            br.get(),
+            rapidsmpf::shuffler::Shuffler::round_robin,
+            context
+        );
+        br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, -(1LL << 40));
+        shuffler.insert(std::move(chunks));
+        br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, 1LL << 40);
+
+        shuffler.insert_finished();
+        shuffler.wait(wait_timeout);
+        for (auto pid : shuffler.local_partitions()) {
+            EXPECT_EQ(
+                shuffler.extract(pid).size(),
+                rapidsmpf::safe_cast<std::size_t>(comm->nranks())
+            );
+        }
+    }
+    auto batch = br->stop_reservation_event_recording();
+
+    ASSERT_FALSE(batch.events.empty());
+    EXPECT_EQ(batch.dropped_event_count, 0);
+    std::int64_t delta_sum = 0;
+    for (auto const& event : batch.events) {
+        EXPECT_EQ(event.reservation_context, context);
+        delta_sum += event.byte_delta;
+    }
+    EXPECT_EQ(delta_sum, 0);
 }
 
 TEST(FinishCounterTests, zero_local_partitions_immediately_finished) {

@@ -39,7 +39,8 @@ BufferResource::BufferResource(
     std::shared_ptr<Statistics> statistics,
     std::shared_ptr<DiskResource> disk_resource,
     Duration memory_reserve_timeout,
-    AllowOverbooking allow_overbooking_by_default
+    AllowOverbooking allow_overbooking_by_default,
+    std::size_t max_reservation_events
 )
     : owning_mr_{std::move(device_mr)},
       pinned_mr_{std::move(pinned_mr)},
@@ -49,7 +50,8 @@ BufferResource::BufferResource(
       spill_manager_{this, periodic_spill_check},
       statistics_{std::move(statistics)},
       memory_reserve_timeout_{memory_reserve_timeout},
-      allow_overbooking_by_default_{allow_overbooking_by_default} {
+      allow_overbooking_by_default_{allow_overbooking_by_default},
+      max_reservation_events_{max_reservation_events} {
     // Default every limit to unlimited, then apply caller overrides.
     for (auto& limit : memory_limits_) {
         limit.store(std::numeric_limits<std::int64_t>::max(), std::memory_order_relaxed);
@@ -72,7 +74,8 @@ std::shared_ptr<BufferResource> BufferResource::create(
     std::shared_ptr<Statistics> statistics,
     std::optional<std::filesystem::path> spill_directory,
     Duration memory_reserve_timeout,
-    AllowOverbooking allow_overbooking_by_default
+    AllowOverbooking allow_overbooking_by_default,
+    std::size_t max_reservation_events
 ) {
     std::optional<PinnedMemoryResource> pinned_mr;
     if (pinned_pool_properties.has_value()) {
@@ -107,7 +110,8 @@ std::shared_ptr<BufferResource> BufferResource::create(
         std::move(statistics),
         std::move(disk_res),
         memory_reserve_timeout,
-        allow_overbooking_by_default
+        allow_overbooking_by_default,
+        max_reservation_events
     }};
 
     // Install the back-reference on the owned resources *after* construction so
@@ -144,7 +148,8 @@ std::shared_ptr<BufferResource> BufferResource::from_options(
         std::move(statistics),
         spill_dir_from_options(options),
         memory_reserve_timeout_from_options(options),
-        allow_overbooking_by_default_from_options(options)
+        allow_overbooking_by_default_from_options(options),
+        max_reservation_events_from_options(options)
     );
 }
 
@@ -180,6 +185,12 @@ std::int64_t BufferResource::memory_available(MemoryType mem_type) const noexcep
         return disk_resource_ != nullptr ? limit : 0;
     }
     return std::numeric_limits<std::int64_t>::max();
+}
+
+std::int64_t BufferResource::memory_limit(MemoryType mem_type) const noexcept {
+    return memory_limits_[static_cast<std::size_t>(mem_type)].load(
+        std::memory_order_acquire
+    );
 }
 
 void BufferResource::set_memory_limit(MemoryType mem_type, std::int64_t limit) noexcept {
@@ -238,7 +249,10 @@ PerMemoryType<std::int64_t> BufferResource::memory_available_for_reservation() c
 }
 
 std::pair<MemoryReservation, std::size_t> BufferResource::reserve(
-    MemoryType mem_type, std::size_t size, AllowOverbooking allow_overbooking
+    MemoryType mem_type,
+    std::size_t size,
+    AllowOverbooking allow_overbooking,
+    ReservationContext reservation_context
 ) {
     RAPIDSMPF_EXPECTS(
         mem_type != MemoryType::DISK || disk_resource_ != nullptr,
@@ -252,37 +266,46 @@ std::pair<MemoryReservation, std::size_t> BufferResource::reserve(
     );
 
     std::int64_t const available = memory_available(mem_type);
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::size_t& reserved = memory_reserved_[mem_type];
-
-    // Calculate the available memory _after_ the memory has been reserved.
-    std::int64_t headroom =
-        available - (safe_cast<std::int64_t>(reserved) + safe_cast<std::int64_t>(size));
-    // If negative, we are overbooking.
-    std::size_t overbooking =
-        headroom < 0 ? safe_cast<std::size_t>(std::abs(headroom)) : 0;
-    if (overbooking > 0 && allow_overbooking == AllowOverbooking::NO) {
-        // Cancel the reservation, overbooking isn't allowed.
-        return {MemoryReservation(mem_type, this, 0), overbooking};
+    std::size_t overbooking;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::size_t& reserved = memory_reserved_[mem_type];
+        // Calculate the available memory after the memory has been reserved.
+        std::int64_t headroom =
+            available
+            - (safe_cast<std::int64_t>(reserved) + safe_cast<std::int64_t>(size));
+        overbooking = headroom < 0 ? safe_cast<std::size_t>(std::abs(headroom)) : 0;
+        if (overbooking > 0 && allow_overbooking == AllowOverbooking::NO) {
+            return {
+                MemoryReservation(mem_type, this, 0, reservation_context), overbooking
+            };
+        }
+        reserved += size;
     }
-    // Make the reservation.
-    reserved += size;
-    return {MemoryReservation(mem_type, this, size), overbooking};
+    MemoryReservation reservation(mem_type, this, size, reservation_context);
+    if (size > 0) {
+        reservation.observed_session_ = record_reservation_event(
+            reservation_context, mem_type, safe_cast<std::int64_t>(size)
+        );
+    }
+    return {std::move(reservation), overbooking};
 }
 
 MemoryReservation BufferResource::reserve_device_memory_and_spill(
-    std::size_t size, AllowOverbooking allow_overbooking
+    std::size_t size,
+    AllowOverbooking allow_overbooking,
+    ReservationContext reservation_context
 ) {
     auto [reservation, total_overbooking] =
-        reserve(MemoryType::DEVICE, size, AllowOverbooking::YES);
+        reserve(MemoryType::DEVICE, size, AllowOverbooking::YES, reservation_context);
 
-    // `reserve()` reports the total overbooking, other callers' included, so clamp to
-    // `size` for the part this reservation added.
     if (total_overbooking > 0) {
+        // `reserve()` reports the total overbooking, other callers' included, so
+        // clamp to `size` for the part this reservation added.
         auto const own_overbooking = std::min(size, total_overbooking);
-        // With a headroom of zero, `deficit` is the overbooking still outstanding once
-        // the spill lock is held. All of it is spilled, but this call is judged only on
-        // its own share.
+        // With a headroom of zero, `deficit` is the overbooking still outstanding
+        // once the spill lock is held. All of it is spilled, but this call is judged
+        // only on its own share.
         auto const [deficit, spilled] = spill_manager_.spill_to_make_headroom();
         RAPIDSMPF_EXPECTS(
             allow_overbooking == AllowOverbooking::YES
@@ -297,17 +320,30 @@ MemoryReservation BufferResource::reserve_device_memory_and_spill(
 }
 
 std::size_t BufferResource::release(MemoryReservation& reservation, std::size_t size) {
-    std::lock_guard const lock(mutex_);
-    RAPIDSMPF_EXPECTS(
-        size <= reservation.size_,
-        "MemoryReservation(" + format_nbytes(reservation.size_) + ") isn't big enough ("
-            + format_nbytes(size) + ")",
-        rapidsmpf::reservation_error
-    );
-    std::size_t& reserved = memory_reserved_[reservation.mem_type_];
-    RAPIDSMPF_EXPECTS(reserved >= size, "corrupted reservation stat");
-    reserved -= size;
-    return reservation.size_ -= size;
+    std::size_t remaining;
+    auto const observed_session = reservation.observed_session_;
+    {
+        std::lock_guard const lock(mutex_);
+        RAPIDSMPF_EXPECTS(
+            size <= reservation.size_,
+            "MemoryReservation(" + format_nbytes(reservation.size_)
+                + ") isn't big enough (" + format_nbytes(size) + ")",
+            rapidsmpf::reservation_error
+        );
+        std::size_t& reserved = memory_reserved_[reservation.mem_type_];
+        RAPIDSMPF_EXPECTS(reserved >= size, "corrupted reservation stat");
+        reserved -= size;
+        remaining = reservation.size_ -= size;
+    }
+    if (size > 0 && observed_session != 0) {
+        record_reservation_event(
+            reservation.reservation_context_,
+            reservation.mem_type_,
+            -safe_cast<std::int64_t>(size),
+            observed_session
+        );
+    }
+    return remaining;
 }
 
 std::unique_ptr<Buffer> BufferResource::make_buffer(
@@ -316,7 +352,14 @@ std::unique_ptr<Buffer> BufferResource::make_buffer(
     RAPIDSMPF_EXPECTS(
         stream != cuda::invalid_stream, "stream must be valid", std::invalid_argument
     );
-    auto const mem_type = reservation.mem_type_;
+    auto ret = allocate(size, stream, reservation.mem_type_);
+    release(reservation, size);
+    return ret;
+}
+
+std::unique_ptr<Buffer> BufferResource::allocate(
+    std::size_t size, cuda::stream_ref stream, MemoryType mem_type
+) {
     // A disk buffer is created with mkstemp, which never touches the stream, so a
     // stream-ordered timing would measure stream backlog rather than the creation.
     StreamOrderedTiming timing{
@@ -352,7 +395,9 @@ std::unique_ptr<Buffer> BufferResource::make_buffer(
     default:
         RAPIDSMPF_FAIL("MemoryType: unknown");
     }
-    release(reservation, size);
+    // This records the physical allocation even if a later copy into the buffer fails
+    // and immediately frees it. Allocation statistics describe resource activity, not
+    // only buffers that reach their caller.
     statistics_->record_alloc(mem_type, size, std::move(timing));
     return ret;
 }
@@ -397,47 +442,73 @@ std::unique_ptr<Buffer> BufferResource::move(
 }
 
 std::unique_ptr<Buffer> BufferResource::move(
-    std::unique_ptr<Buffer> buffer, MemoryReservation& reservation
+    std::unique_ptr<Buffer>&& buffer, MemoryReservation& reservation
 ) {
     if (reservation.mem_type_ == buffer->mem_type()) {
-        return buffer;
+        return std::move(buffer);
     }
     auto const nbytes = buffer->size;
     // An empty buffer holds no capacity, so relocating it is not a spill.
     bool const tracked = nbytes > 0;
     auto const from = buffer->mem_type();
-    auto token = std::move(buffer->spill_track_token_);
 
-    // Closes the spill: `make_buffer` takes the capacity back here. A token can arrive
-    // while statistics are disabled, through the device-buffer overload of `move()`, so
-    // this does not check `enabled()`. `add_duration_stat` is a no-op when disabled.
-    auto ret = make_buffer(nbytes, buffer->stream(), reservation);
-    if (tracked && reservation.mem_type_ == MemoryType::DEVICE && token != nullptr) {
-        statistics_->add_duration_stat(
-            "buffer-spilled-time", Duration{Clock::now() - token->since}
-        );
-        token.reset();
-    }
-
+    // Allocate and copy before touching `buffer` or consuming `reservation`, so that if
+    // either throws (e.g. the target memory type is exhausted), the caller still owns
+    // the unchanged source and reservation. Until the reservation is released, the new
+    // buffer is counted twice (allocated and reserved), which errs on the safe side.
+    RAPIDSMPF_EXPECTS(
+        nbytes <= reservation.size_,
+        "MemoryReservation(" + format_nbytes(reservation.size_) + ") isn't big enough ("
+            + format_nbytes(nbytes) + ")",
+        rapidsmpf::reservation_error
+    );
+    auto ret = allocate(nbytes, buffer->stream(), reservation.mem_type_);
     buffer_copy(statistics_, *ret, *buffer, nbytes);
 
-    // Opens the spill: releasing the source gives the capacity back. `buffer_copy` has
-    // made the source's stream wait for the copy, so destroying it here is safe.
+    // Prepare everything else that can throw before the commit below. Opens the spill:
+    // the token of the new buffer, if the source is device memory that is about to be
+    // freed. Not opened while disabled, since enabling later would close an interval
+    // whose start was never observed.
+    std::shared_ptr<SpillTrackToken> opened_token;
+    if (from == MemoryType::DEVICE && tracked && statistics_->enabled()) {
+        opened_token = std::make_shared<SpillTrackToken>();
+    }
+
+    // Commit. `release()` only throws on a broken reservation contract, checked above,
+    // and before it changes anything. Nothing after it throws. Releasing the source gives
+    // its capacity back. `buffer_copy` has made the source's stream wait for the copy, so
+    // destroying it here is safe.
+    release(reservation, nbytes);
+    auto source_token = std::move(buffer->spill_track_token_);
     buffer.reset();
+    bool const closes_spill =
+        tracked && reservation.mem_type_ == MemoryType::DEVICE && source_token != nullptr;
     if (from == MemoryType::DEVICE) {
-        // Not opened while disabled, since enabling later would close an interval
-        // whose start was never observed.
-        if (tracked && statistics_->enabled()) {
-            ret->spill_track_token_ = std::make_shared<SpillTrackToken>();
+        ret->spill_track_token_ = std::move(opened_token);
+    } else if (!closes_spill) {
+        ret->spill_track_token_ = std::move(source_token);
+    }
+
+    // Closes the spill: the data is back on the device. A token can arrive while
+    // statistics are disabled, through the device-buffer overload of `move()`, so this
+    // does not check `enabled()`. `add_duration_stat` is a no-op when disabled. Recorded
+    // after the commit and best effort: under memory pressure the statistic may fail to
+    // allocate, and losing one sample is better than failing a move that has completed.
+    if (closes_spill) {
+        try {
+            statistics_->add_duration_stat(
+                "buffer-spilled-time", Duration{Clock::now() - source_token->since}
+            );
+        } catch (...) {
         }
-    } else {
-        ret->spill_track_token_ = std::move(token);
     }
     return ret;
 }
 
 std::unique_ptr<Buffer> BufferResource::ensure_memory_type(
-    std::unique_ptr<Buffer> buffer, std::span<MemoryType const> accepted
+    std::unique_ptr<Buffer>&& buffer,
+    std::span<MemoryType const> accepted,
+    ReservationContext reservation_context
 ) {
     RAPIDSMPF_EXPECTS(
         buffer != nullptr, "the buffer pointer cannot be NULL", std::invalid_argument
@@ -448,16 +519,21 @@ std::unique_ptr<Buffer> BufferResource::ensure_memory_type(
         std::invalid_argument
     );
     if (contains(accepted, buffer->mem_type())) {
-        return buffer;
+        return std::move(buffer);
     }
-    auto res = try_reserve(buffer->size, accepted | std::views::reverse);
+    auto res =
+        try_reserve(buffer->size, accepted | std::views::reverse, reservation_context);
     if (!res.has_value()) {
         RAPIDSMPF_EXPECTS(
             allow_overbooking_by_default() == AllowOverbooking::YES,
             "cannot reserve memory to move the buffer and overbooking is not allowed",
             rapidsmpf::reservation_error
         );
-        res = reserve(accepted.back(), buffer->size, AllowOverbooking::YES).first;
+        res =
+            reserve(
+                accepted.back(), buffer->size, AllowOverbooking::YES, reservation_context
+            )
+                .first;
     }
     return move(std::move(buffer), *res);
 }
@@ -561,6 +637,20 @@ AllowOverbooking allow_overbooking_by_default_from_options(config::Options optio
     return options.get<bool>("allow_overbooking_by_default", parse_string<bool>)
                ? AllowOverbooking::YES
                : AllowOverbooking::NO;
+}
+
+std::size_t max_reservation_events_from_options(config::Options options) {
+    return options.get<std::size_t>("max_reservation_events", [](auto const& s) {
+        // Parse as signed so that a negative value is rejected instead of wrapping
+        // around to an effectively unlimited cap.
+        auto const value = parse_string<std::int64_t>(s);
+        RAPIDSMPF_EXPECTS(
+            value >= 0,
+            "The `max_reservation_events` option must not be negative",
+            std::invalid_argument
+        );
+        return static_cast<std::size_t>(value);
+    });
 }
 
 }  // namespace rapidsmpf
