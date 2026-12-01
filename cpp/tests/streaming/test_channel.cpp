@@ -2,6 +2,8 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <memory>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -416,6 +418,23 @@ TEST_F(StreamingChannel, DestroyWithPendingMessageLeavesNoMessage) {
 
 // A drain delivers every message in send order and leaves nothing in
 // `SpillableMessages`.
+TEST_F(StreamingChannel, ChannelOutlivesContextShutdown) {
+    auto ch = ctx->create_channel();
+    auto payload = std::make_shared<int>(42);
+    std::weak_ptr<int> weak_payload = payload;
+    EXPECT_TRUE(
+        coro::sync_wait(ch->send(
+            Message{0, std::make_unique<std::shared_ptr<int>>(std::move(payload)), {}}
+        ))
+    );
+    coro::sync_wait(ch->shutdown());
+
+    // Python reference cycles can keep the channel alive past context shutdown.
+    ctx->shutdown();
+    EXPECT_TRUE(weak_payload.expired());
+    ch.reset();
+}
+
 TEST_F(StreamingChannel, DrainDeliversEverything) {
     static constexpr std::uint64_t num_messages = 32;
     auto ch = ctx->create_channel();

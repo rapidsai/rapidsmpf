@@ -38,6 +38,21 @@ Message SpillableMessages::extract(MessageId mid) {
     return std::exchange(item->message, std::nullopt).value();
 }
 
+void SpillableMessages::discard(MessageId mid) {
+    std::unique_lock global_lock(global_mutex_);
+    auto node = items_.extract(mid);
+    content_descriptions_.erase(mid);
+    global_lock.unlock();
+
+    if (node) {
+        auto& item = node.mapped();
+        std::unique_lock item_lock(item->mutex);
+        // Prevent an in-flight spill or copy from using the discarded payload.
+        auto message = std::exchange(item->message, std::nullopt);
+        item_lock.unlock();
+    }
+}
+
 Message SpillableMessages::copy(MessageId mid, MemoryReservation& reservation) {
     // Find item, if it exist.
     std::unique_lock global_lock(global_mutex_);
