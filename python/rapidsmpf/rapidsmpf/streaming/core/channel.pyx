@@ -387,8 +387,8 @@ cdef class Channel:
     -----
     Every channel must eventually be drained (``drain``) or shut down
     (``shutdown``). Until then, a ``recv`` on an empty channel waits
-    indefinitely (it never returns an empty message). ``drain`` delivers every
-    message whose ``send`` completed before ``drain`` was called. After
+    indefinitely (it never returns an empty message). ``drain`` stops new sends
+    and waits until every message in the channel has been received. After
     ``shutdown``, messages sent but not yet received are never delivered and
     are discarded no later than when the channel is destroyed.
 
