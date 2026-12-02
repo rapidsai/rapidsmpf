@@ -3,23 +3,52 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <utility>
+
 #include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/streaming/core/channel.hpp>
 #include <rapidsmpf/streaming/core/context.hpp>
 
 namespace rapidsmpf::streaming {
 
+Channel::OwnedId::~OwnedId() noexcept {
+    reset();
+}
+
+Channel::OwnedId::OwnedId(OwnedId&& other) noexcept
+    : sm_{std::exchange(other.sm_, nullptr)}, id_{other.id_} {}
+
+Channel::OwnedId& Channel::OwnedId::operator=(OwnedId&& other) noexcept {
+    if (this != &other) {
+        reset();
+        sm_ = std::exchange(other.sm_, nullptr);
+        id_ = other.id_;
+    }
+    return *this;
+}
+
+Message Channel::OwnedId::release() {
+    RAPIDSMPF_EXPECTS_FATAL(sm_ != nullptr, "the handle does not own a message");
+    return std::exchange(sm_, nullptr)->extract(id_);
+}
+
+void Channel::OwnedId::reset() noexcept {
+    if (auto* sm = std::exchange(sm_, nullptr)) {
+        sm->discard(id_);
+    }
+}
+
 coro::task<bool> Channel::send(Message msg) {
     RAPIDSMPF_EXPECTS(!msg.empty(), "message cannot be empty");
     metrics_.record_send(msg);
-    auto result = co_await rb_.produce(sm_->insert(std::move(msg)));
+    auto result = co_await rb_.produce(OwnedId{sm_.get(), sm_->insert(std::move(msg))});
     co_return result == coro::ring_buffer_result::produce::produced;
 }
 
 coro::task<Message> Channel::receive() {
-    auto msg_id = co_await rb_.consume();
-    if (msg_id.has_value()) {
-        auto msg = sm_->extract(*msg_id);
+    auto id = co_await rb_.consume();
+    if (id.has_value()) {
+        auto msg = id->release();
         metrics_.record_receive(msg);
         co_return std::move(msg);
     } else {

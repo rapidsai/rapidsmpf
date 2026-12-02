@@ -697,15 +697,20 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * If the Buffer already resides in the target memory type, a cheap move is performed.
      * Otherwise, the Buffer is copied to the target memory using its own CUDA stream.
      *
-     * @param buffer Buffer to move.
-     * @param reservation Memory reservation used if a copy is required.
+     * @param buffer Buffer to move. Only consumed on success: if the move throws, e.g.
+     * because the allocation in the target memory type or the copy fails, @p buffer and
+     * @p reservation are left unchanged, so the caller still owns the data and can retry
+     * with the same reservation. This guarantee requires passing a caller-owned
+     * `unique_ptr`; a temporary still compiles, but is destroyed when the call throws.
+     * @param reservation Memory reservation used if a copy is required. Consumed only
+     * once the copy has been issued successfully.
      * @return Unique pointer to the resulting Buffer.
      *
      * @throws rapidsmpf::reservation_error If the allocation size exceeds the
      * reservation.
      */
     std::unique_ptr<Buffer> move(
-        std::unique_ptr<Buffer> buffer, MemoryReservation& reservation
+        std::unique_ptr<Buffer>&& buffer, MemoryReservation& reservation
     );
 
     /**
@@ -750,7 +755,9 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * `allow_overbooking_by_default()` allows it. The move may block the calling
      * thread.
      *
-     * @param buffer The buffer. Must not be `nullptr`.
+     * @param buffer The buffer. Must not be `nullptr`. Only consumed on success, so a
+     * caller-owned `unique_ptr` is unchanged if the move throws. A temporary still
+     * compiles, but is destroyed when the call throws.
      * @param accepted The accepted memory types in decreasing order of preference.
      * Must not be empty.
      * @param reservation_context Opaque telemetry attribution token for the
@@ -763,7 +770,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * @p accepted fits, and overbooking is not allowed.
      */
     [[nodiscard]] std::unique_ptr<Buffer> ensure_memory_type(
-        std::unique_ptr<Buffer> buffer,
+        std::unique_ptr<Buffer>&& buffer,
         std::span<MemoryType const> accepted,
         ReservationContext reservation_context = {}
     );
@@ -895,6 +902,21 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     }
 
   private:
+    /**
+     * @brief Allocate a buffer of @p mem_type without consuming any reservation.
+     *
+     * Records the allocation statistics. The caller is responsible for the
+     * reservation, see `make_buffer()` and `move()`.
+     *
+     * @param size The size of the buffer in bytes.
+     * @param stream CUDA stream the new Buffer is allocated and stream-ordered on.
+     * @param mem_type The memory type to allocate.
+     * @return The new buffer.
+     */
+    std::unique_ptr<Buffer> allocate(
+        std::size_t size, cuda::stream_ref stream, MemoryType mem_type
+    );
+
     std::uint64_t record_reservation_event(
         ReservationContext reservation_context,
         MemoryType memory_type,
