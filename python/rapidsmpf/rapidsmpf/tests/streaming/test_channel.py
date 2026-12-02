@@ -203,6 +203,39 @@ def test_consumer_raises_with_metadata(context: Context) -> None:
         run_actor_network(context, actors=actors)
 
 
+def test_send_returns_false_after_shutdown(context: Context) -> None:
+    ch: Channel[ArbitraryChunk[int]] = context.create_channel()
+    results: list[bool] = []
+
+    @define_actor()
+    async def send_shutdown_send(
+        ctx: Context, ch_out: Channel[ArbitraryChunk[int]]
+    ) -> None:
+        results.append(await ch_out.send(ctx, Message(0, ArbitraryChunk(0))))
+        await ch_out.shutdown(ctx)
+        results.append(await ch_out.send(ctx, Message(1, ArbitraryChunk(1))))
+
+    run_actor_network(context, actors=[send_shutdown_send(context, ch)])
+    assert results == [True, False]
+
+
+def test_send_metadata_returns_false_after_shutdown(context: Context) -> None:
+    ch: Channel[ArbitraryChunk[int]] = context.create_channel()
+    results: list[bool] = []
+
+    @define_actor()
+    async def send_shutdown_send(
+        ctx: Context, ch_out: Channel[ArbitraryChunk[int]]
+    ) -> None:
+        results.append(await ch_out.send_metadata(ctx, Message(0, ArbitraryChunk(0))))
+        await ch_out.shutdown_metadata(ctx)
+        results.append(await ch_out.send_metadata(ctx, Message(1, ArbitraryChunk(1))))
+        await ch_out.shutdown(ctx)
+
+    run_actor_network(context, actors=[send_shutdown_send(context, ch)])
+    assert results == [True, False]
+
+
 class Payload:
     pass
 

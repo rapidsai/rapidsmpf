@@ -86,8 +86,10 @@ class Channel {
      * Suspends if the channel is full.
      *
      * @param msg The msg to send.
-     * @return A coroutine that evaluates to true if the msg was successfully sent or
-     * false if the channel was shut down.
+     * @return A coroutine that evaluates to true if the msg was put into the channel, or
+     * false if the channel is shut down or draining. On false, the caller should stop
+     * sending. A msg whose send evaluates to false may still be received, if the channel
+     * was shut down or drained while the send completed.
      *
      * @throws std::logic_error If the message is empty.
      */
@@ -117,8 +119,9 @@ class Channel {
      * messages.
      *
      * @param msg The metadata message to send.
-     * @return A coroutine that evaluates to true if the msg was successfully sent or
-     * false if the channel was shut down.
+     * @return A coroutine that evaluates to true if the msg was put into the metadata
+     * channel, or false if the metadata channel is shut down or draining, in which case
+     * the msg was not put into it.
      *
      * @throws std::logic_error If the message is empty.
      */
