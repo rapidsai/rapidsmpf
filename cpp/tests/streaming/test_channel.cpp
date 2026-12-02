@@ -433,6 +433,35 @@ TEST_F(StreamingChannel, ChannelOutlivesContextShutdown) {
     ch.reset();
 }
 
+// A channel message whose spill failed is discarded without an error when the channel
+// is shut down and destroyed.
+TEST_F(StreamingChannel, ShutdownAfterFailedSpillLeavesNoMessage) {
+    auto cd = rapidsmpf::ContentDescription{
+        {{rapidsmpf::MemoryType::DEVICE, sizeof(int)}},
+        rapidsmpf::ContentDescription::Spillable::YES
+    };
+    // `Message::move()` resets the message when the callback throws, so the spill
+    // loses the payload.
+    Message::Callbacks callbacks{
+        .move = [](Message&&, rapidsmpf::MemoryReservation&) -> Message {
+            throw std::runtime_error("move failed");
+        }
+    };
+    auto sm = ctx->spillable_messages();
+    {
+        auto ch = ctx->create_channel();
+        EXPECT_TRUE(
+            coro::sync_wait(
+                ch->send(Message{0, std::make_unique<int>(1), cd, std::move(callbacks)})
+            )
+        );
+        auto const mid = sm->get_content_descriptions().begin()->first;
+        EXPECT_THROW(std::ignore = sm->spill(mid, br.get()), std::runtime_error);
+        coro::sync_wait(ch->shutdown());
+    }
+    EXPECT_THAT(sm->get_content_descriptions(), ::testing::IsEmpty());
+}
+
 // A drain delivers every message in send order and leaves nothing in
 // `SpillableMessages`.
 TEST_F(StreamingChannel, DrainDeliversEverything) {
