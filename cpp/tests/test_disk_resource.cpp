@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -284,6 +285,140 @@ TEST_F(DiskResourceTest, AdoptAcrossFilesystems) {
     );
 
     ASSERT_TRUE(std::filesystem::remove(adopted));
+}
+
+TEST_F(DiskResourceTest, CloneIsIndependentCopy) {
+    auto const src_path = disk_->create_unique_path();
+    auto const src = make_pattern(64 * 1024);
+    EXPECT_EQ(disk_->write(src_path, src.data(), src.size(), stream_), src.size());
+
+    auto const cloned = disk_->clone(src_path, stream_);
+    EXPECT_NE(cloned, src_path);
+    EXPECT_EQ(cloned.parent_path(), disk_->directory());
+    EXPECT_EQ(std::filesystem::file_size(cloned), src.size());
+    check_file_contents(cloned, 0, src);
+
+    // Writing to either file leaves the other unchanged.
+    auto const patch = make_pattern(1024);
+    EXPECT_EQ(disk_->write(cloned, patch.data(), patch.size(), stream_), patch.size());
+    check_file_contents(src_path, 0, src);
+    EXPECT_EQ(
+        disk_->write(src_path, patch.data(), patch.size(), stream_, 4096), patch.size()
+    );
+    std::vector<std::byte> const unchanged(src.begin() + 4096, src.begin() + 5120);
+    check_file_contents(cloned, 4096, unchanged);
+
+    // Deleting the original keeps the clone.
+    ASSERT_TRUE(std::filesystem::remove(src_path));
+    check_file_contents(cloned, 0, patch);
+    ASSERT_TRUE(std::filesystem::remove(cloned));
+}
+
+TEST_F(DiskResourceTest, CloneFromOtherFilesystem) {
+    // A source on tmpfs can't be reflinked into the spill directory, so this runs the
+    // copy fallback (or, if the spill directory is also on /dev/shm, a plain clone).
+    if (::access("/dev/shm", W_OK) != 0) {
+        GTEST_SKIP() << "/dev/shm is not writable";
+    }
+    TempDir src_dir{"/dev/shm"};
+    auto const src_path = src_dir.path() / "src";
+    auto const src = make_pattern(8 * 1024);
+    EXPECT_EQ(disk_->write(src_path, src.data(), src.size(), stream_), src.size());
+
+    auto const cloned = disk_->clone(src_path, stream_);
+    EXPECT_TRUE(std::filesystem::exists(src_path));
+    EXPECT_EQ(cloned.parent_path(), disk_->directory());
+    check_file_contents(cloned, 0, src);
+    ASSERT_TRUE(std::filesystem::remove(cloned));
+}
+
+TEST_F(DiskResourceTest, CloneRejectsMissingSource) {
+    EXPECT_THROW(
+        std::ignore = disk_->clone(disk_->directory() / "missing", stream_),
+        std::invalid_argument
+    );
+    // Nothing is left behind.
+    EXPECT_TRUE(std::filesystem::is_empty(disk_->directory()));
+}
+
+TEST_F(DiskResourceTest, MarkHandedOverRenamesInPlace) {
+    auto const path = disk_->create_unique_path();
+    auto const pattern = make_pattern(1024);
+    EXPECT_EQ(
+        disk_->write(path, pattern.data(), pattern.size(), stream_), pattern.size()
+    );
+
+    auto const canonical = std::filesystem::canonical(path);
+    auto const marked = disk_->mark_handed_over(path);
+    EXPECT_EQ(
+        marked.native(), canonical.native() + std::string{DiskResource::handoff_suffix}
+    );
+    EXPECT_FALSE(std::filesystem::exists(path));
+    check_file_contents(marked, 0, pattern);
+
+    // Marking twice or marking a missing file is rejected.
+    EXPECT_THROW(std::ignore = disk_->mark_handed_over(marked), std::invalid_argument);
+    EXPECT_THROW(std::ignore = disk_->mark_handed_over(path), std::invalid_argument);
+
+    // Adopting the marked file, even into the same resource, drops the suffix.
+    auto const adopted = disk_->adopt(marked);
+    EXPECT_EQ(adopted.parent_path(), disk_->directory());
+    EXPECT_FALSE(adopted.native().ends_with(DiskResource::handoff_suffix));
+    EXPECT_FALSE(std::filesystem::exists(marked));
+    check_file_contents(adopted, 0, pattern);
+    ASSERT_TRUE(std::filesystem::remove(adopted));
+}
+
+TEST(DiskResource, MarkHandedOverReturnsCanonicalPath) {
+    if (GlobalEnvironment->type() != TestEnvironmentType::SINGLE) {
+        GTEST_SKIP() << "Disk I/O tests run only in the single-process environment";
+    }
+    // The spill directory is reached through a symlink, which a receiver may not have.
+    TempDir parent;
+    auto const real = parent.path() / "real";
+    auto const link = parent.path() / "link";
+    std::filesystem::create_directory(real);
+    std::filesystem::create_directory_symlink(real, link);
+    auto br = create_br(link);
+    auto const& disk = *br->disk_resource();
+    ASSERT_EQ(disk.directory().parent_path(), link);
+
+    auto const marked = disk.mark_handed_over(disk.create_unique_path());
+    EXPECT_TRUE(marked.is_absolute());
+    EXPECT_EQ(
+        marked.parent_path(),
+        std::filesystem::canonical(real) / disk.directory().filename()
+    );
+    EXPECT_TRUE(std::filesystem::is_regular_file(marked));
+    std::ignore = disk.adopt(marked);
+}
+
+TEST(DiskResource, DestructorWaitsForHandedOverFiles) {
+    if (GlobalEnvironment->type() != TestEnvironmentType::SINGLE) {
+        GTEST_SKIP() << "Disk I/O tests run only in the single-process environment";
+    }
+    TempDir disk_dir;
+    auto sender = create_br(disk_dir.path());
+    auto receiver = create_br(disk_dir.path());
+    auto const sender_dir = sender->disk_resource()->directory();
+    auto const marked = sender->disk_resource()->mark_handed_over(
+        sender->disk_resource()->create_unique_path()
+    );
+
+    // The receiver adopts the file only after the sender started to destroy its resource.
+    std::atomic<bool> adopted{false};
+    std::filesystem::path adopted_path;
+    std::thread adopter{[&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1500});
+        adopted_path = receiver->disk_resource()->adopt(marked);
+        adopted = true;
+    }};
+    sender.reset();
+    EXPECT_TRUE(adopted) << "the destructor did not wait for the handed-over file";
+    EXPECT_FALSE(std::filesystem::exists(sender_dir));
+    adopter.join();
+    EXPECT_TRUE(std::filesystem::exists(adopted_path));
+    ASSERT_TRUE(std::filesystem::remove(adopted_path));
 }
 
 TEST_F(DiskResourceTest, FlushDoesNotThrow) {

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <rapidsmpf/coll/sparse_alltoall.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/disk_handoff.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
@@ -80,19 +81,22 @@ SparseAlltoall::SparseAlltoall(
     // The peers are the union of the sources and the destinations.
     std::set<Rank> peers{srcs_.begin(), srcs_.end()};
     peers.insert(dsts_.begin(), dsts_.end());
-    exchange_ = std::make_unique<communicator::TagMetadataPayloadExchange>(
-        comm_,
-        op_id,
-        std::vector<Rank>(peers.begin(), peers.end()),
-        [reservation_context](BufferResource* resource, std::size_t size, auto mode) {
-            return communicator::default_allocate_buffer(
-                resource, size, mode, reservation_context
-            );
-        },
-        br_->memory_reserve_timeout(),
-        br_,
-        communicator::TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
-        reservation_context
+    exchange_ = communicator::with_disk_handoff(
+        std::make_unique<communicator::TagMetadataPayloadExchange>(
+            comm_,
+            op_id,
+            std::vector<Rank>(peers.begin(), peers.end()),
+            [reservation_context](BufferResource* resource, std::size_t size, auto mode) {
+                return communicator::default_allocate_buffer(
+                    resource, size, mode, reservation_context
+                );
+            },
+            br_->memory_reserve_timeout(),
+            br_,
+            communicator::TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
+            reservation_context
+        ),
+        br_
     );
     function_id_ =
         comm_->progress_thread()->add_function([this]() { return event_loop(); });
