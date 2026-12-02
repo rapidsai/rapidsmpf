@@ -94,9 +94,9 @@ SparseAlltoall::SparseAlltoall(
         },
         /* priority = */ 0
     );
-    // The destructor removes both functions, so the progress function is registered
-    // last. Removing it on failure would wait for `event_loop()` to finish, which
-    // requires `insert_finished()`.
+    // Register the progress function last, so that nothing can fail after it is
+    // registered. Otherwise, rolling back the constructor would have to remove it
+    // again, and removing it hangs.
     try {
         function_id_ =
             comm_->progress_thread()->add_function([this]() { return event_loop(); });
