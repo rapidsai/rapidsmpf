@@ -333,8 +333,11 @@ std::vector<Mount> detail::parse_mounts(std::istream& mounts) {
         };
         // Fixed fields up to the options, then the separator, the fs type and the source.
         constexpr std::size_t n_fixed = 6;
+        if (fields.size() <= n_fixed) {
+            continue;
+        }
         auto const separator = std::find(fields.begin() + n_fixed, fields.end(), "-");
-        if (fields.size() <= n_fixed || fields.end() - separator < 3) {
+        if (fields.end() - separator < 3) {
             continue;
         }
         ret.push_back(
