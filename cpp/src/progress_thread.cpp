@@ -66,6 +66,7 @@ ProgressThread::~ProgressThread() {
 }
 
 void ProgressThread::stop() {
+    std::lock_guard control(control_mutex_);
     {
         std::lock_guard lock(mutex_);
         stopped_ = true;
@@ -78,6 +79,7 @@ void ProgressThread::stop() {
 ProgressThread::FunctionID ProgressThread::add_function(
     Function&& function, ErrorCallback&& on_error
 ) {
+    std::lock_guard control(control_mutex_);
     std::lock_guard lock(mutex_);
     if (thread_error_) {
         std::rethrow_exception(thread_error_);
@@ -130,6 +132,7 @@ void ProgressThread::remove_function(FunctionID function_id) {
 }
 
 void ProgressThread::pause() {
+    std::lock_guard control(control_mutex_);
     thread_.pause();
     {
         std::lock_guard lock(mutex_);
@@ -139,6 +142,7 @@ void ProgressThread::pause() {
 }
 
 void ProgressThread::resume() {
+    std::lock_guard control(control_mutex_);
     thread_.resume();
     {
         std::lock_guard lock(mutex_);

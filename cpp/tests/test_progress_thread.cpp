@@ -230,3 +230,25 @@ TEST(ProgressThreadTests, StopDisablesProgressThread) {
     EXPECT_EQ(num_calls, num_calls_at_stop);
     EXPECT_EQ(num_errors, 0);
 }
+
+TEST(ProgressThreadTests, StopReleasesWaitingRemoveFunction) {
+    std::atomic<int> num_calls{0};
+    ProgressThread progress_thread;
+    auto id = progress_thread.add_function([&] {
+        ++num_calls;
+        return ProgressThread::ProgressState::InProgress;
+    });
+    while (num_calls == 0) {
+        std::this_thread::yield();
+    }
+    auto removed =
+        std::async(std::launch::async, [&] { progress_thread.remove_function(id); });
+    // The function never completes, so `remove_function` must still be waiting. This
+    // also gives it time to block before `stop()` is called.
+    ASSERT_EQ(
+        removed.wait_for(std::chrono::milliseconds{50}), std::future_status::timeout
+    );
+    progress_thread.stop();
+    ASSERT_EQ(removed.wait_for(std::chrono::seconds{30}), std::future_status::ready);
+    removed.get();
+}
