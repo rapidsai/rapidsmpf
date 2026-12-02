@@ -217,6 +217,23 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
         );
     }
 
+    /// A message with an empty DISK payload.
+    std::unique_ptr<MetadataPayloadExchange::Message> make_empty_disk_message(
+        BufferResource& disk_br,
+        Rank peer_rank,
+        std::vector<std::uint8_t> metadata,
+        MetadataPayloadExchange::AfterSend after_send =
+            MetadataPayloadExchange::AfterSend::DISCARD
+    ) {
+        auto reservation = disk_br.reserve_or_fail(0, MemoryType::DISK);
+        return std::make_unique<MetadataPayloadExchange::Message>(
+            peer_rank,
+            std::move(metadata),
+            disk_br.make_buffer(0, stream, reservation),
+            after_send
+        );
+    }
+
     /// Check that @p buffer is on disk and holds the test bytes.
     void verify_disk_content(
         BufferResource& disk_br, std::unique_ptr<Buffer> buffer, std::size_t size
@@ -961,6 +978,27 @@ TEST_F(MetadataPayloadExchangeTest, SendableMemoryTypesWithTopology) {
         );
     }
     finish_and_wait();
+    // Only rank 0 has a disk resource: the exchange is wrapped on every rank, but rank 0
+    // cannot send DISK to ranks that have nowhere to adopt the file into.
+    auto mixed_br =
+        comm->rank() == 0 ? make_disk_br(temp_dir) : BufferResource::create(*mr);
+    use_disk_handoff(*mixed_br);
+    EXPECT_NE(dynamic_cast<DiskHandoffExchange*>(comm_interface.get()), nullptr);
+    for (Rank rank : all_remote_ranks(*comm)) {
+        EXPECT_TRUE(
+            std::ranges::equal(
+                comm_interface->sendable_memory_types(rank), ADDRESSABLE_MEMORY_TYPES
+            )
+        );
+        // Even an empty DISK payload is not sendable there.
+        if (comm->rank() == 0) {
+            EXPECT_THROW(
+                comm_interface->send(make_empty_disk_message(*mixed_br, rank, {0})),
+                std::invalid_argument
+            );
+        }
+    }
+    finish_and_wait();
 }
 
 TEST_F(MetadataPayloadExchangeTest, SendsDiskPayloadByPath) {
@@ -988,6 +1026,43 @@ TEST_F(MetadataPayloadExchangeTest, SendsDiskPayloadByPath) {
     // Once every rank has received, the sent file has been taken over by its receiver.
     GlobalEnvironment->barrier();
     EXPECT_FALSE(std::filesystem::exists(sent_path));
+    finish_and_wait();
+}
+
+TEST_F(MetadataPayloadExchangeTest, SendsEmptyDiskPayload) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+    use_disk_handoff(*disk_br);
+
+    std::vector<std::unique_ptr<MetadataPayloadExchange::Message>> messages;
+    messages.push_back(make_empty_disk_message(*disk_br, next_rank, {0}));
+    messages.push_back(make_empty_disk_message(
+        *disk_br, next_rank, {1}, MetadataPayloadExchange::AfterSend::RETAIN
+    ));
+    comm_interface->send(std::move(messages));
+
+    // Both arrive with an empty DISK payload, in order.
+    auto received = receive(2);
+    ASSERT_EQ(received.size(), 2);
+    for (std::uint8_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(received[i]->metadata(), std::vector{i});
+        ASSERT_NE(received[i]->data(), nullptr);
+        EXPECT_EQ(received[i]->data()->mem_type(), MemoryType::DISK);
+        EXPECT_EQ(received[i]->data()->size, 0);
+    }
+
+    // The retained message is returned with its empty DISK payload.
+    auto released = release_sent(1);
+    ASSERT_EQ(released.size(), 1);
+    EXPECT_EQ(released[0]->metadata(), std::vector<std::uint8_t>{1});
+    ASSERT_NE(released[0]->data(), nullptr);
+    EXPECT_EQ(released[0]->data()->mem_type(), MemoryType::DISK);
+    EXPECT_EQ(released[0]->data()->size, 0);
     finish_and_wait();
 }
 
@@ -1196,6 +1271,62 @@ TEST_F(MetadataPayloadExchangeTest, OnlyTheAdapterSendsDiskPayloads) {
     );
     wrapped->finish();
     EXPECT_TRUE(wrapped->is_idle());
+}
+
+TEST_F(MetadataPayloadExchangeTest, FailedAdoptionRemovesHandedOverFiles) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr std::size_t data_size = 1024;
+
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+    use_disk_handoff(*disk_br);
+    auto const& dir = disk_br->disk_resource()->directory();
+    auto handed_over = [&] {
+        std::vector<std::filesystem::path> ret;
+        for (auto const& entry : std::filesystem::directory_iterator(dir)) {
+            if (entry.path().native().ends_with(DiskResource::handoff_suffix)) {
+                ret.push_back(entry.path());
+            }
+        }
+        return ret;
+    };
+
+    std::vector<std::unique_ptr<MetadataPayloadExchange::Message>> messages;
+    messages.push_back(make_disk_message(*disk_br, next_rank, {0}, data_size));
+    messages.push_back(make_disk_message(*disk_br, next_rank, {1}, data_size));
+    comm_interface->send(std::move(messages));
+
+    // Hide one of the handed-over files, so that the receiver fails to adopt it.
+    auto const marked = handed_over();
+    ASSERT_EQ(marked.size(), 2);
+    auto const hidden = dir / "hidden";
+    std::filesystem::rename(marked[0], hidden);
+    GlobalEnvironment->barrier();
+
+    // Receive until idle. The failing `recv()` drops its batch.
+    comm_interface->finish();
+    bool failed = false;
+    auto const deadline = Clock::now() + std::chrono::seconds{30};
+    while (!comm_interface->is_idle() && Clock::now() < deadline) {
+        comm_interface->progress();
+        try {
+            std::ignore = comm_interface->recv();
+        } catch (std::invalid_argument const&) {
+            failed = true;
+        }
+        std::ignore = comm_interface->release_sent();
+    }
+    EXPECT_TRUE(failed);
+    EXPECT_TRUE(comm_interface->is_idle());
+    GlobalEnvironment->barrier();
+
+    // The other file was removed with the failed batch or adopted by a later one, so
+    // no file is left marked, and the disk resource need not wait for any.
+    EXPECT_TRUE(handed_over().empty());
+    std::filesystem::remove(hidden);
 }
 
 TEST_F(MetadataPayloadExchangeTest, RejectedSendLeavesNoHandedOverFiles) {

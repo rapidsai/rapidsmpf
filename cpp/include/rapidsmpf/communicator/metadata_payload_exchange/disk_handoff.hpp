@@ -31,6 +31,8 @@ namespace rapidsmpf::communicator {
  * - With `AfterSend::RETAIN`, a clone of it is handed over (`DiskResource::clone()`),
  *   and the message is returned by `release_sent()` with its own file. On filesystems
  *   without reflink support, the clone copies the file and blocks `send()`.
+ * - An empty DISK payload hands over no file: the receiver gets a new, empty DISK
+ *   payload.
  *
  * A handed-over file is marked with `DiskResource::mark_handed_over()`, so the sender's
  * `DiskResource` waits for the receiver to take it over before removing its directory.
@@ -43,9 +45,6 @@ namespace rapidsmpf::communicator {
  * `create_and_attach_rank_topology()` attaches on every rank.
  * Messages sent to the same rank keep their order, whatever their payload, as the
  * wrapped exchange keeps the order of the metadata-only messages it carries.
- *
- * Ranks are assumed to be configured symmetrically: a rank that can read this rank's
- * spill files also has a disk resource to adopt them into.
  *
  * Each message is sent over the wrapped exchange as a carrier, a `Message` of a derived
  * type that holds the caller's message. The wrapped exchange must return the same
@@ -84,9 +83,9 @@ class DiskHandoffExchange final : public MetadataPayloadExchange {
     /**
      * @copydoc MetadataPayloadExchange::sendable_memory_types
      *
-     * Returns `MEMORY_TYPES`, which includes `DISK`, if @p dst can read this rank's
-     * spill files (`RankTopology::can_read_spill_files()`), and otherwise the sendable
-     * memory types of the wrapped exchange.
+     * Returns the sendable memory types of the wrapped exchange, with `DISK` added if
+     * @p dst can read this rank's spill files (`RankTopology::can_read_spill_files()`)
+     * and has a disk resource to adopt them into. Computed once, at construction.
      *
      * @throws std::out_of_range If @p dst is not a valid rank.
      */
@@ -126,6 +125,10 @@ class DiskHandoffExchange final : public MetadataPayloadExchange {
      * Also takes over the files handed over by peers, which blocks while a file is
      * copied if it is on a different filesystem than the disk resource of `br`.
      *
+     * If taking over a file fails, the call throws and the received messages are
+     * dropped. The handed-over files not yet taken over are removed, so that their
+     * senders do not wait for them.
+     *
      * @throw std::invalid_argument if a handed-over file does not exist, for example
      * because it is not visible to this rank, or if this rank has no disk resource.
      * @throw std::runtime_error if a handed-over file cannot be placed under the disk
@@ -154,6 +157,7 @@ class DiskHandoffExchange final : public MetadataPayloadExchange {
     std::unique_ptr<MetadataPayloadExchange> inner_;
     BufferResource* br_;
     std::shared_ptr<RankTopology const> topology_;
+    std::vector<std::vector<MemoryType>> sendable_;  ///< Per destination rank.
 };
 
 /**

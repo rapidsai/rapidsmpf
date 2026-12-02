@@ -255,7 +255,7 @@ class RankTopology {
      *
      * @throws std::out_of_range If @p reader is not a valid rank.
      */
-    [[nodiscard]] bool can_read_spill_files(Rank reader) const {
+    [[nodiscard]] constexpr bool can_read_spill_files(Rank reader) const {
         auto const& o = local();
         if (!o.has_disk()) {
             return false;

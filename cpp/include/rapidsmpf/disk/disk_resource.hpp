@@ -170,10 +170,11 @@ class DiskResource : public BackRefMixin<BufferResource> {
      * destructor of this resource waits for it (see `~DiskResource()`).
      *
      * @param path Existing regular file directly under `directory()`, not yet marked.
-     * @return The marked path, to pass to the new owner.
+     * @return The marked path, canonical (absolute, with symlinks resolved) so that it
+     *         does not depend on how `directory()` is spelled, to pass to the new owner.
      * @throws std::invalid_argument if @p path is not an existing regular file or is
      *         already marked.
-     * @throws std::runtime_error if the rename fails.
+     * @throws std::runtime_error if the path cannot be resolved or the rename fails.
      */
     [[nodiscard]] std::filesystem::path mark_handed_over(
         std::filesystem::path const& path

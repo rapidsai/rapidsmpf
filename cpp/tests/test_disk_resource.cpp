@@ -348,8 +348,11 @@ TEST_F(DiskResourceTest, MarkHandedOverRenamesInPlace) {
         disk_->write(path, pattern.data(), pattern.size(), stream_), pattern.size()
     );
 
+    auto const canonical = std::filesystem::canonical(path);
     auto const marked = disk_->mark_handed_over(path);
-    EXPECT_EQ(marked.native(), path.native() + std::string{DiskResource::handoff_suffix});
+    EXPECT_EQ(
+        marked.native(), canonical.native() + std::string{DiskResource::handoff_suffix}
+    );
     EXPECT_FALSE(std::filesystem::exists(path));
     check_file_contents(marked, 0, pattern);
 
@@ -366,24 +369,37 @@ TEST_F(DiskResourceTest, MarkHandedOverRenamesInPlace) {
     ASSERT_TRUE(std::filesystem::remove(adopted));
 }
 
+TEST(DiskResource, MarkHandedOverReturnsCanonicalPath) {
+    if (GlobalEnvironment->type() != TestEnvironmentType::SINGLE) {
+        GTEST_SKIP() << "Disk I/O tests run only in the single-process environment";
+    }
+    // The spill directory is reached through a symlink, which a receiver may not have.
+    TempDir parent;
+    auto const real = parent.path() / "real";
+    auto const link = parent.path() / "link";
+    std::filesystem::create_directory(real);
+    std::filesystem::create_directory_symlink(real, link);
+    auto br = create_br(link);
+    auto const& disk = *br->disk_resource();
+    ASSERT_EQ(disk.directory().parent_path(), link);
+
+    auto const marked = disk.mark_handed_over(disk.create_unique_path());
+    EXPECT_TRUE(marked.is_absolute());
+    EXPECT_EQ(
+        marked.parent_path(),
+        std::filesystem::canonical(real) / disk.directory().filename()
+    );
+    EXPECT_TRUE(std::filesystem::is_regular_file(marked));
+    std::ignore = disk.adopt(marked);
+}
+
 TEST(DiskResource, DestructorWaitsForHandedOverFiles) {
     if (GlobalEnvironment->type() != TestEnvironmentType::SINGLE) {
         GTEST_SKIP() << "Disk I/O tests run only in the single-process environment";
     }
     TempDir disk_dir;
-    auto make_br = [&] {
-        return BufferResource::create(
-            rmm::mr::get_current_device_resource_ref(),
-            PinnedMemoryDisabled,
-            {},
-            std::nullopt,
-            std::make_shared<StreamPool>(1),
-            Statistics::disabled(),
-            disk_dir.path()
-        );
-    };
-    auto sender = make_br();
-    auto receiver = make_br();
+    auto sender = create_br(disk_dir.path());
+    auto receiver = create_br(disk_dir.path());
     auto const sender_dir = sender->disk_resource()->directory();
     auto const marked = sender->disk_resource()->mark_handed_over(
         sender->disk_resource()->create_unique_path()

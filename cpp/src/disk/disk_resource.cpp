@@ -361,9 +361,16 @@ std::filesystem::path DiskResource::mark_handed_over(
         "cannot hand over " + path.string() + ": already handed over",
         std::invalid_argument
     );
-    auto marked = path;
-    marked += handoff_suffix;
+    // The new owner may not share the spelling of `dir_` (relative, or through a
+    // symlink it does not have), so the marked path is canonical.
     std::error_code ec;
+    auto marked = std::filesystem::canonical(path, ec);
+    RAPIDSMPF_EXPECTS(
+        !ec,
+        "failed to resolve " + path.string() + ": " + ec.message(),
+        std::runtime_error
+    );
+    marked += handoff_suffix;
     std::filesystem::rename(path, marked, ec);
     RAPIDSMPF_EXPECTS(
         !ec,

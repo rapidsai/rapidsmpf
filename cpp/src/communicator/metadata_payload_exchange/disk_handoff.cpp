@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <utility>
@@ -26,26 +27,29 @@ namespace {
 /**
  * @brief How a message sent over the wrapped exchange is encoded.
  *
- * Wire format of the metadata: [metadata][PLAIN], or for a handed-over file
- * [metadata][path][path_len (4)][HANDOFF].
+ * Wire format of the metadata: [metadata][PLAIN], [metadata][EMPTY_DISK], or for a
+ * handed-over file [metadata][path][path_len (4)][HANDOFF].
  */
 enum class Encoding : std::uint8_t {
     PLAIN = 0,  ///< The message as sent, payload included if any.
     HANDOFF = 1,  ///< Metadata-only; the payload is the file at the given path.
+    EMPTY_DISK = 2,  ///< Metadata-only; the payload is an empty DISK buffer.
 };
 
-/// Copy @p metadata and append the trailer, with @p path if non-empty.
+/// Copy @p metadata and append the trailer, with @p path if @p encoding is `HANDOFF`.
 std::vector<std::uint8_t> encode(
-    std::vector<std::uint8_t> const& metadata, std::filesystem::path const& path
+    std::vector<std::uint8_t> const& metadata,
+    Encoding encoding,
+    std::filesystem::path const& path
 ) {
-    auto const& native = path.native();
     std::vector<std::uint8_t> ret;
-    if (native.empty()) {
+    if (encoding != Encoding::HANDOFF) {
         ret.reserve(metadata.size() + 1);
         ret.insert(ret.end(), metadata.begin(), metadata.end());
-        ret.push_back(static_cast<std::uint8_t>(Encoding::PLAIN));
+        ret.push_back(static_cast<std::uint8_t>(encoding));
         return ret;
     }
+    auto const& native = path.native();
     auto const path_len = safe_cast<std::uint32_t>(native.size());
     ret.resize(metadata.size() + native.size() + sizeof(path_len) + 1);
     auto* out = ret.data();
@@ -58,63 +62,94 @@ std::vector<std::uint8_t> encode(
     return ret;
 }
 
+/// The trailer of a message received over the wrapped exchange.
+struct Trailer {
+    Encoding encoding;
+    std::string_view path;  ///< Views the metadata. Empty unless `HANDOFF`.
+    std::size_t metadata_size;  ///< The size of the metadata without the trailer.
+};
+
 /**
- * @brief Strip the trailer from @p metadata in place.
+ * @brief Read the trailer of @p metadata, without changing it.
  *
- * @return The path of the handed-over file, or an empty path if there is none.
  * @throw std::logic_error if the trailer is truncated or malformed.
  */
-std::filesystem::path decode_trailer(std::vector<std::uint8_t>& metadata) {
+Trailer decode_trailer(std::vector<std::uint8_t> const& metadata) {
     RAPIDSMPF_EXPECTS(!metadata.empty(), "Truncated disk handoff trailer");
     auto const encoding = static_cast<Encoding>(metadata.back());
-    metadata.pop_back();
-    if (encoding == Encoding::PLAIN) {
-        return {};
+    std::size_t end = metadata.size() - 1;
+    if (encoding == Encoding::PLAIN || encoding == Encoding::EMPTY_DISK) {
+        return {.encoding = encoding, .path = {}, .metadata_size = end};
     }
     RAPIDSMPF_EXPECTS(encoding == Encoding::HANDOFF, "Malformed disk handoff trailer");
     std::uint32_t path_len;
-    RAPIDSMPF_EXPECTS(
-        metadata.size() >= sizeof(path_len), "Truncated disk handoff trailer"
-    );
-    std::size_t end = metadata.size() - sizeof(path_len);
+    RAPIDSMPF_EXPECTS(end >= sizeof(path_len), "Truncated disk handoff trailer");
+    end -= sizeof(path_len);
     std::memcpy(&path_len, metadata.data() + end, sizeof(path_len));
     RAPIDSMPF_EXPECTS(path_len > 0 && path_len <= end, "Malformed disk handoff trailer");
     end -= path_len;
-    std::filesystem::path path{
-        std::string{reinterpret_cast<char const*>(metadata.data() + end), path_len}
+    return {
+        .encoding = encoding,
+        .path =
+            std::string_view{
+                reinterpret_cast<char const*>(metadata.data() + end), path_len
+            },
+        .metadata_size = end
     };
-    metadata.resize(end);
-    return path;
 }
 
-/// Strip the trailer from @p received and adopt its handed-over file into @p br, if any.
+/**
+ * @brief Strip the trailer from @p received and give it its DISK payload, if any.
+ *
+ * @p received is left unchanged if this throws, so that its trailer can still be read.
+ */
 std::unique_ptr<MetadataPayloadExchange::Message> decode(
-    std::unique_ptr<MetadataPayloadExchange::Message> received, BufferResource& br
+    MetadataPayloadExchange::Message& received, BufferResource& br
 ) {
-    auto metadata = received->release_metadata();
-    auto const path = decode_trailer(metadata);
-    auto ret = std::make_unique<MetadataPayloadExchange::Message>(
-        received->peer_rank(), std::move(metadata), received->release_data()
+    // `trailer.path` views the metadata, which is released only after the file is
+    // adopted.
+    auto const trailer = decode_trailer(received.metadata());
+    RAPIDSMPF_EXPECTS(
+        trailer.encoding == Encoding::PLAIN || received.data() == nullptr,
+        "a message with a DISK payload must not carry another payload",
+        std::logic_error
     );
-    if (!path.empty()) {
-        RAPIDSMPF_EXPECTS(
-            ret->data() == nullptr,
-            "a handed-over message must not carry a payload",
-            std::logic_error
+    std::unique_ptr<Buffer> buffer;
+    switch (trailer.encoding) {
+    case Encoding::PLAIN:
+        buffer = received.release_data();
+        break;
+    case Encoding::HANDOFF:
+        buffer = br.adopt_disk_file(
+            std::filesystem::path{trailer.path}, br.stream_pool()->get_stream()
         );
-        auto buffer = br.adopt_disk_file(path, br.stream_pool()->get_stream());
         br.statistics()->add_bytes_stat(
             "metadata-payload-exchange-disk-handoff-received", buffer->size
         );
-        ret->set_data(std::move(buffer));
+        break;
+    case Encoding::EMPTY_DISK:
+        {
+            auto reservation = br.reserve_or_fail(0, MemoryType::DISK);
+            buffer = br.make_buffer(0, br.stream_pool()->get_stream(), reservation);
+            break;
+        }
     }
-    return ret;
+    auto metadata = received.release_metadata();
+    metadata.resize(trailer.metadata_size);
+    return std::make_unique<MetadataPayloadExchange::Message>(
+        received.peer_rank(), std::move(metadata), std::move(buffer)
+    );
+}
+
+/// Whether @p message has a DISK payload.
+bool has_disk_payload(MetadataPayloadExchange::Message const& message) {
+    auto const* data = message.data();
+    return data != nullptr && data->mem_type() == MemoryType::DISK;
 }
 
 /// Whether @p message has a non-empty DISK payload, which is handed over by path.
 bool is_handoff(MetadataPayloadExchange::Message const& message) {
-    auto const* data = message.data();
-    return data != nullptr && data->mem_type() == MemoryType::DISK && data->size > 0;
+    return has_disk_payload(message) && message.data()->size > 0;
 }
 
 /// A handed-over file. Undoing removes a clone or renames the original back. The
@@ -218,7 +253,7 @@ class Carrier final : public MetadataPayloadExchange::Message {
           original_{std::move(original)},
           handoff_{std::move(handoff)} {
         handoff_.dismiss();
-        // A zero-size DISK payload is not sent at all, as by the wrapped exchange.
+        // A DISK payload is not sent: it is handed over by path, or recreated empty.
         if (original_->data() != nullptr
             && original_->data()->mem_type() != MemoryType::DISK)
         {
@@ -279,14 +314,25 @@ DiskHandoffExchange::DiskHandoffExchange(
         "the buffer resource has no rank topology attached",
         std::invalid_argument
     );
+    // DISK is added to the types of the wrapped exchange for every destination that can
+    // read this rank's spill files and has a disk resource to adopt them into.
+    auto const nranks = safe_cast<Rank>(topology_->ranks().size());
+    sendable_.reserve(static_cast<std::size_t>(nranks));
+    for (Rank dst = 0; dst < nranks; ++dst) {
+        auto const inner_types = inner_->sendable_memory_types(dst);
+        auto& types = sendable_.emplace_back(inner_types.begin(), inner_types.end());
+        if (topology_->can_read_spill_files(dst) && topology_->info(dst).has_disk()
+            && !contains(types, MemoryType::DISK))
+        {
+            types.push_back(MemoryType::DISK);
+        }
+    }
 }
 
 DiskHandoffExchange::~DiskHandoffExchange() noexcept = default;
 
 std::span<MemoryType const> DiskHandoffExchange::sendable_memory_types(Rank dst) const {
-    return topology_->can_read_spill_files(dst)
-               ? std::span<MemoryType const>{MEMORY_TYPES}
-               : inner_->sendable_memory_types(dst);
+    return sendable_.at(safe_cast<std::size_t>(dst));
 }
 
 void DiskHandoffExchange::send(std::unique_ptr<Message> message) {
@@ -298,8 +344,7 @@ void DiskHandoffExchange::send(std::unique_ptr<Message> message) {
 void DiskHandoffExchange::send(std::vector<std::unique_ptr<Message>>&& messages) {
     // The wrapped exchange checks everything else, before it sends anything.
     for (auto const& message : messages) {
-        // A zero-size DISK payload is not sent at all, so it has no file to hand over.
-        if (!is_handoff(*message)) {
+        if (!has_disk_payload(*message)) {
             continue;
         }
         auto const* data = message->data();
@@ -315,6 +360,10 @@ void DiskHandoffExchange::send(std::vector<std::unique_ptr<Message>>&& messages)
             "a DISK payload must belong to the disk resource of the exchange",
             std::invalid_argument
         );
+        // A zero-size DISK payload has no file to hand over.
+        if (data->size == 0) {
+            continue;
+        }
         // Check what `clone()` and `mark_handed_over()` require of the payload's file,
         // so that below only I/O can fail.
         RAPIDSMPF_EXPECTS(
@@ -336,12 +385,16 @@ void DiskHandoffExchange::send(std::vector<std::unique_ptr<Message>>&& messages)
         for (auto& message : messages) {
             // Undoes the handoff if this message's carrier is not created.
             UndoablePath handoff;
+            auto encoding = Encoding::PLAIN;
             if (is_handoff(*message)) {
                 // The receiver takes ownership of the handed-over file.
                 handoff = UndoablePath::hand_over(*message);
                 handed_over_sizes.push_back(message->data()->size);
+                encoding = Encoding::HANDOFF;
+            } else if (has_disk_payload(*message)) {
+                encoding = Encoding::EMPTY_DISK;
             }
-            auto metadata = encode(message->metadata(), handoff.path());
+            auto metadata = encode(message->metadata(), encoding, handoff.path());
             // `message` is unchanged unless its carrier was created.
             carriers.push_back(
                 std::make_unique<Carrier>(
@@ -374,8 +427,27 @@ void DiskHandoffExchange::progress() {
 std::vector<std::unique_ptr<MetadataPayloadExchange::Message>>
 DiskHandoffExchange::recv() {
     auto ret = inner_->recv();
-    for (auto& message : ret) {
-        message = decode(std::move(message), *br_);
+    std::size_t i = 0;
+    try {
+        for (; i < ret.size(); ++i) {
+            ret[i] = decode(*ret[i], *br_);
+        }
+    } catch (...) {
+        // Messages before `i` are decoded and drop their adopted files with `ret`. The
+        // rest are not, so remove their handed-over files: otherwise they stay marked,
+        // and their senders wait for them in `~DiskResource`.
+        for (; i < ret.size(); ++i) {
+            try {
+                auto const path = decode_trailer(ret[i]->metadata()).path;
+                if (!path.empty()) {
+                    std::error_code ignored;
+                    std::filesystem::remove(std::filesystem::path{path}, ignored);
+                }
+            } catch (...) {  // NOLINT(bugprone-empty-catch)
+                // A malformed trailer has no file to remove.
+            }
+        }
+        throw;
     }
     return ret;
 }
