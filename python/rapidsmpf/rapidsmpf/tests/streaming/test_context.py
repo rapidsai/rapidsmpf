@@ -24,4 +24,6 @@ def test_construction_failure(comm: Communicator) -> None:
     with pytest.raises(ValueError, match="parse_duration"):
         Context(comm.logger, br, options)
     gc.collect()
+    # A spill function left by the failed construction would access the destroyed
+    # `Context` here. Without ASAN this is not guaranteed to fail.
     br.spill_manager.spill(1)

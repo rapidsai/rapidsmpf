@@ -656,7 +656,7 @@ TEST_P(StreamingMemoryReserveOrWait, InvalidTimeoutLeavesNoSpillFunction) {
         std::invalid_argument
     );
     // A spill function left by the failed construction would access the destroyed
-    // `Context` here.
+    // `Context` here. Without ASAN this is not guaranteed to fail.
     EXPECT_NO_THROW(std::ignore = br->spill_manager().spill(1, MemoryType::DEVICE));
 }
 
