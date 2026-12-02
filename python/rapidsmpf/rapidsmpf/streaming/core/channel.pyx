@@ -514,6 +514,11 @@ cdef class Channel:
         ----------
         ctx
             The current streaming context.
+
+        Notes
+        -----
+        Pending and future ``send_metadata`` operations return ``False``, and
+        pending and future ``recv_metadata`` operations return ``None``.
         """
         ret = asyncio.get_running_loop().create_future()
         Py_INCREF(ret)
