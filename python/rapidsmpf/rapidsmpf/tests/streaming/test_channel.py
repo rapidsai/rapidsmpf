@@ -270,17 +270,17 @@ def test_pending_send_returns_false_after_drain(context: Context) -> None:
 
     @define_actor()
     async def send_twice_then_drain(
-        ctx: Context, ch: Channel[ArbitraryChunk[int]]
+        ctx: Context, ch_inout: Channel[ArbitraryChunk[int]]
     ) -> None:
         # The channel holds one message, so the second send waits.
-        results.append(await ch.send(ctx, Message(0, ArbitraryChunk(0))))
-        pending = asyncio.create_task(ch.send(ctx, Message(1, ArbitraryChunk(1))))
-        await wait_for_message_count(ch, 2)
-        drain = asyncio.create_task(ch.drain(ctx))
+        results.append(await ch_inout.send(ctx, Message(0, ArbitraryChunk(0))))
+        pending = asyncio.create_task(ch_inout.send(ctx, Message(1, ArbitraryChunk(1))))
+        await wait_for_message_count(ch_inout, 2)
+        drain = asyncio.create_task(ch_inout.drain(ctx))
         # Receive only after the pending send has returned, otherwise it could put
         # its message into the freed slot.
         results.append(await pending)
-        while (msg := await ch.recv(ctx)) is not None:
+        while (msg := await ch_inout.recv(ctx)) is not None:
             received.append(ArbitraryChunk.from_message(msg).release())
         await drain
 
