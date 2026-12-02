@@ -1059,7 +1059,7 @@ std::shared_ptr<::ucxx::Listener> create_listener(
 /**
  * @brief Callback executed by UCXX progress thread to create/acquire CUDA context.
  */
-void create_cuda_context_callback(void* /* callbackArg */) {
+void create_cuda_context_callback(std::shared_ptr<void> /* callbackData */) {
     cudaFree(nullptr);
 }
 
@@ -1103,7 +1103,7 @@ std::unique_ptr<rapidsmpf::ucxx::InitializedRank> init(
         if (progress_mode == ProgressMode::ThreadBlocking
             || progress_mode == ProgressMode::ThreadPolling)
         {
-            worker->setProgressThreadStartCallback(create_cuda_context_callback, nullptr);
+            worker->setProgressThreadStartCallback(create_cuda_context_callback);
             worker->startProgressThread(progress_mode == ProgressMode::ThreadPolling);
         };
 
@@ -1715,7 +1715,7 @@ std::shared_ptr<UCXX> UCXX::split() {
 
     // Create a new worker using the same context
     auto worker = context->workerBuilder().build();
-    worker->setProgressThreadStartCallback(create_cuda_context_callback, nullptr);
+    worker->setProgressThreadStartCallback(create_cuda_context_callback);
     worker->startProgressThread(true);
 
     // Create new shared resources with nranks=1. We pass the parent's options
