@@ -197,10 +197,10 @@ class SharedResources {
     /**
      * @brief Destroy UCXX shared resources.
      *
-     * The listener is destroyed first, before any other member. `listener_callback`
-     * receives a raw pointer to this object, so destroying the listener first ensures
-     * a late connection request can never reach a partially destroyed object (e.g.,
-     * if the worker were progressed while endpoints are being destroyed).
+     * The listener is destroyed first, before any other member. The listener callback
+     * only holds a weak reference to this object, but destroying the listener first
+     * ensures a late connection request can never reach a partially destroyed object
+     * (e.g., if the worker were progressed while endpoints are being destroyed).
      */
     ~SharedResources() noexcept {
         listener_.reset();
@@ -964,9 +964,11 @@ void register_control_callback(
  * `ControlMessage::AssignRank` to each incoming client to let the client know
  * which rank it should now respond to in the communicator world.
  */
-void listener_callback(ucp_conn_request_h conn_request, void* arg) {
-    auto shared_resources = reinterpret_cast<rapidsmpf::ucxx::SharedResources*>(arg);
-
+void listener_callback(
+    std::shared_ptr<::ucxx::Listener> const& listener,
+    ucp_conn_request_h conn_request,
+    std::shared_ptr<rapidsmpf::ucxx::SharedResources> const& shared_resources
+) {
     ucp_conn_request_attr_t attr{};
     attr.field_mask = UCP_CONN_REQUEST_ATTR_FIELD_CLIENT_ADDR;
     auto status = ucp_conn_request_query(conn_request, &attr);
@@ -974,6 +976,7 @@ void listener_callback(ucp_conn_request_h conn_request, void* arg) {
         if (shared_resources->logger)
             // TODO: this should be error, but error level doesn't exist.
             shared_resources->logger->warn("Failed to create endpoint to client");
+        listener->reject(conn_request);
         return;
     }
 
@@ -991,8 +994,7 @@ void listener_callback(ucp_conn_request_h conn_request, void* arg) {
         );
 
     auto endpoint =
-        shared_resources->get_listener()
-            ->endpointBuilder(conn_request)
+        listener->endpointBuilder(conn_request)
             .endpointErrorHandling(shared_resources->endpoint_error_handling())
             .build();
 
@@ -1018,6 +1020,40 @@ void listener_callback(ucp_conn_request_h conn_request, void* arg) {
         // its rank
         shared_resources->register_endpoint(endpoint);
     }
+}
+
+/**
+ * @brief Create a listener on a worker that executes `listener_callback`.
+ *
+ * The listener callback only holds a weak reference to the shared resources, since
+ * they own the listener. Connection requests are rejected once the shared resources
+ * are destroyed.
+ *
+ * @param worker The worker to create the listener on.
+ * @param shared_resources The shared resources passed to `listener_callback`.
+ * @return The listener.
+ */
+std::shared_ptr<::ucxx::Listener> create_listener(
+    std::shared_ptr<::ucxx::Worker> const& worker,
+    std::shared_ptr<rapidsmpf::ucxx::SharedResources> const& shared_resources
+) {
+    std::weak_ptr weak_resources{shared_resources};
+    return worker
+        ->listenerBuilder(
+            0,
+            [weak_resources](
+                std::shared_ptr<::ucxx::Listener> listener,
+                ucp_conn_request_h conn_request,
+                std::shared_ptr<void> /* callbackData */
+            ) {
+                if (auto resources = weak_resources.lock()) {
+                    listener_callback(listener, conn_request, resources);
+                } else {
+                    listener->reject(conn_request);
+                }
+            }
+        )
+        .build();
 }
 
 /**
@@ -1092,9 +1128,7 @@ std::unique_ptr<rapidsmpf::ucxx::InitializedRank> init(
         );
 
         // Create listener
-        shared_resources->register_listener(
-            worker->listenerBuilder(0, listener_callback, shared_resources.get()).build()
-        );
+        shared_resources->register_listener(create_listener(worker, shared_resources));
         auto listener = shared_resources->get_listener();
 
         register_control_callback(worker, shared_resources);
@@ -1207,9 +1241,7 @@ std::unique_ptr<rapidsmpf::ucxx::InitializedRank> init(
         );
 
         // Create listener
-        shared_resources->register_listener(
-            worker->listenerBuilder(0, listener_callback, shared_resources.get()).build()
-        );
+        shared_resources->register_listener(create_listener(worker, shared_resources));
         auto listener = shared_resources->get_listener();
 
         // TODO: Enable when Logger can be created before the UCXX communicator object.
@@ -1692,9 +1724,7 @@ std::shared_ptr<UCXX> UCXX::split() {
         std::make_shared<SharedResources>(worker, true, 1, shared_resources_->options);
 
     // Create listener
-    shared_resources->register_listener(
-        worker->listenerBuilder(0, listener_callback, shared_resources.get()).build()
-    );
+    shared_resources->register_listener(create_listener(worker, shared_resources));
 
     // Set up control callback
     register_control_callback(worker, shared_resources);
