@@ -143,9 +143,9 @@ void ProgressThread::pause() {
 
 void ProgressThread::resume() {
     std::lock_guard control(control_mutex_);
-    thread_.resume();
     {
         std::lock_guard lock(mutex_);
+        thread_.resume();
         // A failed or stopped thread loop cannot be resumed.
         active_ = !stopped_ && thread_error_ == nullptr;
     }
