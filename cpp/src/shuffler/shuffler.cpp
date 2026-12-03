@@ -18,6 +18,7 @@
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
+#include <rapidsmpf/detail/progress_error.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
@@ -263,15 +264,6 @@ Shuffler::Shuffler(
         total_num_partitions > 0, "number of partitions must be strictly positive"
     );
 
-    // We need to register the progress function with the progress thread, but
-    // that cannot be done in the constructor's initializer list because the
-    // Shuffler isn't fully constructed yet.
-    // NB: this only works because `Shuffler` is not movable, otherwise if moved,
-    // `this` will become invalid.
-    progress_thread_function_id_ = comm_->progress_thread()->add_function(
-        [progress = std::make_shared<Progress>(*this)]() { return (*progress)(); }
-    );
-
     // Register a spill function that spill buffers in this shuffler.
     // Note, the spill function can use `this` because a Shuffler isn't movable.
     spill_function_id_ = br_->spill_manager().add_spill_function(
@@ -280,6 +272,35 @@ Shuffler::Shuffler(
         },
         /* priority = */ 0
     );
+
+    // We need to register the progress function with the progress thread, but
+    // that cannot be done in the constructor's initializer list because the
+    // Shuffler isn't fully constructed yet.
+    // NB: this only works because `Shuffler` is not movable, otherwise if moved,
+    // `this` will become invalid.
+    // Register the progress function last, so that nothing can fail after it is
+    // registered. Otherwise, rolling back the constructor would have to remove it
+    // again, and removing it hangs.
+    try {
+        progress_thread_function_id_ = comm_->progress_thread()->add_function(
+            [progress = std::make_shared<Progress>(*this)]() { return (*progress)(); },
+            [this](std::exception_ptr error) {
+                rapidsmpf::detail::report_progress_error(
+                    std::move(error),
+                    mutex_,
+                    cv_,
+                    [this] { return can_extract_; },
+                    error_,
+                    finished_callback_,
+                    *comm_->logger(),
+                    "shuffle"
+                );
+            }
+        );
+    } catch (...) {
+        br_->spill_manager().remove_spill_function(spill_function_id_);
+        throw;
+    }
 }
 
 std::span<PartID const> Shuffler::local_partitions() const {
@@ -291,10 +312,15 @@ Shuffler::~Shuffler() {
 }
 
 void Shuffler::shutdown() {
-    RAPIDSMPF_EXPECTS_FATAL(
-        locally_finished_.load(std::memory_order_acquire),
-        "Destroying shuffler without `insert_finished()`"
-    );
+    {
+        // After a failure the caller may legitimately give up before
+        // `insert_finished()`.
+        std::lock_guard lock(mutex_);
+        RAPIDSMPF_EXPECTS_FATAL(
+            locally_finished_.load(std::memory_order_acquire) || error_ != nullptr,
+            "Destroying shuffler without `insert_finished()`"
+        );
+    }
     bool expected = true;
     if (active_.compare_exchange_strong(expected, false)) {
         auto& log = comm_->logger();
@@ -460,6 +486,12 @@ void Shuffler::insert_finished() {
 
 std::vector<PackedData> Shuffler::extract(PartID pid) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
+    {
+        std::lock_guard lock(mutex_);
+        if (error_) {
+            std::rethrow_exception(error_);
+        }
+    }
 
     // Quick return if the partition is empty.
     if (received_.is_empty(pid)) {
@@ -481,20 +513,30 @@ std::vector<PackedData> Shuffler::extract(PartID pid) {
 }
 
 bool Shuffler::finished() const {
+    {
+        std::lock_guard lock(mutex_);
+        if (error_) {
+            std::rethrow_exception(error_);
+        }
+    }
     return finish_counter_.all_finished() && received_.empty();
 }
 
 void Shuffler::wait(std::optional<std::chrono::milliseconds> timeout) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
     std::unique_lock lock(mutex_);
+    auto const ready = [&] { return can_extract_ || error_ != nullptr; };
     if (timeout.has_value()) {
         RAPIDSMPF_EXPECTS(
-            cv_.wait_for(lock, *timeout, [&] { return can_extract_; }),
+            cv_.wait_for(lock, *timeout, ready),
             "wait timeout reached",
             std::runtime_error
         );
     } else {
-        cv_.wait(lock, [&] { return can_extract_; });
+        cv_.wait(lock, ready);
+    }
+    if (error_) {
+        std::rethrow_exception(error_);
     }
 }
 

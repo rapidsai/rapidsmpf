@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from cython cimport no_gc_clear
@@ -119,7 +119,9 @@ cdef class Context:
         # Shut down the C++ context explicitly to ensure shutdown happens immediately
         # and not later via a dangling reference on another thread. Recall that
         # shutting down a C++ context on a different thread than the one that created
-        # it results in program termination.
+        # it results in program termination. The handle is null if `__cinit__` failed.
+        if not self._handle:
+            return
         with nogil:
             deref(self._handle).shutdown()
             self._handle.reset()
