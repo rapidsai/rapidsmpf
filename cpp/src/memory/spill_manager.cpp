@@ -43,14 +43,19 @@ SpillManager::SpillManager(
         periodic_spill_thread_.emplace(
             // Only the spill thread touches `failures`.
             [this, failures = PerMemoryType<std::size_t>{}]() mutable {
+                run_headroom_requests();
                 for (auto const mem_type : ADDRESSABLE_MEMORY_TYPES) {
                     periodic_spill(mem_type, failures[mem_type]);
                 }
             },
             *periodic_spill_check,
             // Only reached if the loop itself fails, e.g. initializing its CUDA context,
-            // since `periodic_spill()` doesn't throw. Spilling on demand is unaffected.
-            [](std::exception_ptr error) {
+            // since `periodic_spill()` and `run_headroom_requests()` don't throw.
+            // Spilling on demand is unaffected.
+            [this](std::exception_ptr error) {
+                // Requests queued from now on are rejected, since the loop has already
+                // failed (see `async_spill_to_make_headroom()`).
+                fail_headroom_requests(error);
                 try {
                     std::cerr
                         << "RapidsMPF warning: the periodic spill thread failed and "
@@ -99,6 +104,34 @@ void SpillManager::periodic_spill(MemoryType mem_type, std::size_t& failures) no
     }
 }
 
+void SpillManager::run_headroom_requests() noexcept {
+    std::deque<HeadroomRequest> requests;
+    {
+        std::lock_guard const lock(headroom_requests_mutex_);
+        requests.swap(headroom_requests_);
+    }
+    for (auto& request : requests) {
+        try {
+            request.promise.set_value(
+                spill_to_make_headroom(request.headroom, request.mem_type)
+            );
+        } catch (...) {
+            request.promise.set_exception(std::current_exception());
+        }
+    }
+}
+
+void SpillManager::fail_headroom_requests(std::exception_ptr error) noexcept {
+    std::deque<HeadroomRequest> requests;
+    {
+        std::lock_guard const lock(headroom_requests_mutex_);
+        requests.swap(headroom_requests_);
+    }
+    for (auto& request : requests) {
+        request.promise.set_exception(error);
+    }
+}
+
 SpillManager::~SpillManager() {
     if (periodic_spill_thread_.has_value()) {
         periodic_spill_thread_->stop();
@@ -134,9 +167,13 @@ void SpillManager::remove_spill_function(SpillFunctionID fid) {
     }
     spill_functions_.erase(fid);
 
-    // Asynchronously pause the spill thread if no spill functions are left.
+    // Asynchronously pause the spill thread if no spill functions are left, unless
+    // headroom requests wait for it, since nothing would resume it to run them.
     if (periodic_spill_thread_.has_value() && spill_functions_.empty()) {
-        periodic_spill_thread_->pause_nb();
+        std::lock_guard const requests_lock(headroom_requests_mutex_);
+        if (headroom_requests_.empty()) {
+            periodic_spill_thread_->pause_nb();
+        }
     }
 }
 
@@ -211,6 +248,41 @@ SpillManager::HeadroomResult SpillManager::spill_to_make_headroom(
     }
     auto const deficit = safe_cast<std::size_t>(headroom - available);
     return {.deficit = deficit, .spilled = spill_unsafe(deficit, mem_type)};
+}
+
+std::future<SpillManager::HeadroomResult> SpillManager::async_spill_to_make_headroom(
+    std::int64_t headroom, MemoryType mem_type
+) {
+    expect_spillable(mem_type);
+    std::promise<HeadroomResult> promise;
+    auto future = promise.get_future();
+    std::lock_guard const lock(headroom_requests_mutex_);
+    // The loop marks itself failed before calling its error handler, which fails the
+    // queued requests. So a request queued before the failure is failed by the handler,
+    // and one that arrives after it sees the failure here. Either way, no request is
+    // left queued for a thread that will never run it.
+    if (!periodic_spill_thread_.has_value() || periodic_spill_thread_->error() != nullptr)
+    {
+        promise.set_exception(
+            std::make_exception_ptr(
+                std::runtime_error(
+                    periodic_spill_thread_.has_value()
+                        ? "async_spill_to_make_headroom(): the periodic spill thread has "
+                          "failed"
+                        : "async_spill_to_make_headroom(): there is no periodic spill "
+                          "thread"
+                )
+            )
+        );
+        return future;
+    }
+    headroom_requests_.push_back(
+        {.headroom = headroom, .mem_type = mem_type, .promise = std::move(promise)}
+    );
+    // Resuming under the lock keeps `remove_spill_function()` from pausing the thread
+    // between queueing and resuming.
+    periodic_spill_thread_->resume();
+    return future;
 }
 
 }  // namespace rapidsmpf
