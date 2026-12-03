@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <latch>
 #include <stdexcept>
 #include <thread>
 
@@ -251,4 +252,30 @@ TEST(ProgressThreadTests, StopReleasesWaitingRemoveFunction) {
     progress_thread.stop();
     ASSERT_EQ(removed.wait_for(std::chrono::seconds{30}), std::future_status::ready);
     removed.get();
+}
+
+TEST(ProgressThreadTests, ConcurrentStopsWaitForThreadExit) {
+    for (int i = 0; i < 100; ++i) {
+        std::atomic<int> num_calls{0};
+        ProgressThread progress_thread;
+        auto id = progress_thread.add_function([&] {
+            ++num_calls;
+            return ProgressThread::ProgressState::InProgress;
+        });
+        std::latch go{2};
+        auto stop_and_count = [&] {
+            go.arrive_and_wait();
+            progress_thread.stop();
+            return num_calls.load();
+        };
+        auto a = std::async(std::launch::async, stop_and_count);
+        auto b = std::async(std::launch::async, stop_and_count);
+        auto const calls_a = a.get();
+        auto const calls_b = b.get();
+        // Nothing ran after either `stop()` returned, also the one that did not
+        // initiate the stop.
+        ASSERT_EQ(calls_a, num_calls.load()) << "iteration " << i;
+        ASSERT_EQ(calls_b, num_calls.load()) << "iteration " << i;
+        progress_thread.remove_function(id);
+    }
 }
