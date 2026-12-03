@@ -105,13 +105,15 @@ class StreamingMemoryReserveOrWait
         std::shared_ptr<Statistics> stats;
     };
 
-    StatsBufferResource make_br_with_stats(std::int64_t limit) {
+    StatsBufferResource make_br_with_stats(
+        std::int64_t limit, std::optional<Duration> periodic_spill_check = std::nullopt
+    ) {
         auto stats = Statistics::create();
         auto br_with_stats = BufferResource::create(
             mr_cuda,
             pinned_properties(mem_type()),
             {{mem_type(), limit}},
-            /* periodic_spill_check = */ std::nullopt,
+            periodic_spill_check,
             std::make_shared<StreamPool>(16),
             stats
         );
@@ -981,6 +983,87 @@ TEST_P(StreamingMemoryReserveOrWait, NoExtensionWhenNothingIsSpilling) {
     EXPECT_THROW(
         std::ignore = stats->get_stat(stat_name("wait-spill-rescued")), std::out_of_range
     );
+}
+
+namespace {
+
+/// @brief Options with a timeout and `memory_reserve_spill_on_timeout` enabled.
+config::Options spill_on_timeout_options(std::string const& timeout) {
+    return config::Options(
+        {{"memory_reserve_timeout", config::OptionValue(timeout)},
+         {"memory_reserve_spill_on_timeout", config::OptionValue("true")}}
+    );
+}
+
+}  // namespace
+
+TEST_P(StreamingMemoryReserveOrWait, SpillOnTimeoutAdmitsTheRequest) {
+    // A periodic spill thread with a long period, so only the timeout's request
+    // spills. At the limit, its periodic checks find no deficit.
+    auto [br_stats, stats] =
+        make_br_with_stats(/* limit = */ 0,
+                           /* periodic_spill_check = */ std::chrono::hours{1});
+    MemoryReserveOrWait mrow{
+        spill_on_timeout_options("100ms"), mem_type(), ctx->executor(), br_stats
+    };
+    SpillRecorder spills{
+        br_stats.get(), /* available = */ 0, /* spillable = */ 10, mem_type()
+    };
+
+    bool stalled{false};
+    std::vector<Actor> actors;
+    // Admitted with a full reservation rather than the zero-size timeout result.
+    actors.push_back(admitted_unless_stalled(mrow, 10, stalled));
+    run_actor_network(std::move(actors));
+    if (stalled) {
+        GTEST_SKIP() << "The run stalled until the spill wait cap, nothing to check";
+    }
+
+    // The timeout asked for room for the request, once.
+    EXPECT_EQ(spills.amounts(), std::vector<std::size_t>{10});
+    EXPECT_EQ(stats->get_stat(stat_name("wait-spill-rescued")).value(), 1.0);
+    EXPECT_EQ(stats->get_stat(stat_name("wait-timeout")).value(), 0.0);
+}
+
+TEST_P(
+    StreamingMemoryReserveOrWait, SpillOnTimeoutForcesProgressWhenTheSpillFreesNothing
+) {
+    auto [br_stats, stats] =
+        make_br_with_stats(/* limit = */ 0,
+                           /* periodic_spill_check = */ std::chrono::hours{1});
+    MemoryReserveOrWait mrow{
+        spill_on_timeout_options("10ms"), mem_type(), ctx->executor(), br_stats
+    };
+    // Nothing to spill.
+    SpillRecorder spills{
+        br_stats.get(), /* available = */ 0, /* spillable = */ 0, mem_type()
+    };
+
+    // The spill completes without freeing anything, so the timeout forces progress
+    // with a zero-size reservation, as without the option.
+    std::vector<Actor> actors;
+    actors.push_back(waiter(mrow, 10, 0, 0));
+    run_actor_network(std::move(actors));
+
+    EXPECT_EQ(spills.amounts(), std::vector<std::size_t>{10});
+    EXPECT_EQ(stats->get_stat(stat_name("wait-timeout")).value(), 1.0);
+}
+
+TEST_P(StreamingMemoryReserveOrWait, SpillOnTimeoutWithoutSpillThreadForcesProgress) {
+    // No periodic spill thread, so the request for room is not recorded.
+    auto [br_stats, stats] = make_br_with_stats(/* limit = */ 0);
+    MemoryReserveOrWait mrow{
+        spill_on_timeout_options("10ms"), mem_type(), ctx->executor(), br_stats
+    };
+
+    std::vector<Actor> actors;
+    actors.push_back(waiter(mrow, 10, 0, 0));
+    run_actor_network(std::move(actors));
+
+    auto const extended = stats->get_stat(stat_name("wait-spill-extended"));
+    EXPECT_EQ(extended.count(), 1u);
+    EXPECT_EQ(extended.value(), 0.0);
+    EXPECT_EQ(stats->get_stat(stat_name("wait-timeout")).value(), 1.0);
 }
 
 TEST_P(StreamingMemoryReserveOrWait, AnUnproductiveSpillEndsTheExtensionForGood) {

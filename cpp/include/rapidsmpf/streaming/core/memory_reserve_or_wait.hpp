@@ -36,8 +36,10 @@ class Context;
  * progress must be forced.
  *
  * While requests are pending and none of them fit into the available memory,
- * they wait for a reservation release or for the progress timeout. The timeout
- * path attempts a reservation without spilling queued data.
+ * they wait for a reservation release or for the progress timeout. By default the
+ * timeout path attempts a reservation without spilling queued data. With the
+ * `"memory_reserve_spill_on_timeout"` option, it first asks the spill manager for
+ * room and waits for that spill.
  */
 class MemoryReserveOrWait {
   public:
@@ -61,6 +63,11 @@ class MemoryReserveOrWait {
      * progress by selecting the smallest pending request and attempting to reserve
      * memory for it. This attempt may result in an empty reservation if the request
      * still cannot be satisfied.
+     *
+     * If the `"memory_reserve_spill_on_timeout"` key in @p options is true, a timeout
+     * first calls `SpillManager::request_headroom()` for the smallest pending request
+     * and keeps waiting while that spill is pending. Progress is forced only if the
+     * spill freed nothing, or after the same cap as for any spill in flight.
      *
      * @param options Configuration options.
      * @param mem_type The memory type for which reservations are requested.
@@ -325,6 +332,7 @@ class MemoryReserveOrWait {
     std::shared_ptr<CoroThreadPoolExecutor> executor_;
     std::shared_ptr<BufferResource> br_;
     Duration const timeout_;
+    bool const spill_on_timeout_;
     std::shared_ptr<Statistics> statistics_;
     std::string const stat_prefix_;
     mutable std::once_flag report_entries_once_;

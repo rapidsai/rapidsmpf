@@ -78,6 +78,23 @@ rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables(
     waiting for as long as spilling keeps increasing the memory available, then
     takes one more admission attempt before forcing progress. This extra wait is
     capped at ten times this timeout, which only matters if a spill never finishes.
+
+- **`memory_reserve_spill_on_timeout`**
+  - **Environment Variable**: `RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT`
+  - **Default**: `false`
+  - **Description**: Whether a memory reservation request that reaches
+    `memory_reserve_timeout` asks the spill manager for room before progress is
+    forced.
+
+    When enabled, the timeout asks the periodic spill thread to make room for the
+    smallest pending request and keeps waiting while that spill is pending. Progress
+    is forced, possibly by overbooking, only if the spill freed nothing or after the
+    same cap as for any spill in flight. When disabled, the timeout forces progress
+    without spilling, unless a spill started by someone else is already running.
+
+    Spilling at the timeout can evict queued data that is needed again soon, so it is
+    off by default. It helps runs where overbooking at the timeout would run out of
+    memory.
     Nothing is spilled on behalf of the request, so a workload that does not
     spill sees the timeout unchanged.
 
