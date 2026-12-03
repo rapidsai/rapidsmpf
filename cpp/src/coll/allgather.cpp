@@ -178,14 +178,22 @@ AllGather::AllGather(
         communicator::TagMetadataPayloadExchange::ForcedReceive::KEEP_IN_MEMORY,
         reservation_context
     );
-    function_id_ =
-        comm_->progress_thread()->add_function([this]() { return event_loop(); });
     spill_function_id_ = br_->spill_manager().add_spill_function(
         [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
             return spill(amount, mem_type);
         },
         /* priority = */ 0
     );
+    // Register the progress function last, so that nothing can fail after it is
+    // registered. Otherwise, rolling back the constructor would have to remove it
+    // again, and removing it hangs.
+    try {
+        function_id_ =
+            comm_->progress_thread()->add_function([this]() { return event_loop(); });
+    } catch (...) {
+        br_->spill_manager().remove_spill_function(spill_function_id_);
+        throw;
+    }
 }
 
 ProgressThread::ProgressState AllGather::event_loop() {

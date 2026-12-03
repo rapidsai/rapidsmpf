@@ -70,13 +70,6 @@ SparseAlltoall::SparseAlltoall(
             std::invalid_argument
         );
     }
-    // SparseAlltoall isn't movable, so the spill function can capture `this`.
-    spill_function_id_ = br_->spill_manager().add_spill_function(
-        [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
-            return spill(amount, mem_type);
-        },
-        /* priority = */ 0
-    );
     // The peers are the union of the sources and the destinations.
     std::set<Rank> peers{srcs_.begin(), srcs_.end()};
     peers.insert(dsts_.begin(), dsts_.end());
@@ -94,8 +87,23 @@ SparseAlltoall::SparseAlltoall(
         communicator::TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
         reservation_context
     );
-    function_id_ =
-        comm_->progress_thread()->add_function([this]() { return event_loop(); });
+    // SparseAlltoall isn't movable, so the spill function can capture `this`.
+    spill_function_id_ = br_->spill_manager().add_spill_function(
+        [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
+            return spill(amount, mem_type);
+        },
+        /* priority = */ 0
+    );
+    // Register the progress function last, so that nothing can fail after it is
+    // registered. Otherwise, rolling back the constructor would have to remove it
+    // again, and removing it hangs.
+    try {
+        function_id_ =
+            comm_->progress_thread()->add_function([this]() { return event_loop(); });
+    } catch (...) {
+        br_->spill_manager().remove_spill_function(spill_function_id_);
+        throw;
+    }
 }
 
 SparseAlltoall::~SparseAlltoall() noexcept {

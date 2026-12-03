@@ -263,15 +263,6 @@ Shuffler::Shuffler(
         total_num_partitions > 0, "number of partitions must be strictly positive"
     );
 
-    // We need to register the progress function with the progress thread, but
-    // that cannot be done in the constructor's initializer list because the
-    // Shuffler isn't fully constructed yet.
-    // NB: this only works because `Shuffler` is not movable, otherwise if moved,
-    // `this` will become invalid.
-    progress_thread_function_id_ = comm_->progress_thread()->add_function(
-        [progress = std::make_shared<Progress>(*this)]() { return (*progress)(); }
-    );
-
     // Register a spill function that spill buffers in this shuffler.
     // Note, the spill function can use `this` because a Shuffler isn't movable.
     spill_function_id_ = br_->spill_manager().add_spill_function(
@@ -280,6 +271,23 @@ Shuffler::Shuffler(
         },
         /* priority = */ 0
     );
+
+    // We need to register the progress function with the progress thread, but
+    // that cannot be done in the constructor's initializer list because the
+    // Shuffler isn't fully constructed yet.
+    // NB: this only works because `Shuffler` is not movable, otherwise if moved,
+    // `this` will become invalid.
+    // Register the progress function last, so that nothing can fail after it is
+    // registered. Otherwise, rolling back the constructor would have to remove it
+    // again, and removing it hangs.
+    try {
+        progress_thread_function_id_ = comm_->progress_thread()->add_function(
+            [progress = std::make_shared<Progress>(*this)]() { return (*progress)(); }
+        );
+    } catch (...) {
+        br_->spill_manager().remove_spill_function(spill_function_id_);
+        throw;
+    }
 }
 
 std::span<PartID const> Shuffler::local_partitions() const {
