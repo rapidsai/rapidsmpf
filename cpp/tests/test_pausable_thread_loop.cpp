@@ -395,6 +395,39 @@ TEST(PausableThreadLoop, ResumePausedLoopRunsOnce) {
     loop.stop();
 }
 
+TEST(PausableThreadLoop, IsStoppingIsTrueWhileStopBlocksOnAnIteration) {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered{false};
+    bool released{false};
+    PausableThreadLoop loop([&] {
+        std::unique_lock lock(mutex);
+        entered = true;
+        cv.notify_all();
+        cv.wait(lock, [&] { return released; });
+    });
+    EXPECT_FALSE(loop.is_stopping());
+    loop.resume();
+    {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return entered; });
+    }
+    EXPECT_FALSE(loop.is_stopping());
+
+    // `stop()` blocks until the iteration returns, but is already visible.
+    std::thread stopper{[&] { loop.stop(); }};
+    while (!loop.is_stopping()) {
+        std::this_thread::yield();
+    }
+    {
+        std::lock_guard lock(mutex);
+        released = true;
+    }
+    cv.notify_all();
+    stopper.join();
+    EXPECT_TRUE(loop.is_stopping());
+}
+
 TEST(PausableThreadLoop, StopInterruptsSleep) {
     IterationCounter counter;
     PausableThreadLoop loop([&] { counter.increment(); }, long_sleep);

@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <future>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -33,6 +34,11 @@ void expect_spillable(MemoryType mem_type) {
     );
 }
 
+/// @brief The exception of a request that is dropped because the manager is destroyed.
+std::exception_ptr broken_promise() {
+    return std::make_exception_ptr(std::future_error(std::future_errc::broken_promise));
+}
+
 }  // namespace
 
 SpillManager::SpillManager(
@@ -47,6 +53,10 @@ SpillManager::SpillManager(
                 for (auto const mem_type : ADDRESSABLE_MEMORY_TYPES) {
                     periodic_spill(mem_type, failures[mem_type]);
                 }
+                // Nothing drains the queue or spills once the functions are gone, so
+                // don't keep checking periodically.
+                std::lock_guard const lock(mutex_);
+                pause_spill_thread_if_idle();
             },
             *periodic_spill_check,
             // Only reached if the loop itself fails, e.g. initializing its CUDA context,
@@ -111,6 +121,11 @@ void SpillManager::run_headroom_requests() noexcept {
         requests.swap(headroom_requests_);
     }
     for (auto& request : requests) {
+        if (periodic_spill_thread_->is_stopping()) {
+            // Destruction has begun, so don't start another spill.
+            request.promise.set_exception(broken_promise());
+            continue;
+        }
         try {
             request.promise.set_value(
                 spill_to_make_headroom(request.headroom, request.mem_type)
@@ -132,10 +147,23 @@ void SpillManager::fail_headroom_requests(std::exception_ptr error) noexcept {
     }
 }
 
+void SpillManager::pause_spill_thread_if_idle() noexcept {
+    if (spill_functions_.empty()) {
+        std::lock_guard const lock(headroom_requests_mutex_);
+        if (headroom_requests_.empty()) {
+            periodic_spill_thread_->pause_nb();
+        }
+    }
+}
+
 SpillManager::~SpillManager() {
     if (periodic_spill_thread_.has_value()) {
+        // A request the thread has not started by now is failed, not run.
         periodic_spill_thread_->stop();
     }
+    // Requests the thread never got to, including any queued after it began stopping
+    // but before the check in `async_spill_to_make_headroom()` saw that.
+    fail_headroom_requests(broken_promise());
 }
 
 SpillManager::SpillFunctionID SpillManager::add_spill_function(
@@ -168,12 +196,10 @@ void SpillManager::remove_spill_function(SpillFunctionID fid) {
     spill_functions_.erase(fid);
 
     // Asynchronously pause the spill thread if no spill functions are left, unless
-    // headroom requests wait for it, since nothing would resume it to run them.
-    if (periodic_spill_thread_.has_value() && spill_functions_.empty()) {
-        std::lock_guard const requests_lock(headroom_requests_mutex_);
-        if (headroom_requests_.empty()) {
-            periodic_spill_thread_->pause_nb();
-        }
+    // headroom requests wait for it, since nothing would resume it to run them. The
+    // thread pauses itself once it has run them.
+    if (periodic_spill_thread_.has_value()) {
+        pause_spill_thread_if_idle();
     }
 }
 
@@ -261,17 +287,15 @@ std::future<SpillManager::HeadroomResult> SpillManager::async_spill_to_make_head
     // queued requests. So a request queued before the failure is failed by the handler,
     // and one that arrives after it sees the failure here. Either way, no request is
     // left queued for a thread that will never run it.
+    if (periodic_spill_thread_.has_value() && periodic_spill_thread_->is_stopping()) {
+        promise.set_exception(broken_promise());
+        return future;
+    }
     if (!periodic_spill_thread_.has_value() || periodic_spill_thread_->error() != nullptr)
     {
         promise.set_exception(
             std::make_exception_ptr(
-                std::runtime_error(
-                    periodic_spill_thread_.has_value()
-                        ? "async_spill_to_make_headroom(): the periodic spill thread has "
-                          "failed"
-                        : "async_spill_to_make_headroom(): there is no periodic spill "
-                          "thread"
-                )
+                std::runtime_error("no working periodic spill thread to run the request")
             )
         );
         return future;

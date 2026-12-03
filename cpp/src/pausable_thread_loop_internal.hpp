@@ -70,6 +70,13 @@ class LoopState {
     [[nodiscard]] bool is_running() const noexcept;
 
     /**
+     * @brief Check whether the loop has been asked to stop.
+     *
+     * @return True if STOPPING or STOPPED.
+     */
+    [[nodiscard]] bool is_stopping() const noexcept;
+
+    /**
      * @brief Resume the loop and request a prompt iteration.
      *
      * @return True if the loop was paused or pausing, false otherwise.
