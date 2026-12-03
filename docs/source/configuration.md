@@ -90,6 +90,31 @@ rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables(
     memory is limited too (see `spill_host_limit`), since otherwise they always fit
     in host memory.
 
+- **`memory_reserve_spill_on_timeout`**
+  - **Environment Variable**: `RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT`
+  - **Default**: `false`
+  - **Description**: Whether a memory reservation request that reaches
+    `memory_reserve_timeout` asks the spill manager for room before progress is
+    forced.
+
+    When enabled, a request that reaches the timeout doesn't give up and accept
+    overbooking right away. It asks the periodic spill thread to make room for the
+    smallest pending request and keeps waiting until the spill thread has handled
+    that request. Progress is then forced, possibly by overbooking, if the smallest
+    pending request still doesn't fit. The same cap as for any spill in flight
+    applies. When disabled, the timeout forces progress without spilling, unless a
+    spill started by someone else is already running.
+
+    This is useful when overbooking at the timeout would run out of memory, typically
+    when host memory is limited too, so that spills go to disk and can take longer
+    than the timeout. Waiting for the spill then avoids overbooking a memory type
+    that has no room left.
+
+    It is off by default because spilling at the timeout can evict queued data that
+    is needed again soon. When host memory is plentiful, the periodic spill thread
+    soon moves overbooked device memory to host memory anyway, so spilling first
+    rarely helps and only adds to the wait.
+
 - **`allow_overbooking_by_default`**
   - **Environment Variable**: `RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT`
   - **Default**: `true`
