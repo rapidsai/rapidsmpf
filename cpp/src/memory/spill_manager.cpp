@@ -44,7 +44,17 @@ SpillManager::SpillManager(
             // Only the spill thread touches `failures`.
             [this, failures = PerMemoryType<std::size_t>{}]() mutable {
                 for (auto const mem_type : ADDRESSABLE_MEMORY_TYPES) {
-                    periodic_spill(mem_type, failures[mem_type]);
+                    periodic_spill(
+                        mem_type,
+                        requested_headroom_[mem_type].exchange(0),
+                        failures[mem_type]
+                    );
+                }
+                // `request_headroom()` resumes the thread also when no spill function
+                // is registered. Pause it again, since there is nothing to spill.
+                std::lock_guard const lock(mutex_);
+                if (spill_functions_.empty()) {
+                    periodic_spill_thread_->pause_nb();
                 }
             },
             *periodic_spill_check,
@@ -65,9 +75,11 @@ SpillManager::SpillManager(
     }
 }
 
-void SpillManager::periodic_spill(MemoryType mem_type, std::size_t& failures) noexcept {
+void SpillManager::periodic_spill(
+    MemoryType mem_type, std::int64_t headroom, std::size_t& failures
+) noexcept {
     try {
-        std::ignore = spill_to_make_headroom(0, mem_type);
+        std::ignore = spill_to_make_headroom(headroom, mem_type);
     } catch (...) {
         // A spill function threw, e.g. because a buffer could not be allocated in the
         // memory type it spills to. The spill functions leave data they could not move
@@ -138,6 +150,18 @@ void SpillManager::remove_spill_function(SpillFunctionID fid) {
     if (periodic_spill_thread_.has_value() && spill_functions_.empty()) {
         periodic_spill_thread_->pause_nb();
     }
+}
+
+void SpillManager::request_headroom(std::int64_t headroom, MemoryType mem_type) {
+    expect_spillable(mem_type);
+    if (!periodic_spill_thread_.has_value() || headroom <= 0) {
+        return;
+    }
+    auto& target = requested_headroom_[mem_type];
+    auto current = target.load();
+    while (current < headroom && !target.compare_exchange_weak(current, headroom)) {
+    }
+    periodic_spill_thread_->resume();
 }
 
 std::size_t SpillManager::spill_unsafe(std::size_t amount, MemoryType mem_type) {

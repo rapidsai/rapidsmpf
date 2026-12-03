@@ -165,6 +165,28 @@ class SpillManager {
     );
 
     /**
+     * @brief Asks the periodic spill thread to make headroom, without waiting for it.
+     *
+     * Records @p headroom as a target for @p mem_type and wakes the periodic spill
+     * thread. Its next check of @p mem_type calls `spill_to_make_headroom()` with the
+     * largest target recorded since its previous check, instead of zero, and clears it.
+     * Never waits for a running spill and never spills on the calling thread.
+     *
+     * Does nothing without a periodic spill thread, or if @p headroom is not positive.
+     * A target recorded while no spill function is registered may be dropped.
+     *
+     * Use `spill_generation()` and `BufferResource::memory_available_for_reservation()`
+     * to see whether a spill completed and freed memory.
+     *
+     * @param headroom The target amount of headroom (in bytes).
+     * @param mem_type The memory type to make headroom in.
+     *
+     * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
+     * into, i.e. `MemoryType::DISK`.
+     */
+    void request_headroom(std::int64_t headroom, MemoryType mem_type);
+
+    /**
      * @brief Whether a spill that frees @p mem_type is executing right now.
      *
      * Spills freeing other memory types are not counted. Does not block on any lock.
@@ -210,14 +232,19 @@ class SpillManager {
      * the thread keeps running and a later check retries.
      *
      * @param mem_type The memory type to make headroom in.
+     * @param headroom The headroom to make, see `request_headroom()`.
      * @param failures Consecutive failed checks of @p mem_type. Only the first failure
      * of a streak, and its end, are reported.
      */
-    void periodic_spill(MemoryType mem_type, std::size_t& failures) noexcept;
+    void periodic_spill(
+        MemoryType mem_type, std::int64_t headroom, std::size_t& failures
+    ) noexcept;
 
     std::optional<detail::PausableThreadLoop> periodic_spill_thread_;
     PerMemoryType<std::atomic<int>> spills_in_flight_{};
     PerMemoryType<std::atomic<std::uint64_t>> spill_generation_{};
+    /// Targets of `request_headroom()` not yet taken by the periodic spill thread.
+    PerMemoryType<std::atomic<std::int64_t>> requested_headroom_{};
 };
 
 

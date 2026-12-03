@@ -49,12 +49,14 @@ namespace {
 ///
 /// Any device reservation overbooks, and a spill function simulates freeing memory by
 /// raising the returned limit. No periodic spill thread, so only the test spills.
-std::pair<std::shared_ptr<BufferResource>, std::int64_t> br_at_device_limit() {
+std::pair<std::shared_ptr<BufferResource>, std::int64_t> br_at_device_limit(
+    std::optional<Duration> periodic_spill_check = std::nullopt
+) {
     auto br = BufferResource::create(
         rmm::mr::get_current_device_resource_ref(),
         PinnedMemoryDisabled,
         {{MemoryType::DEVICE, 0}},
-        /* periodic_spill_check = */ std::nullopt
+        periodic_spill_check
     );
     auto const limit =
         safe_cast<std::int64_t>(br->device_mr_adaptor().current_allocated());
@@ -636,4 +638,123 @@ TEST(SpillManager, PeriodicSpillSurvivesAThrowingSpillFunction) {
     EXPECT_EQ(
         count("periodic spill from HOST no longer fails, after 3 failed attempt(s)"), 1u
     ) << log;
+}
+
+namespace {
+
+/// @brief Progress until the device spill generation of @p manager exceeds @p target.
+bool wait_for_device_generation(SpillManager const& manager, std::uint64_t target) {
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (manager.spill_generation(MemoryType::DEVICE) < target) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+}  // namespace
+
+TEST(SpillManager, RequestHeadroomRunsOnTheSpillThread) {
+    // A long period, so that only `add_spill_function()` and the request wake the
+    // thread. At the limit, a periodic check finds no deficit.
+    auto [br, limit] = br_at_device_limit(std::chrono::hours{1});
+    auto& manager = br->spill_manager();
+    std::mutex mutex;
+    std::vector<std::size_t> amounts;
+    std::thread::id spilled_on;
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t amount, MemoryType) -> std::size_t {
+            std::lock_guard lock(mutex);
+            amounts.push_back(amount);
+            spilled_on = std::this_thread::get_id();
+            limit += safe_cast<std::int64_t>(amount);
+            br->set_memory_limit(MemoryType::DEVICE, limit);
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    auto const generation = manager.spill_generation(MemoryType::DEVICE);
+    manager.request_headroom(10_KiB, MemoryType::DEVICE);
+    ASSERT_TRUE(wait_for_device_generation(manager, generation + 1));
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_EQ(amounts, std::vector<std::size_t>{10_KiB});
+        EXPECT_NE(spilled_on, std::this_thread::get_id());
+    }
+    EXPECT_EQ(br->memory_available_for_reservation(MemoryType::DEVICE), 10_KiB);
+    manager.remove_spill_function(fid);
+}
+
+TEST(SpillManager, RequestHeadroomTakesTheLargestTarget) {
+    auto [br, limit] = br_at_device_limit(std::chrono::hours{1});
+    auto& manager = br->spill_manager();
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered{false};
+    bool released{false};
+    std::vector<std::size_t> amounts;
+    // The first spill blocks, so that the test can make requests while it runs.
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t amount, MemoryType) -> std::size_t {
+            std::unique_lock lock(mutex);
+            amounts.push_back(amount);
+            if (!entered) {
+                entered = true;
+                cv.notify_all();
+                cv.wait(lock, [&] { return released; });
+            }
+            limit += safe_cast<std::int64_t>(amount);
+            br->set_memory_limit(MemoryType::DEVICE, limit);
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    auto const generation = manager.spill_generation(MemoryType::DEVICE);
+    manager.request_headroom(4_KiB, MemoryType::DEVICE);
+    {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return entered; });
+    }
+    manager.request_headroom(5_KiB, MemoryType::DEVICE);
+    manager.request_headroom(20_KiB, MemoryType::DEVICE);
+    manager.request_headroom(10_KiB, MemoryType::DEVICE);
+    {
+        std::lock_guard lock(mutex);
+        released = true;
+    }
+    cv.notify_all();
+
+    // The second spill makes the largest headroom requested meanwhile: 20 KiB, of
+    // which the first spill already made 4 KiB.
+    ASSERT_TRUE(wait_for_device_generation(manager, generation + 2));
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_EQ(amounts, (std::vector<std::size_t>{4_KiB, 16_KiB}));
+    }
+    EXPECT_EQ(br->memory_available_for_reservation(MemoryType::DEVICE), 20_KiB);
+    manager.remove_spill_function(fid);
+}
+
+TEST(SpillManager, RequestHeadroomArguments) {
+    auto br = br_at_device_limit().first;
+    auto& manager = br->spill_manager();
+    EXPECT_THROW(
+        manager.request_headroom(1_KiB, MemoryType::DISK), std::invalid_argument
+    );
+    // Without a periodic spill thread a request does nothing, also not on this thread.
+    bool spilled{false};
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t amount, MemoryType) -> std::size_t {
+            spilled = true;
+            return amount;
+        },
+        /* priority = */ 0
+    );
+    manager.request_headroom(10_KiB, MemoryType::DEVICE);
+    EXPECT_FALSE(spilled);
+    manager.remove_spill_function(fid);
 }
