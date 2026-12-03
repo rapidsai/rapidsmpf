@@ -766,7 +766,7 @@ TEST(SpillManager, AsyncHeadroomReportsErrors) {
     manager.remove_spill_function(fid);
 }
 
-TEST(SpillManager, DestroyingWithPendingAsyncHeadroomRequestsDoesNotHang) {
+TEST(SpillManager, DestroyingFailsPendingAsyncHeadroomRequests) {
     std::mutex mutex;
     std::condition_variable cv;
     bool entered{false};
@@ -775,8 +775,8 @@ TEST(SpillManager, DestroyingWithPendingAsyncHeadroomRequestsDoesNotHang) {
     auto br = br_at_device_limit().first;
     // A separate manager, so the test can destroy it while `br` stays alive.
     auto manager = std::make_unique<SpillManager>(br.get(), std::chrono::seconds{10});
-    // Blocks the first spill, so a later request stays queued. Frees nothing, so every
-    // request that runs finds a deficit.
+    // Blocks the first spill, so later requests stay queued. Frees nothing, so a request
+    // that runs finds a deficit.
     std::ignore = manager->add_spill_function(
         [&](std::size_t amount, MemoryType) -> std::size_t {
             std::unique_lock lock(mutex);
@@ -797,10 +797,23 @@ TEST(SpillManager, DestroyingWithPendingAsyncHeadroomRequestsDoesNotHang) {
     }
     auto pending = manager->async_spill_to_make_headroom(10_KiB);
 
-    // Destruction waits for the blocked spill. Give it time to stop the thread before
-    // releasing the spill, so the pending request is usually never run.
+    // The destructor blocks on the spill until it is released. Once it has begun, new
+    // requests are rejected at once, which tells the test it has begun. The members are
+    // still alive then, since the destructor can't return before the spill does.
+    auto* const raw = manager.get();
     std::thread destroyer{[&] { manager.reset(); }};
-    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    std::vector<std::future<HeadroomResult>> probes;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (true) {
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+            << "destruction never began";
+        probes.push_back(raw->async_spill_to_make_headroom(10_KiB));
+        if (probes.back().wait_for(std::chrono::seconds{0}) == std::future_status::ready)
+        {
+            break;
+        }
+        std::this_thread::yield();
+    }
     {
         std::lock_guard lock(mutex);
         released = true;
@@ -808,12 +821,19 @@ TEST(SpillManager, DestroyingWithPendingAsyncHeadroomRequestsDoesNotHang) {
     cv.notify_all();
     destroyer.join();
 
+    // The running spill finishes, everything not started is failed, never run.
     EXPECT_EQ(first.get(), (HeadroomResult{.deficit = 10_KiB, .spilled = 10_KiB}));
-    // Either it ran before the thread stopped, or its promise was broken. It never hangs.
-    ASSERT_EQ(pending.wait_for(std::chrono::seconds{0}), std::future_status::ready);
-    try {
-        EXPECT_EQ(pending.get(), (HeadroomResult{.deficit = 10_KiB, .spilled = 10_KiB}));
-    } catch (std::future_error const& e) {
-        EXPECT_EQ(e.code(), std::future_errc::broken_promise);
+    auto expect_broken_promise = [](std::future<HeadroomResult>& future) {
+        ASSERT_EQ(future.wait_for(std::chrono::seconds{0}), std::future_status::ready);
+        try {
+            std::ignore = future.get();
+            ADD_FAILURE() << "the request ran";
+        } catch (std::future_error const& e) {
+            EXPECT_EQ(e.code(), std::future_errc::broken_promise);
+        }
+    };
+    expect_broken_promise(pending);
+    for (auto& probe : probes) {
+        expect_broken_promise(probe);
     }
 }
