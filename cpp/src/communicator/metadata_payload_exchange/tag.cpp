@@ -4,13 +4,20 @@
  */
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
+#include <exception>
+#include <future>
+#include <optional>
+#include <ranges>
 #include <utility>
 
 #include <cuda_runtime.h>
 
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
 #include <rapidsmpf/error.hpp>
+#include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -481,9 +488,12 @@ bool TagMetadataPayloadExchange::try_attach_receive_buffer(
             "receive buffer allocator returned nullptr although it must succeed",
             std::runtime_error
         );
+        request_spill(tag_msg);
         return false;
     }
     tag_msg.message->set_data(std::move(buffer));
+    // A spill still running is not waited for. Its future doesn't block on destruction.
+    tag_msg.spill = {};
 
     peers_.at(tag_msg.message->peer_rank()).num_awaiting_buffer--;
     total_awaiting_buffer_--;
@@ -524,6 +534,64 @@ void TagMetadataPayloadExchange::force_allocation_progress_if_stalled() {
     try_attach_receive_buffer(*oldest, AllocationMode::MUST_SUCCEED);
     statistics_->add_stat("metadata-payload-exchange-forced-allocations", 1);
     oldest->forced_allocation = true;
+}
+
+void TagMetadataPayloadExchange::request_spill(TagMessage& tag_msg) {
+    if (tag_msg.spill_state == SpillState::FAILED) {
+        return;
+    }
+    if (tag_msg.spill.valid()) {
+        if (tag_msg.spill.wait_for(std::chrono::seconds{0}) != std::future_status::ready)
+        {
+            return;  // The requested spill is still running.
+        }
+        try {
+            auto const result = tag_msg.spill.get();
+            if (result.deficit > 0 && result.spilled == 0) {
+                tag_msg.spill_state = SpillState::FREED_NOTHING;
+            }
+        } catch (...) {
+            // E.g. no periodic spill thread, or the spill manager is shutting down.
+            tag_msg.spill_state = SpillState::FAILED;
+            return;
+        }
+    }
+    auto const size = safe_cast<std::int64_t>(tag_msg.expected_payload_size);
+    auto const available = br_->memory_available_for_reservation();
+    auto const deficit = [&](MemoryType mem_type) { return size - available[mem_type]; };
+    // Not-reservable types report zero available but hold nothing to spill.
+    auto reservable =
+        ADDRESSABLE_MEMORY_TYPES | std::views::filter([&](MemoryType mem_type) {
+            return br_->is_reservable(mem_type);
+        });
+    // If a type has room, the next allocation attempt can take it.
+    if (std::ranges::any_of(reservable, [&](MemoryType t) { return deficit(t) <= 0; })) {
+        return;
+    }
+    // Ask the type with the smallest deficit. Ties go to the earlier, preferred type.
+    // If the last spill freed nothing, skip its type this time, so that a type with
+    // nothing to spill cannot keep the others from being asked.
+    bool const skip_last = tag_msg.spill_state == SpillState::FREED_NOTHING;
+    std::optional<MemoryType> target;
+    for (MemoryType mem_type : reservable) {
+        if (skip_last && mem_type == tag_msg.spill_mem_type) {
+            continue;
+        }
+        if (!target.has_value() || deficit(mem_type) < deficit(*target)) {
+            target = mem_type;
+        }
+    }
+    // The skipped type was the only reservable one, so ask it again.
+    if (!target.has_value() && skip_last) {
+        target = tag_msg.spill_mem_type;
+    }
+    if (!target.has_value()) {
+        return;  // No reservable addressable type.
+    }
+    tag_msg.spill = br_->spill_manager().async_spill_to_make_headroom(size, *target);
+    tag_msg.spill_mem_type = *target;
+    tag_msg.spill_state = SpillState::ACTIVE;
+    statistics_->add_stat("metadata-payload-exchange-spill-requests", 1);
 }
 
 void TagMetadataPayloadExchange::try_move_to_disk(std::unique_ptr<Buffer>& buffer) {

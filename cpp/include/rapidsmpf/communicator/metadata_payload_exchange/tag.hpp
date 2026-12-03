@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -16,6 +17,7 @@
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
+#include <rapidsmpf/memory/spill_manager.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -154,6 +156,18 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
     bool is_idle() const override;
 
   private:
+    /// @brief What the spills requested to make room for a message tell the next one.
+    enum class SpillState : std::uint8_t {
+        /// Spills may be requested in any memory type: none was requested yet, one is
+        /// running, or the last one made room or found room already.
+        ACTIVE,
+        /// The last spill found a deficit but spilled nothing, so the next request
+        /// skips its memory type.
+        FREED_NOTHING,
+        /// A spill failed (e.g. no periodic spill thread), so no more are requested.
+        FAILED,
+    };
+
     /**
      * @brief Internal wrapper for tracking protocol-specific state.
      *
@@ -168,6 +182,13 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
         std::uint64_t arrival{0};  ///< Local arrival order, used to pick the oldest.
         /// Whether the receive buffer was allocated by forcing progress.
         bool forced_allocation{false};
+        /// The spill requested to make room for the receive buffer, while it runs or
+        /// until its result is read. Invalid if none is outstanding.
+        std::future<SpillManager::HeadroomResult> spill;
+        /// The memory type `spill` makes headroom in.
+        MemoryType spill_mem_type{MemoryType::DEVICE};
+        /// What the spills for this message tell the next request.
+        SpillState spill_state{SpillState::ACTIVE};
 
         TagMessage(
             std::unique_ptr<Message> msg,
@@ -329,6 +350,28 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
      * exception thrown by the allocator propagates.
      */
     void force_allocation_progress_if_stalled();
+
+    /**
+     * @brief Ask the spill manager for room for a message whose allocation failed.
+     *
+     * Does nothing while an earlier request for @p tag_msg is still running. Otherwise,
+     * reads the result of that request, if any. If it failed (e.g. there is no periodic
+     * spill thread), no more spills are requested for @p tag_msg. Then, unless a
+     * reservable addressable memory type already has room in a snapshot of
+     * `BufferResource::memory_available_for_reservation()`, requests headroom for the
+     * payload, with `SpillManager::async_spill_to_make_headroom()`, in the type with the
+     * smallest deficit. Ties go to the preferred type, in the order of
+     * `ADDRESSABLE_MEMORY_TYPES`. If the last request found a deficit but spilled
+     * nothing, its type is skipped this once, so a type with nothing to spill cannot
+     * keep another one from being asked. If nothing ever frees room, the allocation
+     * timeout forces the message as before.
+     *
+     * Never blocks: the spill runs on the periodic spill thread, and later allocation
+     * attempts find the room it made. At most one request per message is in flight.
+     *
+     * @param tag_msg The message, which must be waiting for a buffer.
+     */
+    void request_spill(TagMessage& tag_msg);
 
     /**
      * @brief Move a received payload to disk, if possible.

@@ -81,6 +81,10 @@ namespace rapidsmpf::communicator {
  *   without any successful allocation, not how long a single message has waited, so
  *   a message can wait longer while other allocations keep succeeding.
  * - The order in which pending allocations are retried is implementation defined.
+ * - When an allocation fails, implementations may ask the spill manager of `br` to make
+ *   room without waiting for it (`SpillManager::async_spill_to_make_headroom()`), so
+ *   that a later attempt succeeds before the timeout forces a message. The allocator
+ *   itself still must not spill.
  *
  * Payloads at rest may live on disk:
  * - When `br` has a disk resource, implementations may move the payload of a message
