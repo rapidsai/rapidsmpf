@@ -5,13 +5,18 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <compare>
 #include <cstdint>
+#include <deque>
+#include <exception>
 #include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 
 #include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/pausable_thread_loop.hpp>
@@ -69,6 +74,18 @@ class SpillManager {
         auto operator<=>(HeadroomResult const&) const = default;
     };
 
+    /// @brief What an asynchronous headroom request found and did.
+    struct TypedHeadroomResult {
+        /// The memory type that had room, or in which memory was spilled.
+        MemoryType mem_type;
+        /// What the request found and did in that memory type.
+        HeadroomResult result;
+
+        /// @brief Member-wise comparison, `mem_type` first.
+        /// @return The ordering of the two results.
+        auto operator<=>(TypedHeadroomResult const&) const = default;
+    };
+
     /**
      * @brief Constructs a SpillManager instance.
      *
@@ -83,6 +100,7 @@ class SpillManager {
      * spill functions leave a buffer they fail to move where it is, except for streaming
      * messages, whose payload is lost and whose extraction rethrows the error (see
      * `streaming::SpillableMessages::spill()`).
+     * The same thread runs the requests of `async_spill_to_make_headroom()`.
      */
     SpillManager(
         BufferResource* br, std::optional<Duration> periodic_spill_check = std::nullopt
@@ -92,7 +110,14 @@ class SpillManager {
      * @brief Destructor for SpillManager.
      *
      * Cleans up any allocated resources and stops periodic spill checks if active (this
-     * will block until all spill functions has stopped).
+     * will block until all spill functions has stopped). Requests of
+     * `async_spill_to_make_headroom()` that have not started running when destruction
+     * begins are not run: their futures fail with a `std::future_error` whose code is
+     * `std::future_errc::broken_promise`. A spill already running finishes first.
+     *
+     * No other thread may call into the spill manager concurrently with or after its
+     * destruction. Only spill functions may, since destruction waits for a running
+     * spill to return.
      */
     ~SpillManager();
 
@@ -165,6 +190,69 @@ class SpillManager {
     );
 
     /**
+     * @brief Asks the periodic spill thread to make headroom, without waiting for it.
+     *
+     * Queues a request and wakes the periodic spill thread, which runs the queued
+     * requests before its periodic check. Queueing never waits for a running spill. A
+     * request runs `spill_to_make_headroom()` and completes once @p mem_type has room or
+     * the spill freed something. Each request reads its deficit under the spill lock, so
+     * requests queued behind a spill that already made the headroom complete without
+     * spilling again.
+     *
+     * If the spill frees nothing, the request stays queued and the thread stops running
+     * requests until its next iteration, after the next spill period or when a new
+     * request wakes it. The request then goes behind the other queued requests, so they
+     * are tried first. A spill function that throws counts as freeing nothing; the
+     * periodic check reports its error. So the future stays pending as long as nothing
+     * in @p mem_type can be spilled, and a request that cannot free memory costs at most
+     * one spill per iteration of the thread. Dropping the future does not cancel the
+     * request: it completes once there is room, without spilling more than its deficit.
+     *
+     * The future fails only with a `std::future_error` whose code is
+     * `std::future_errc::broken_promise`, which means that the request will never run:
+     * there is no periodic spill thread (`periodic_spill_check` is `std::nullopt`), that
+     * thread has failed, or the spill manager is being destroyed. The request is never
+     * run inline; use `spill_to_make_headroom()` to spill on the calling thread.
+     *
+     * Must not be called concurrently with or after the destruction of the spill
+     * manager, see `~SpillManager()`.
+     *
+     * @param headroom The target amount of headroom (in bytes), as in
+     * `spill_to_make_headroom()`.
+     * @param mem_type The memory type to make headroom in, `MemoryType::DEVICE` by
+     * default.
+     * @return A future holding the room found or the memory spilled, or
+     * `broken_promise`.
+     *
+     * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
+     * into, i.e. `MemoryType::DISK`. Thrown at once, not through the future.
+     */
+    [[nodiscard]] std::future<TypedHeadroomResult> async_spill_to_make_headroom(
+        std::int64_t headroom = 0, MemoryType mem_type = MemoryType::DEVICE
+    );
+
+    /**
+     * @brief Asks the periodic spill thread to make headroom in any of several memory
+     * types, without waiting for it.
+     *
+     * Like the single-type overload, but each time the request runs, it tries the types
+     * in order of their deficit, smallest first, until one has room or a spill of it
+     * frees something. It stays queued if none does.
+     *
+     * @param headroom The target amount of headroom (in bytes).
+     * @param mem_types The memory types to make headroom in. Must not be empty or hold
+     * a type twice.
+     * @return A future holding the room found or the memory spilled, or
+     * `broken_promise`.
+     *
+     * @throws std::invalid_argument if @p mem_types is empty, holds a type twice, or
+     * holds a memory type that has no lower memory type to spill into. Thrown at once.
+     */
+    [[nodiscard]] std::future<TypedHeadroomResult> async_spill_to_make_headroom(
+        std::int64_t headroom, std::span<MemoryType const> mem_types
+    );
+
+    /**
      * @brief Whether a spill that frees @p mem_type is executing right now.
      *
      * Spills freeing other memory types are not counted. Does not block on any lock.
@@ -214,6 +302,71 @@ class SpillManager {
      * of a streak, and its end, are reported.
      */
     void periodic_spill(MemoryType mem_type, std::size_t& failures) noexcept;
+
+    /// @brief A request of `async_spill_to_make_headroom()`.
+    struct HeadroomRequest {
+        std::int64_t headroom;  ///< The headroom to make.
+        /// The memory types to make it in, distinct, in the order of the last attempt
+        /// (the caller's order before the first). Only the first `num_mem_types` are
+        /// used.
+        std::array<MemoryType, ADDRESSABLE_MEMORY_TYPES.size()> mem_type_storage;
+        std::uint8_t num_mem_types;  ///< How many of `mem_type_storage` are used.
+        std::promise<TypedHeadroomResult> promise;  ///< Receives the result.
+    };
+
+    /**
+     * @brief Queue a request and wake the spill thread, or fail the request if no
+     * thread will run it.
+     *
+     * @param headroom The headroom to make.
+     * @param mem_types The memory types to make it in, already validated: distinct and
+     * spillable, so at most `ADDRESSABLE_MEMORY_TYPES.size()`.
+     * @return The future of the request.
+     */
+    [[nodiscard]] std::future<TypedHeadroomResult> submit_headroom_request(
+        std::int64_t headroom, std::span<MemoryType const> mem_types
+    );
+
+    /**
+     * @brief Try to make the headroom of @p request, completing it on success.
+     *
+     * Tries its memory types in order of their deficit, smallest first.
+     *
+     * @param request The request.
+     * @return True if a type had room or a spill of it freed something, in which case
+     * the promise is fulfilled. False if every spill freed nothing or threw.
+     */
+    [[nodiscard]] bool try_headroom_request(HeadroomRequest& request) noexcept;
+
+    /**
+     * @brief Run the queued headroom requests, until one frees nothing.
+     *
+     * Takes the whole queue at once, so requests queued meanwhile wait for the next
+     * call. The request that freed nothing is put back behind all others, the requests
+     * not yet tried in front of it. Runs on the periodic spill thread.
+     */
+    void run_headroom_requests() noexcept;
+
+    /**
+     * @brief Fail the queued headroom requests with `broken_promise`, without running
+     * them.
+     */
+    void fail_headroom_requests() noexcept;
+
+    /**
+     * @brief Pause the spill thread if it has nothing left to do.
+     *
+     * That is, if there are no spill functions and no queued headroom requests. Call
+     * with `mutex_` held, so that `add_spill_function()` can't resume the thread between
+     * the check and the pause.
+     */
+    void pause_spill_thread_if_idle() noexcept;
+
+    // Guards `headroom_requests_` only, never held while spilling, so queueing a request
+    // never waits for a running spill. Declared before `periodic_spill_thread_`, which
+    // uses them, so they outlive it.
+    std::mutex headroom_requests_mutex_;
+    std::deque<HeadroomRequest> headroom_requests_;
 
     std::optional<detail::PausableThreadLoop> periodic_spill_thread_;
     PerMemoryType<std::atomic<int>> spills_in_flight_{};

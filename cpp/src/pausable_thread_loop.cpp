@@ -35,6 +35,11 @@ bool LoopState::is_running() const noexcept {
            || state_ == State::Pausing || state_ == State::Stopping;
 }
 
+bool LoopState::is_stopping() const noexcept {
+    std::lock_guard lock(mutex_);
+    return state_ == State::Stopping || state_ == State::Stopped;
+}
+
 bool LoopState::resume() noexcept {
     std::lock_guard lock(mutex_);
     if (state_ == State::Stopping || state_ == State::Stopped || state_ == State::Failed
@@ -224,6 +229,10 @@ std::exception_ptr PausableThreadLoop::error() const noexcept {
 
 bool PausableThreadLoop::is_running() const noexcept {
     return state_->is_running();
+}
+
+bool PausableThreadLoop::is_stopping() const noexcept {
+    return state_->is_stopping();
 }
 
 void PausableThreadLoop::pause_nb() noexcept {
