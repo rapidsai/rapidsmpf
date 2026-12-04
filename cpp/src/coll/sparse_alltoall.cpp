@@ -84,9 +84,7 @@ SparseAlltoall::SparseAlltoall(
             );
         },
         br_->memory_reserve_timeout(),
-        br_,
-        communicator::TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
-        reservation_context
+        br_
     );
     // SparseAlltoall isn't movable, so the spill function can capture `this`.
     spill_function_id_ = br_->spill_manager().add_spill_function(

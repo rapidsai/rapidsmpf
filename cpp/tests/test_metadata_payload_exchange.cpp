@@ -23,7 +23,6 @@
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
-#include <rapidsmpf/memory/reservation_events.hpp>
 #include <rapidsmpf/statistics.hpp>
 
 #include "environment.hpp"
@@ -60,10 +59,7 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
         Duration allocation_timeout,
         OpID op_id = OpID{42},
         BufferResource* exchange_br = nullptr,
-        std::optional<std::vector<Rank>> peers = std::nullopt,
-        TagMetadataPayloadExchange::ForcedReceive forced_receive =
-            TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
-        ReservationContext reservation_context = {}
+        std::optional<std::vector<Rank>> peers = std::nullopt
     ) {
         finish_and_wait();
         comm_interface = std::make_unique<TagMetadataPayloadExchange>(
@@ -72,9 +68,7 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
             peers.value_or(all_remote_ranks(*exchange_comm)),
             std::move(allocate_fn),
             allocation_timeout,
-            exchange_br != nullptr ? exchange_br : br.get(),
-            forced_receive,
-            reservation_context
+            exchange_br != nullptr ? exchange_br : br.get()
         );
     }
 
@@ -156,7 +150,8 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
     /// Create a buffer resource that can spill to disk under @p temp_dir.
     std::shared_ptr<BufferResource> make_disk_br(
         TempDir const& temp_dir,
-        std::int64_t disk_limit = std::numeric_limits<std::int64_t>::max()
+        std::int64_t disk_limit = std::numeric_limits<std::int64_t>::max(),
+        std::shared_ptr<Statistics> statistics = Statistics::disabled()
     ) {
         return BufferResource::create(
             *mr,
@@ -164,7 +159,7 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
             {{MemoryType::DISK, disk_limit}},
             std::nullopt,
             std::make_shared<StreamPool>(1),
-            Statistics::disabled(),
+            std::move(statistics),
             temp_dir.path()
         );
     }
@@ -723,7 +718,10 @@ TEST_F(MetadataPayloadExchangeTest, ThrowsOnTimeoutWithoutOverbooking) {
     GlobalEnvironment->barrier();
 }
 
-TEST_F(MetadataPayloadExchangeTest, MovesForcedReceiveToDisk) {
+// A forced payload is delivered in the buffer returned by the allocator, even when the
+// buffer resource has a disk resource. The exchange does not make room after a forced
+// allocation, that is left to the caller.
+TEST_F(MetadataPayloadExchangeTest, DeliversForcedReceiveInAllocatedBuffer) {
     if (comm->nranks() < 2) {
         GTEST_SKIP() << "Test requires at least 2 ranks";
     }
@@ -732,11 +730,13 @@ TEST_F(MetadataPayloadExchangeTest, MovesForcedReceiveToDisk) {
     constexpr std::size_t forced_size = 64;
 
     TempDir temp_dir;
-    auto disk_br = make_disk_br(temp_dir);
+    auto statistics = Statistics::create();
+    auto disk_br =
+        make_disk_br(temp_dir, std::numeric_limits<std::int64_t>::max(), statistics);
 
-    // Only the first message has to wait for the timeout, so only its payload is moved
-    // to disk. The later messages wait behind it, but their allocations never fail, so
-    // they are never forced and stay in device memory.
+    // Only the first message has to wait for the timeout and is forced. The later
+    // messages wait behind it, but their allocations never fail, so they are never
+    // forced.
     reset_exchange(
         [&](BufferResource*,
             std::size_t size,
@@ -766,105 +766,14 @@ TEST_F(MetadataPayloadExchangeTest, MovesForcedReceiveToDisk) {
     ASSERT_EQ(received.size(), num_messages);
     for (int i = 0; i < num_messages; ++i) {
         EXPECT_EQ(received[i]->metadata(), std::vector{static_cast<std::uint8_t>(i)});
-    }
-
-    auto on_disk = received[0]->release_data();
-    ASSERT_NE(on_disk, nullptr);
-    EXPECT_EQ(on_disk->mem_type(), MemoryType::DISK);
-    auto host_res = disk_br->reserve_or_fail(forced_size, MemoryType::HOST);
-    auto in_memory = disk_br->move(std::move(on_disk), host_res);
-    in_memory->stream().sync();
-    verify_data_content(in_memory.get(), forced_size);
-    for (int i = 1; i < num_messages; ++i) {
         EXPECT_EQ(received[i]->data()->mem_type(), MemoryType::DEVICE);
         verify_data_content(
             received[i]->data(), forced_size * safe_cast<std::size_t>(i + 1)
         );
     }
-    finish_and_wait();
-}
-
-// The reservation that moves a forced payload to disk carries the exchange's context.
-TEST_F(MetadataPayloadExchangeTest, MovesForcedReceiveToDiskWithReservationContext) {
-    if (comm->nranks() < 2) {
-        GTEST_SKIP() << "Test requires at least 2 ranks";
-    }
-    Rank next_rank = (comm->rank() + 1) % comm->nranks();
-    constexpr std::size_t data_size = 64;
-    auto const context = ReservationContextCreator{}.create();
-
-    TempDir temp_dir;
-    auto disk_br = make_disk_br(temp_dir);
-    reset_exchange(
-        [&](BufferResource*,
-            std::size_t size,
-            AllocationMode mode) -> std::unique_ptr<Buffer> {
-            if (mode == AllocationMode::MAY_FAIL) {
-                return nullptr;
-            }
-            return allocate_receive_buffer(size);
-        },
-        std::chrono::milliseconds{10},
-        OpID{42},
-        disk_br.get(),
-        std::nullopt,
-        TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
-        context
+    EXPECT_EQ(
+        statistics->get_stat("metadata-payload-exchange-forced-allocations").value(), 1
     );
-    GlobalEnvironment->barrier();
-
-    // The message is created from `br`, so only the move to disk is recorded on
-    // `disk_br`.
-    auto message = create_test_message(next_rank, {0x01}, data_size);
-    disk_br->start_reservation_event_recording();
-    comm_interface->send(std::move(message));
-    auto received = receive(1);
-    ASSERT_EQ(received.size(), 1);
-    EXPECT_EQ(received[0]->data()->mem_type(), MemoryType::DISK);
-    auto batch = disk_br->stop_reservation_event_recording();
-    finish_and_wait();
-
-    ASSERT_FALSE(batch.events.empty());
-    EXPECT_EQ(batch.dropped_event_count, 0);
-    std::int64_t delta_sum = 0;
-    for (auto const& event : batch.events) {
-        EXPECT_EQ(event.reservation_context, context);
-        EXPECT_EQ(event.memory_type, MemoryType::DISK);
-        delta_sum += event.byte_delta;
-    }
-    EXPECT_EQ(delta_sum, 0);
-}
-
-TEST_F(MetadataPayloadExchangeTest, KeepsForcedReceiveInMemoryWithoutDiskSpace) {
-    if (comm->nranks() < 2) {
-        GTEST_SKIP() << "Test requires at least 2 ranks";
-    }
-    Rank next_rank = (comm->rank() + 1) % comm->nranks();
-    constexpr std::size_t data_size = 64;
-
-    // No disk space can be reserved, so the forced payload is delivered in memory.
-    TempDir temp_dir;
-    auto disk_br = make_disk_br(temp_dir, 0);
-    reset_exchange(
-        [&](BufferResource*,
-            std::size_t size,
-            AllocationMode mode) -> std::unique_ptr<Buffer> {
-            if (mode == AllocationMode::MAY_FAIL) {
-                return nullptr;
-            }
-            return allocate_receive_buffer(size);
-        },
-        std::chrono::milliseconds{10},
-        OpID{42},
-        disk_br.get()
-    );
-    GlobalEnvironment->barrier();
-
-    comm_interface->send(create_test_message(next_rank, {0x01}, data_size));
-    auto received = receive(1);
-    ASSERT_EQ(received.size(), 1);
-    EXPECT_EQ(received[0]->data()->mem_type(), MemoryType::DEVICE);
-    verify_data_content(received[0]->data(), data_size);
     finish_and_wait();
 }
 
@@ -1124,40 +1033,6 @@ TEST_F(MetadataPayloadExchangeTest, IsNotIdleUntilRetainedMessageIsReleased) {
     }
     auto sent = release_sent(1);
     ASSERT_EQ(sent.size(), 1);
-    finish_and_wait();
-}
-
-TEST_F(MetadataPayloadExchangeTest, KeepsForcedReceiveInMemoryWhenDiskMoveDisabled) {
-    if (comm->nranks() < 2) {
-        GTEST_SKIP() << "Test requires at least 2 ranks";
-    }
-    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
-    constexpr std::size_t data_size = 64;
-
-    TempDir temp_dir;
-    auto disk_br = make_disk_br(temp_dir);
-    reset_exchange(
-        [&](BufferResource*,
-            std::size_t size,
-            AllocationMode mode) -> std::unique_ptr<Buffer> {
-            if (mode == AllocationMode::MAY_FAIL) {
-                return nullptr;
-            }
-            return allocate_receive_buffer(size);
-        },
-        std::chrono::milliseconds{10},
-        OpID{42},
-        disk_br.get(),
-        std::nullopt,
-        TagMetadataPayloadExchange::ForcedReceive::KEEP_IN_MEMORY
-    );
-    GlobalEnvironment->barrier();
-
-    comm_interface->send(create_test_message(next_rank, {0x01}, data_size));
-    auto received = receive(1);
-    ASSERT_EQ(received.size(), 1);
-    EXPECT_EQ(received[0]->data()->mem_type(), MemoryType::DEVICE);
-    verify_data_content(received[0]->data(), data_size);
     finish_and_wait();
 }
 

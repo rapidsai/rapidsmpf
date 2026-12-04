@@ -30,31 +30,18 @@ namespace rapidsmpf::communicator {
 class TagMetadataPayloadExchange : public MetadataPayloadExchange {
   public:
     /**
-     * @brief What happens to the payload of a message whose receive buffer was forced.
-     */
-    enum class ForcedReceive : bool {
-        MOVE_TO_DISK,  ///< The payload is moved to disk, if `br` has a disk resource.
-        KEEP_IN_MEMORY,  ///< The payload stays in the forced receive buffer.
-    };
-
-    /**
      * @brief Constructor for TagMetadataPayloadExchange.
      *
-     * See `MetadataPayloadExchange` for how receive buffers are allocated, how the
-     * allocation timeout forces progress, and when payloads are moved to disk.
+     * See `MetadataPayloadExchange` for how receive buffers are allocated and how the
+     * allocation timeout forces progress.
      *
      * @param comm The communicator to use for operations.
      * @param op_id The operation ID for tagging messages.
      * @param peers The ranks to communicate with. See `MetadataPayloadExchange`.
      * @param allocate_buffer_fn Function to allocate buffers for incoming data.
      * @param allocation_timeout Progress timeout for receive buffer allocations.
-     * @param br Buffer resource used to move payloads to disk and whose statistics track
-     * communication operations. Must not be `nullptr`.
-     * @param forced_receive What happens to the payload of a message whose receive
-     * buffer was forced.
-     * @param reservation_context Opaque telemetry attribution token for the reservations
-     * that move payloads to disk. Receive buffers are allocated by
-     * @p allocate_buffer_fn, which is responsible for their attribution.
+     * @param br Buffer resource passed to @p allocate_buffer_fn and whose statistics
+     * track communication operations. Must not be `nullptr`.
      *
      * @throws std::out_of_range If a peer is not a rank of @p comm.
      * @throws std::invalid_argument If @p peers contains the calling rank or duplicates.
@@ -65,9 +52,7 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
         std::vector<Rank> peers,
         AllocateBufferFn allocate_buffer_fn,
         Duration allocation_timeout,
-        BufferResource* br,
-        ForcedReceive forced_receive = ForcedReceive::MOVE_TO_DISK,
-        ReservationContext reservation_context = {}
+        BufferResource* br
     );
 
     /**
@@ -122,9 +107,6 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
      * Any exception thrown by the receive buffer allocator, for example when it is not
      * allowed to force an allocation, propagates out of this function and is a fatal,
      * unrecoverable error.
-     *
-     * When a forced receive buffer is moved to disk, this call blocks until the payload
-     * is written.
      */
     void progress() override;
 
@@ -166,8 +148,6 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
         std::uint64_t message_id{0};
         std::size_t expected_payload_size{0};
         std::uint64_t arrival{0};  ///< Local arrival order, used to pick the oldest.
-        /// Whether the receive buffer was allocated by forcing progress.
-        bool forced_allocation{false};
 
         TagMessage(
             std::unique_ptr<Message> msg,
@@ -246,8 +226,6 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
     AllocateBufferFn allocate_buffer_fn_;
     Duration const allocation_timeout_;
     BufferResource* br_;
-    ForcedReceive const forced_receive_;
-    ReservationContext const reservation_context_;
 
     // The state of each peer.
     std::unordered_map<Rank, PeerState> peers_;
@@ -329,17 +307,6 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
      * exception thrown by the allocator propagates.
      */
     void force_allocation_progress_if_stalled();
-
-    /**
-     * @brief Move a received payload to disk, if possible.
-     *
-     * The payload is moved only if the buffer resource has a disk resource and disk
-     * space can be reserved. The move blocks until the payload is written.
-     *
-     * @param buffer The received payload, replaced by the on-disk payload if it was
-     * moved.
-     */
-    void try_move_to_disk(std::unique_ptr<Buffer>& buffer);
 
     /**
      * @brief Complete data transfers for in-transit messages.
