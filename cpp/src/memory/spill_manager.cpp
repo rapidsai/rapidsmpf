@@ -179,7 +179,10 @@ std::optional<std::uint64_t> SpillManager::request_headroom(
     std::int64_t headroom, MemoryType mem_type
 ) {
     expect_spillable(mem_type);
-    if (!periodic_spill_thread_.has_value() || headroom <= 0) {
+    // A failed thread never handles a round, so record nothing.
+    if (!periodic_spill_thread_.has_value() || periodic_spill_thread_->error() != nullptr
+        || headroom <= 0)
+    {
         return std::nullopt;
     }
     std::uint64_t round{};

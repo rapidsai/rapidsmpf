@@ -180,8 +180,8 @@ class SpillManager {
      * @param headroom The target amount of headroom (in bytes).
      * @param mem_type The memory type to make headroom in.
      * @return The round that handles this request, or `std::nullopt` if nothing was
-     * recorded because there is no periodic spill thread or @p headroom is not
-     * positive. The request has been handled once `rounds_handled` of
+     * recorded because there is no periodic spill thread, the thread has failed, or
+     * @p headroom is not positive. The request has been handled once `rounds_handled` of
      * `headroom_requests()` reaches the returned round.
      *
      * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
