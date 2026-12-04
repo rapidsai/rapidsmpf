@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -11,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <cuda/stream>
@@ -30,6 +32,7 @@
 #include <rapidsmpf/statistics.hpp>
 
 #include "environment.hpp"
+#include "fake_communicator.hpp"
 #include "utils.hpp"
 
 using namespace rapidsmpf::coll;
@@ -401,6 +404,42 @@ TEST_P(AllGatherOrderedTest, non_uniform_inserts) {
     }
 }
 
+TEST_F(BaseAllGatherTest, progress_error_is_rethrown) {
+    auto comm = std::make_shared<FakeCommunicator>(
+        GlobalEnvironment->comm_, FakeCommunicator::Mode::FailWithInFlight
+    );
+    auto const state = comm->state();
+    std::atomic<int> callback_count{0};
+    {
+        AllGather allgather{comm, 0, br.get(), [&]() { ++callback_count; }};
+        // Without `insert_finished()`: destroying a failed allgather is not fatal.
+        allgather.insert(0, generate_packed_data(10, 0, stream, *br));
+        // The error is rethrown by every call, not only the first one.
+        for (int i = 0; i < 2; ++i) {
+            EXPECT_THAT(
+                [&] {
+                    std::ignore = allgather.wait_and_extract(
+                        AllGather::Ordered::NO, std::chrono::seconds{30}
+                    );
+                },
+                ThrowsInjectedFailure()
+            );
+        }
+        // The finished callback is invoked on failure, to wake up asynchronous waiters.
+        EXPECT_TRUE(eventually([&] { return callback_count.load() > 0; }));
+        EXPECT_EQ(callback_count.load(), 1);
+    }
+    // The failed allgather is destroyed, but not its in-flight communication, which
+    // is kept alive by the communicator. The communicator is aborted, since that
+    // communication may still match later messages.
+    EXPECT_GT(state->live.load(), 0);
+    EXPECT_EQ(state->freed_in_flight.load(), 0);
+    EXPECT_TRUE(comm->is_aborted());
+    comm->complete_futures();
+    comm.reset();
+    EXPECT_EQ(state->live.load(), 0);
+}
+
 // Test that reusing an OpID after a completed allgather doesn't cause cross-matching of
 // messages between the old and new collective.
 //
@@ -652,6 +691,47 @@ TEST(PostBox, spill_to_disk_preserves_payload) {
     EXPECT_TRUE(std::filesystem::is_empty(disk_dir));
     EXPECT_NO_FATAL_FAILURE(
         validate_packed_data(std::move(restored[0]), n_elements, 5, stream, *br)
+    );
+}
+
+// A spill whose target allocation fails leaves the chunk, and its payload, in place.
+TEST(PostBox, failed_spill_keeps_the_chunk) {
+    if (!rapidsmpf::is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory not supported on this system";
+    }
+    constexpr std::size_t n_elements = exceeds_capped_pinned_pool / sizeof(int);
+    constexpr std::size_t data_size = n_elements * sizeof(int);
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    // PINNED_HOST is the first spill target, and its allocation fails.
+    auto br = create_br_with_capped_pinned_pool();
+    rapidsmpf::coll::detail::PostBox postbox;
+    postbox.insert(
+        rapidsmpf::coll::detail::Chunk::from_packed_data(
+            0,
+            0,
+            rapidsmpf::coll::detail::Chunk::INVALID_RANK,
+            generate_packed_data(n_elements, 5, stream, *br)
+        )
+    );
+
+    try {
+        std::ignore = postbox.spill(
+            br.get(),
+            data_size,
+            rapidsmpf::MemoryType::DEVICE,
+            rapidsmpf::preference_lt(
+                rapidsmpf::MemoryType::DEVICE, rapidsmpf::MEMORY_TYPES
+            )
+        );
+        GTEST_SKIP() << "the capped pinned pool served " << data_size << " bytes";
+    } catch (cuda::cuda_error const&) {
+    }
+
+    auto chunks = postbox.extract();
+    ASSERT_EQ(chunks.size(), 1);
+    EXPECT_EQ(chunks[0]->memory_type(), rapidsmpf::MemoryType::DEVICE);
+    EXPECT_NO_FATAL_FAILURE(
+        validate_packed_data(chunks[0]->release(), n_elements, 5, stream, *br)
     );
 }
 

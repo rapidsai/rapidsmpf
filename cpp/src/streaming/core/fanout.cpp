@@ -414,7 +414,7 @@ struct UnboundedFanout {
             // However the deque is not resized. This guarantees that the indices are not
             // invalidated.
             while (purge_idx < per_ch_processed_min) {
-                std::ignore = spillable_msgs.extract(recv_msg_ids[purge_idx]);
+                spillable_msgs.discard(recv_msg_ids[purge_idx]);
                 purge_idx++;
             }
         }

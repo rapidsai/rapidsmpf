@@ -122,6 +122,55 @@ TEST(SpillManager, SpillFunction) {
     EXPECT_EQ(br->memory_available(MemoryType::DEVICE), 100_KiB);
 }
 
+TEST(SpillManager, ThrowingFunctionDoesNotBlockLowerPriorityFunctions) {
+    auto br = BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(), PinnedMemoryDisabled, {}, std::nullopt
+    );
+    bool high_priority_called{false};
+    bool low_priority_called{false};
+    br->spill_manager().add_spill_function(
+        [&](std::size_t, MemoryType) -> std::size_t {
+            high_priority_called = true;
+            throw std::runtime_error("injected high-priority failure");
+        },
+        /* priority = */ 1
+    );
+    br->spill_manager().add_spill_function(
+        [&](std::size_t amount, MemoryType) -> std::size_t {
+            low_priority_called = true;
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    // The lower-priority function makes up the full amount, so the earlier error does
+    // not fail a spill that ultimately succeeded.
+    EXPECT_EQ(br->spill_manager().spill(10_KiB, MemoryType::DEVICE), 10_KiB);
+    EXPECT_TRUE(high_priority_called);
+    EXPECT_TRUE(low_priority_called);
+}
+
+TEST(SpillManager, ThrowingFunctionRethrowsIfLowerPrioritiesFallShort) {
+    auto br = BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(), PinnedMemoryDisabled, {}, std::nullopt
+    );
+    br->spill_manager().add_spill_function(
+        [](std::size_t, MemoryType) -> std::size_t {
+            throw std::runtime_error("injected high-priority failure");
+        },
+        /* priority = */ 1
+    );
+    br->spill_manager().add_spill_function(
+        [](std::size_t amount, MemoryType) -> std::size_t { return amount - 1; },
+        /* priority = */ 0
+    );
+
+    EXPECT_THROW(
+        std::ignore = br->spill_manager().spill(10_KiB, MemoryType::DEVICE),
+        std::runtime_error
+    );
+}
+
 TEST(SpillManager, HeadroomAccountsForReservations) {
     // As in `SpillFunction`, availability is driven by the DEVICE limit since no real
     // allocations occur.
@@ -514,4 +563,77 @@ TEST(SpillManager, PeriodicSpillMakesHeadroomInHost) {
     EXPECT_GE(br->memory_available(MemoryType::HOST), 0);
 
     manager.remove_spill_function(fid);
+}
+
+TEST(SpillManager, PeriodicSpillSurvivesAThrowingSpillFunction) {
+    constexpr int num_failures = 3;
+    testing::internal::CaptureStderr();
+    {
+        auto br = BufferResource::create(
+            rmm::mr::get_current_device_resource_ref(),
+            PinnedMemoryDisabled,
+            {{MemoryType::HOST, 10_KiB}},
+            std::chrono::milliseconds{1}
+        );
+        auto& manager = br->spill_manager();
+
+        // Fails a few times, like a spill whose target allocation fails, then frees
+        // HOST memory by raising its limit.
+        std::mutex mutex;
+        std::condition_variable cv;
+        int calls{0};
+        bool spilled{false};
+        auto const fid = manager.add_spill_function(
+            [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
+                if (mem_type != MemoryType::HOST) {
+                    return 0;
+                }
+                std::lock_guard lock(mutex);
+                if (++calls <= num_failures) {
+                    throw std::runtime_error("injected spill failure");
+                }
+                br->set_memory_limit(
+                    mem_type,
+                    br->memory_available(mem_type) + safe_cast<std::int64_t>(amount)
+                );
+                spilled = true;
+                cv.notify_all();
+                return amount;
+            },
+            /* priority = */ 0
+        );
+
+        // Overbook HOST. Nothing spills it except the periodic thread.
+        auto [reservation, overbooking] =
+            br->reserve(MemoryType::HOST, 16_KiB, AllowOverbooking::YES);
+        EXPECT_EQ(overbooking, 6_KiB);
+        {
+            // The thread keeps running after the failures and retries until it
+            // succeeds.
+            std::unique_lock lock(mutex);
+            EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds{30}, [&] {
+                return spilled;
+            }));
+            EXPECT_EQ(calls, num_failures + 1);
+        }
+        manager.remove_spill_function(fid);
+    }  // Destroying `br` joins the spill thread, so its output is complete.
+    auto const log = testing::internal::GetCapturedStderr();
+
+    // The streak of failures is reported once, followed by the recovery.
+    auto count = [&](std::string const& needle) {
+        std::size_t n = 0;
+        for (auto pos = log.find(needle); pos != std::string::npos;
+             pos = log.find(needle, pos + needle.size()))
+        {
+            ++n;
+        }
+        return n;
+    };
+    EXPECT_EQ(
+        count("periodic spill from HOST failed, will retry: injected spill failure"), 1u
+    ) << log;
+    EXPECT_EQ(
+        count("periodic spill from HOST no longer fails, after 3 failed attempt(s)"), 1u
+    ) << log;
 }
