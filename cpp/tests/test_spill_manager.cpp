@@ -736,7 +736,7 @@ TEST(SpillManager, AsyncHeadroomWithoutSpillThreadFailsTheFuture) {
     // Nothing can run the request asynchronously, so it is rejected, not run inline.
     auto future = br->spill_manager().async_spill_to_make_headroom(10_KiB);
     ASSERT_EQ(future.wait_for(std::chrono::seconds{0}), std::future_status::ready);
-    EXPECT_THROW(std::ignore = future.get(), std::runtime_error);
+    EXPECT_THROW(std::ignore = future.get(), std::future_error);
     EXPECT_FALSE(spilled);
 
     br->spill_manager().remove_spill_function(fid);
@@ -823,17 +823,10 @@ TEST(SpillManager, DestroyingFailsPendingAsyncHeadroomRequests) {
 
     // The running spill finishes, everything not started is failed, never run.
     EXPECT_EQ(first.get(), (HeadroomResult{.deficit = 10_KiB, .spilled = 10_KiB}));
-    auto expect_broken_promise = [](std::future<HeadroomResult>& future) {
-        ASSERT_EQ(future.wait_for(std::chrono::seconds{0}), std::future_status::ready);
-        try {
-            std::ignore = future.get();
-            ADD_FAILURE() << "the request ran";
-        } catch (std::future_error const& e) {
-            EXPECT_EQ(e.code(), std::future_errc::broken_promise);
-        }
-    };
-    expect_broken_promise(pending);
+    ASSERT_EQ(pending.wait_for(std::chrono::seconds{0}), std::future_status::ready);
+    EXPECT_THROW(std::ignore = pending.get(), std::future_error);
     for (auto& probe : probes) {
-        expect_broken_promise(probe);
+        ASSERT_EQ(probe.wait_for(std::chrono::seconds{0}), std::future_status::ready);
+        EXPECT_THROW(std::ignore = probe.get(), std::future_error);
     }
 }

@@ -64,8 +64,9 @@ SpillManager::SpillManager(
             // Spilling on demand is unaffected.
             [this](std::exception_ptr error) {
                 // Requests queued from now on are rejected, since the loop has already
-                // failed (see `async_spill_to_make_headroom()`).
-                fail_headroom_requests(error);
+                // failed (see `async_spill_to_make_headroom()`). The error itself is
+                // reported below; the requests only learn that none will run.
+                fail_headroom_requests();
                 try {
                     std::cerr
                         << "RapidsMPF warning: the periodic spill thread failed and "
@@ -136,14 +137,14 @@ void SpillManager::run_headroom_requests() noexcept {
     }
 }
 
-void SpillManager::fail_headroom_requests(std::exception_ptr error) noexcept {
+void SpillManager::fail_headroom_requests() noexcept {
     std::deque<HeadroomRequest> requests;
     {
         std::lock_guard const lock(headroom_requests_mutex_);
         requests.swap(headroom_requests_);
     }
     for (auto& request : requests) {
-        request.promise.set_exception(error);
+        request.promise.set_exception(broken_promise());
     }
 }
 
@@ -163,7 +164,7 @@ SpillManager::~SpillManager() {
     }
     // Requests the thread never got to, including any queued after it began stopping
     // but before the check in `async_spill_to_make_headroom()` saw that.
-    fail_headroom_requests(broken_promise());
+    fail_headroom_requests();
 }
 
 SpillManager::SpillFunctionID SpillManager::add_spill_function(
@@ -283,22 +284,16 @@ std::future<SpillManager::HeadroomResult> SpillManager::async_spill_to_make_head
     std::promise<HeadroomResult> promise;
     auto future = promise.get_future();
     std::lock_guard const lock(headroom_requests_mutex_);
-    // The loop marks itself failed before calling its error handler, which fails the
-    // queued requests. So a request queued before the failure is failed by the handler,
-    // and one that arrives after it sees the failure here. Either way, no request is
-    // left queued for a thread that will never run it. Likewise once stopping, which a
-    // spill function running during destruction can see.
-    if (periodic_spill_thread_.has_value() && periodic_spill_thread_->is_stopping()) {
-        promise.set_exception(broken_promise());
-        return future;
-    }
-    if (!periodic_spill_thread_.has_value() || periodic_spill_thread_->error() != nullptr)
+    // Reject a request that no thread will ever run. The loop marks itself failed before
+    // calling its error handler, which fails the queued requests. So a request queued
+    // before the failure is failed by the handler, and one that arrives after it sees
+    // the failure here. Likewise once stopping, which a spill function running during
+    // destruction can see. Either way, no request is left queued for a thread that will
+    // never run it.
+    if (!periodic_spill_thread_.has_value() || periodic_spill_thread_->is_stopping()
+        || periodic_spill_thread_->error() != nullptr)
     {
-        promise.set_exception(
-            std::make_exception_ptr(
-                std::runtime_error("no working periodic spill thread to run the request")
-            )
-        );
+        promise.set_exception(broken_promise());
         return future;
     }
     headroom_requests_.push_back(

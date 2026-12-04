@@ -184,20 +184,24 @@ class SpillManager {
      * under the spill lock when it runs, so requests queued behind a spill that already
      * made the headroom resolve without spilling again.
      *
-     * Without a periodic spill thread (`periodic_spill_check` is `std::nullopt`), or if
-     * that thread has failed, nothing could run the request asynchronously, so the
-     * returned future is ready and holds a `std::runtime_error`. Use
-     * `spill_to_make_headroom()` to spill on the calling thread.
+     * The future fails in two ways, which callers can tell apart:
+     * - A `std::future_error` whose code is `std::future_errc::broken_promise` means
+     *   that no request will run, now or later: there is no periodic spill thread
+     *   (`periodic_spill_check` is `std::nullopt`), that thread has failed, or the spill
+     *   manager is being destroyed. The request is never run inline; use
+     *   `spill_to_make_headroom()` to spill on the calling thread.
+     * - Any other exception is the error a spill function threw while running this
+     *   request. A later request may succeed.
+     *
+     * Must not be called concurrently with or after the destruction of the spill
+     * manager, see `~SpillManager()`.
      *
      * @param headroom The target amount of headroom (in bytes), as in
      * `spill_to_make_headroom()`.
      * @param mem_type The memory type to make headroom in, `MemoryType::DEVICE` by
      * default.
-     * @return A future holding the result of `spill_to_make_headroom()`, or the exception
-     * it threw. If the spill manager is destroyed before the request starts, the future
-     * fails with a `std::future_error` whose code is `std::future_errc::broken_promise`.
-     * Must not be called concurrently with or after the destruction of the spill
-     * manager, see `~SpillManager()`.
+     * @return A future holding the result of `spill_to_make_headroom()`, or one of the
+     * exceptions above.
      *
      * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
      * into, i.e. `MemoryType::DISK`. Thrown at once, not through the future.
@@ -273,11 +277,10 @@ class SpillManager {
     void run_headroom_requests() noexcept;
 
     /**
-     * @brief Fail the queued headroom requests with @p error, without running them.
-     *
-     * @param error The exception to set on their promises.
+     * @brief Fail the queued headroom requests with `broken_promise`, without running
+     * them.
      */
-    void fail_headroom_requests(std::exception_ptr error) noexcept;
+    void fail_headroom_requests() noexcept;
 
     /**
      * @brief Pause the spill thread if it has nothing left to do.
