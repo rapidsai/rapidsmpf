@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <chrono>
 #include <ranges>
 
 #include <rapidsmpf/streaming/core/spillable_messages.hpp>
@@ -116,6 +117,7 @@ std::size_t SpillableMessages::spill(
     if (!res) {
         return 0;  // No target has room, leave the message where it is.
     }
+    auto const start = std::chrono::steady_clock::now();
     ContentDescription new_cd;
     try {
         item->message = msg.move(*res);
@@ -137,6 +139,25 @@ std::size_t SpillableMessages::spill(
         throw;
     }
     item_lock.unlock();
+
+    // A move can release several source memory types at once, e.g. device and host
+    // content both going to disk, and its packed size may differ from the source size,
+    // so record what each other memory type gave up.
+    auto const end = std::chrono::steady_clock::now();
+    for (auto const source : MEMORY_TYPES) {
+        if (source != res->mem_type()
+            && old_cd.content_size(source) > new_cd.content_size(source))
+        {
+            br->record_spill(
+                item->reservation_context,
+                source,
+                res->mem_type(),
+                old_cd.content_size(source) - new_cd.content_size(source),
+                start,
+                end
+            );
+        }
+    }
 
     // Update the content descriptions only if `mid` still exists.
     // This handles the case where it may have been extracted while the item lock

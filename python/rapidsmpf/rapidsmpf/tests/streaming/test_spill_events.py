@@ -1,0 +1,108 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING
+
+import pytest
+
+from rapidsmpf.memory.buffer import MemoryType
+from rapidsmpf.memory.buffer_resource import SpillReason
+from rapidsmpf.memory.reservation_events import ReservationContextCreator
+from rapidsmpf.streaming.chunks.packed_data import PackedDataChunk
+from rapidsmpf.streaming.coll.sparse_alltoall import SparseAlltoall
+from rapidsmpf.streaming.core.message import Message
+from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
+from rapidsmpf.testing import generate_packed_data, validate_packed_data
+
+if TYPE_CHECKING:
+    from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.buffer_resource import MemoryEventBatch
+    from rapidsmpf.streaming.core.channel import Channel
+    from rapidsmpf.streaming.core.context import Context
+
+
+def make_message(context: Context, offset: int) -> Message[PackedDataChunk]:
+    stream = context.br().stream_pool.get_stream()
+    chunk = PackedDataChunk.from_packed_data(
+        generate_packed_data(10, offset, stream, context.br()), br=context.br()
+    )
+    return Message(0, chunk)
+
+
+def assert_device_spills_owned_by(batch: MemoryEventBatch, owner: object) -> None:
+    assert batch.dropped_spill_event_count == 0
+    assert batch.spill_events
+    for event in batch.spill_events:
+        assert event.owner == owner
+        assert event.source_type == MemoryType.DEVICE
+        assert event.bytes > 0
+
+
+def test_spillable_messages_insert_records_owner(context: Context) -> None:
+    br = context.br()
+    owner = ReservationContextCreator().create()
+    messages = SpillableMessages(br)
+    mid = messages.insert(make_message(context, 7), reservation_context=owner)
+    unattributed = messages.insert(make_message(context, 9))
+
+    br.start_memory_event_recording()
+    assert messages.spill(mid=mid, br=br) > 0
+    assert messages.spill(mid=unattributed, br=br) > 0
+    batch = br.stop_memory_event_recording()
+
+    owned, default = batch.spill_events
+    assert owned.owner == owner
+    assert owned.reason == SpillReason.UNKNOWN
+    assert not default.owner.is_attributed
+    for event in batch.reservation_events:
+        if event.reservation_context == owner:
+            break
+    else:
+        pytest.fail("the spill reservation is not attributed to the owner")
+
+
+def test_channel_send_records_owner(context: Context) -> None:
+    br = context.br()
+    sender = ReservationContextCreator().create()
+
+    async def send_spill_receive() -> Message[PackedDataChunk] | None:
+        ch: Channel[PackedDataChunk] = context.create_channel()
+        assert await ch.send(context, make_message(context, 3), sender)
+        assert br.spill_manager.spill(1 << 30) > 0
+        msg = await ch.recv(context)
+        await ch.drain(context)
+        return msg
+
+    br.start_memory_event_recording()
+    msg = asyncio.run(send_spill_receive())
+    batch = br.stop_memory_event_recording()
+
+    assert msg is not None
+    packed = PackedDataChunk.from_message(msg, br=br).to_packed_data()
+    validate_packed_data(packed, 10, 3)
+    assert_device_spills_owned_by(batch, sender)
+
+
+def test_sparse_alltoall_records_owner(context: Context, comm: Communicator) -> None:
+    if comm.nranks < 2:
+        pytest.skip("Need at least two ranks")
+    br = context.br()
+    owner = ReservationContextCreator().create()
+    peer = (comm.rank + 1) % comm.nranks
+    source = (comm.rank - 1) % comm.nranks
+    br.start_memory_event_recording()
+    exchange = SparseAlltoall(
+        context, comm, 0, [source], [peer], reservation_context=owner
+    )
+    stream = br.stream_pool.get_stream()
+    exchange.insert(peer, generate_packed_data(10, comm.rank, stream, br))
+    asyncio.run(exchange.insert_finished(context))
+    assert br.spill_manager.spill(1 << 30) > 0
+    (result,) = exchange.extract(source)
+    batch = br.stop_memory_event_recording()
+
+    validate_packed_data(result, 10, source)
+    assert_device_spills_owned_by(batch, owner)

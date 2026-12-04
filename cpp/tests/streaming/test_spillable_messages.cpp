@@ -14,8 +14,11 @@
 
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/streaming/chunks/packed_data.hpp>
+#include <rapidsmpf/streaming/core/channel.hpp>
+#include <rapidsmpf/streaming/core/context.hpp>
 #include <rapidsmpf/streaming/core/spillable_messages.hpp>
 
 #include "../utils.hpp"
@@ -136,18 +139,125 @@ TEST_F(StreamingSpillableMessages, SpillUsesMessageReservationContext) {
         context
     );
 
-    br->start_reservation_event_recording();
+    br->start_memory_event_recording();
     EXPECT_EQ(msgs.spill(mid, br.get()), sizeof(int));
-    auto batch = br->stop_reservation_event_recording();
+    auto batch = br->stop_memory_event_recording();
 
-    ASSERT_FALSE(batch.events.empty());
-    EXPECT_EQ(batch.dropped_event_count, 0);
+    ASSERT_FALSE(batch.reservation_events.empty());
+    EXPECT_EQ(batch.dropped_reservation_event_count, 0);
     std::int64_t delta_sum = 0;
-    for (auto const& event : batch.events) {
+    for (auto const& event : batch.reservation_events) {
         EXPECT_EQ(event.reservation_context, context);
         delta_sum += event.byte_delta;
     }
     EXPECT_EQ(delta_sum, 0);
+}
+
+TEST_F(StreamingSpillableMessages, SpillRecordsOwnerAndTrigger) {
+    SpillableMessages msgs;
+    auto const owner = ReservationContextCreator{}.create();
+    auto const trigger = ReservationContextCreator{}.create();
+    auto mid = msgs.insert(
+        create_int_msg(1, 2, MemoryType::DEVICE, ContentDescription::Spillable::YES),
+        owner
+    );
+    auto unspillable = msgs.insert(
+        create_int_msg(2, 3, MemoryType::DEVICE, ContentDescription::Spillable::NO), owner
+    );
+
+    br->start_memory_event_recording();
+    {
+        SpillScope const scope{SpillReason::DEVICE_RESERVATION, trigger};
+        EXPECT_EQ(msgs.spill(mid, br.get()), sizeof(int));
+        EXPECT_EQ(msgs.spill(mid, br.get()), 0);
+        EXPECT_EQ(msgs.spill(unspillable, br.get()), 0);
+    }
+    // Copies don't evict anything.
+    auto res = br->reserve_or_fail(sizeof(int), MemoryType::HOST);
+    std::ignore = msgs.copy(mid, res);
+    auto batch = br->stop_memory_event_recording();
+
+    ASSERT_EQ(batch.spill_events.size(), 1);
+    auto const& event = batch.spill_events[0];
+    EXPECT_EQ(event.reason, SpillReason::DEVICE_RESERVATION);
+    EXPECT_EQ(event.trigger, trigger);
+    EXPECT_EQ(event.owner, owner);
+    EXPECT_EQ(event.source_type, MemoryType::DEVICE);
+    EXPECT_EQ(event.destination_type, MemoryType::HOST);
+    EXPECT_EQ(event.bytes, sizeof(int));
+}
+
+TEST_F(StreamingSpillableMessages, SpillRecordsOneEventPerSourceType) {
+    SpillableMessages msgs;
+    auto const owner = ReservationContextCreator{}.create();
+    // Content in device and pinned host memory. Spilling from pinned host moves both
+    // to a lower memory type, releasing both sources.
+    ContentDescription const cd{
+        {{MemoryType::DEVICE, 4}, {MemoryType::PINNED_HOST, 8}},
+        ContentDescription::Spillable::YES
+    };
+    auto mid = msgs.insert(
+        Message{
+            0,
+            std::make_unique<int>(1),
+            cd,
+            Message::Callbacks{
+                .move = [](Message&& msg, MemoryReservation& reservation) -> Message {
+                    auto callbacks = msg.callbacks();
+                    auto payload = std::make_unique<int>(msg.release<int>());
+                    return Message{
+                        0,
+                        std::move(payload),
+                        ContentDescription{
+                            {{reservation.mem_type(), 12}},
+                            ContentDescription::Spillable::YES
+                        },
+                        callbacks
+                    };
+                }
+            }
+        },
+        owner
+    );
+
+    br->start_memory_event_recording();
+    EXPECT_EQ(msgs.spill(mid, br.get(), MemoryType::PINNED_HOST), 8);
+    auto batch = br->stop_memory_event_recording();
+
+    ASSERT_EQ(batch.spill_events.size(), 2);
+    EXPECT_EQ(batch.spill_events[0].source_type, MemoryType::DEVICE);
+    EXPECT_EQ(batch.spill_events[0].bytes, 4);
+    EXPECT_EQ(batch.spill_events[1].source_type, MemoryType::PINNED_HOST);
+    EXPECT_EQ(batch.spill_events[1].bytes, 8);
+    for (auto const& event : batch.spill_events) {
+        EXPECT_EQ(event.reason, SpillReason::UNKNOWN);
+        EXPECT_EQ(event.owner, owner);
+        EXPECT_EQ(event.destination_type, MemoryType::HOST);
+        EXPECT_EQ(event.start_ns, batch.spill_events[0].start_ns);
+        EXPECT_EQ(event.end_ns, batch.spill_events[0].end_ns);
+    }
+}
+
+TEST_F(StreamingSpillableMessages, ChannelSendAttributesHeldMessages) {
+    auto const sender = ReservationContextCreator{}.create();
+    auto ch = ctx->create_channel();
+    auto sm = ctx->spillable_messages();
+    br->start_memory_event_recording();
+    EXPECT_TRUE(
+        coro::sync_wait(ch->send(
+            create_int_msg(0, 1, MemoryType::DEVICE, ContentDescription::Spillable::YES),
+            sender
+        ))
+    );
+    EXPECT_EQ(sm->try_spill(br.get(), 1, MemoryType::DEVICE), sizeof(int));
+    coro::sync_wait(ch->shutdown());
+    auto batch = br->stop_memory_event_recording();
+
+    ASSERT_EQ(batch.spill_events.size(), 1);
+    EXPECT_EQ(batch.spill_events[0].owner, sender);
+    for (auto const& event : batch.reservation_events) {
+        EXPECT_EQ(event.reservation_context, sender);
+    }
 }
 
 TEST_F(StreamingSpillableMessages, SpillWithoutReservation) {

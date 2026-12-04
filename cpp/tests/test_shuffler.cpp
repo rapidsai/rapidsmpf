@@ -1167,7 +1167,7 @@ TEST(Shuffler, ReservationContextIsRecorded) {
         chunks.emplace(pid, generate_packed_data(n_elements, 0, stream, *br));
     }
 
-    br->start_reservation_event_recording();
+    br->start_memory_event_recording();
     {
         rapidsmpf::shuffler::Shuffler shuffler(
             comm,
@@ -1190,16 +1190,33 @@ TEST(Shuffler, ReservationContextIsRecorded) {
             );
         }
     }
-    auto batch = br->stop_reservation_event_recording();
+    auto batch = br->stop_memory_event_recording();
 
-    ASSERT_FALSE(batch.events.empty());
-    EXPECT_EQ(batch.dropped_event_count, 0);
+    ASSERT_FALSE(batch.reservation_events.empty());
+    EXPECT_EQ(batch.dropped_reservation_event_count, 0);
     std::int64_t delta_sum = 0;
-    for (auto const& event : batch.events) {
+    for (auto const& event : batch.reservation_events) {
         EXPECT_EQ(event.reservation_context, context);
         delta_sum += event.byte_delta;
     }
     EXPECT_EQ(delta_sum, 0);
+
+    // insert() places incoming device chunks outside device memory inside the
+    // shuffler's own call, so it both triggers and owns the spills.
+    std::size_t placements = 0;
+    EXPECT_EQ(batch.dropped_spill_event_count, 0);
+    for (auto const& event : batch.spill_events) {
+        EXPECT_EQ(event.owner, context);
+        EXPECT_EQ(event.trigger, context);
+        EXPECT_EQ(event.source_type, rapidsmpf::MemoryType::DEVICE);
+        EXPECT_TRUE(
+            event.reason == rapidsmpf::SpillReason::SHUFFLE_PLACEMENT
+            || event.reason == rapidsmpf::SpillReason::SHUFFLE_HEADROOM
+        );
+        placements += event.reason == rapidsmpf::SpillReason::SHUFFLE_PLACEMENT;
+    }
+    // Remote chunks may already have left device memory to become sendable.
+    EXPECT_GE(placements, 1);
 }
 
 TEST(FinishCounterTests, zero_local_partitions_immediately_finished) {

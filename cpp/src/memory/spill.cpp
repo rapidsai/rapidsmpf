@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <chrono>
 #include <utility>
 
 #include <rapidsmpf/memory/buffer.hpp>
@@ -31,7 +32,16 @@ std::vector<PackedData> spill_partitions(
     );
     for (auto& [_, data] : partitions) {
         if (data->mem_type() == MemoryType::DEVICE) {
+            auto const nbytes = data->size;
+            auto const start = std::chrono::steady_clock::now();
             data = br->move(std::move(data), reservation);
+            br->record_spill(
+                reservation_context,
+                MemoryType::DEVICE,
+                reservation.mem_type(),
+                nbytes,
+                start
+            );
         }
     }
     return std::move(partitions);

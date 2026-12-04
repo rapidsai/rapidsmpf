@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -23,6 +24,7 @@
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/nvtx.hpp>
 #include <rapidsmpf/shuffler/chunk.hpp>
 #include <rapidsmpf/shuffler/shuffler.hpp>
@@ -417,9 +419,21 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
             // Spill the new chunk before inserting. This is opportunistic: if no target
             // has room or the move fails, insert the intact chunk on the device.
             if (reservation) {
+                SpillScope const scope{
+                    SpillReason::SHUFFLE_PLACEMENT, reservation_context_
+                };
                 auto data = chunk.release_data_buffer();
+                auto const nbytes = data->size;
+                auto const start = std::chrono::steady_clock::now();
                 try {
                     data = br_->move(std::move(data), *reservation);
+                    br_->record_spill(
+                        reservation_context_,
+                        MemoryType::DEVICE,
+                        reservation->mem_type(),
+                        nbytes,
+                        start
+                    );
                 } catch (...) {
                     try {
                         comm_->logger()->warn(
@@ -445,6 +459,7 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
     // inserted at this point, so this is best effort: propagating an error would make a
     // caller retry and insert them twice.
     try {
+        SpillScope const scope{SpillReason::SHUFFLE_HEADROOM, reservation_context_};
         std::ignore = br_->spill_manager().spill_to_make_headroom(0);
     } catch (...) {
         try {

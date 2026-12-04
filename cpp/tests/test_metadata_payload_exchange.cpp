@@ -816,23 +816,33 @@ TEST_F(MetadataPayloadExchangeTest, MovesForcedReceiveToDiskWithReservationConte
     // The message is created from `br`, so only the move to disk is recorded on
     // `disk_br`.
     auto message = create_test_message(next_rank, {0x01}, data_size);
-    disk_br->start_reservation_event_recording();
+    disk_br->start_memory_event_recording();
     comm_interface->send(std::move(message));
     auto received = receive(1);
     ASSERT_EQ(received.size(), 1);
     EXPECT_EQ(received[0]->data()->mem_type(), MemoryType::DISK);
-    auto batch = disk_br->stop_reservation_event_recording();
+    auto batch = disk_br->stop_memory_event_recording();
     finish_and_wait();
 
-    ASSERT_FALSE(batch.events.empty());
-    EXPECT_EQ(batch.dropped_event_count, 0);
+    ASSERT_FALSE(batch.reservation_events.empty());
+    EXPECT_EQ(batch.dropped_reservation_event_count, 0);
     std::int64_t delta_sum = 0;
-    for (auto const& event : batch.events) {
+    for (auto const& event : batch.reservation_events) {
         EXPECT_EQ(event.reservation_context, context);
         EXPECT_EQ(event.memory_type, MemoryType::DISK);
         delta_sum += event.byte_delta;
     }
     EXPECT_EQ(delta_sum, 0);
+
+    // The move runs on the progress thread, so nothing triggered it.
+    ASSERT_EQ(batch.spill_events.size(), 1);
+    auto const& spill = batch.spill_events[0];
+    EXPECT_EQ(spill.reason, SpillReason::FORCED_RECEIVE);
+    EXPECT_FALSE(spill.trigger.is_attributed());
+    EXPECT_EQ(spill.owner, context);
+    EXPECT_EQ(spill.source_type, MemoryType::DEVICE);
+    EXPECT_EQ(spill.destination_type, MemoryType::DISK);
+    EXPECT_EQ(spill.bytes, data_size);
 }
 
 TEST_F(MetadataPayloadExchangeTest, KeepsForcedReceiveInMemoryWithoutDiskSpace) {

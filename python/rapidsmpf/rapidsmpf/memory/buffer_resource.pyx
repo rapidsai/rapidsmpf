@@ -200,49 +200,168 @@ cdef class ReservationEvent:
         )
 
 
-cdef class ReservationEventBatch:
+cdef class SpillEvent:
     """
-    Reservation events returned by draining or stopping a recording session.
+    A completed move of buffered data recorded by a ``BufferResource``.
+
+    One event is recorded per source memory type released by a spill.
 
     Parameters
     ----------
-    events
-        Recorded events, in recording order.
-    dropped_event_count
-        Number of events that could not be recorded.
+    start_ns
+        Unix timestamp in nanoseconds when the move began, after the destination
+        reservation succeeded.
+    end_ns
+        Unix timestamp in nanoseconds when the move committed. The interval is
+        host-observed, it does not measure completion of stream-ordered copies.
+    reason
+        Why the move happened.
+    trigger
+        Who caused the move. Unattributed on background threads and without a
+        spill scope.
+    owner
+        Who held the moved data.
+    source_type
+        Memory type the data was released from.
+    destination_type
+        Memory type the data was moved to.
+    bytes
+        Payload bytes released from ``source_type``.
     """
 
-    def __init__(self, *, list events, uint64_t dropped_event_count=0):
-        self.events = events
-        self.dropped_event_count = dropped_event_count
+    def __init__(
+        self,
+        *,
+        int64_t start_ns,
+        int64_t end_ns,
+        SpillReason reason,
+        ReservationContext trigger,
+        ReservationContext owner,
+        MemoryType source_type,
+        MemoryType destination_type,
+        uint64_t bytes,
+    ):
+        self.start_ns = start_ns
+        self.end_ns = end_ns
+        self._reason = reason
+        self.trigger = trigger
+        self.owner = owner
+        self._source_type = source_type
+        self._destination_type = destination_type
+        self.bytes = bytes
+
+    @property
+    def reason(self):
+        """Why the move happened."""
+        return self._reason
+
+    @property
+    def source_type(self):
+        """Memory type the data was released from."""
+        return self._source_type
+
+    @property
+    def destination_type(self):
+        """Memory type the data was moved to."""
+        return self._destination_type
+
+    def __eq__(self, other):
+        if not isinstance(other, SpillEvent):
+            return NotImplemented
+        cdef SpillEvent o = other
+        return (
+            self.start_ns == o.start_ns
+            and self.end_ns == o.end_ns
+            and self._reason == o._reason
+            and self.trigger == o.trigger
+            and self.owner == o.owner
+            and self._source_type == o._source_type
+            and self._destination_type == o._destination_type
+            and self.bytes == o.bytes
+        )
 
     def __repr__(self):
         return (
-            f"ReservationEventBatch(events=<{len(self.events)} events>, "
-            f"dropped_event_count={self.dropped_event_count})"
+            f"SpillEvent(start_ns={self.start_ns}, end_ns={self.end_ns}, "
+            f"reason={self.reason!r}, trigger={self.trigger}, owner={self.owner}, "
+            f"source_type={self.source_type!r}, "
+            f"destination_type={self.destination_type!r}, bytes={self.bytes})"
         )
 
 
-cdef ReservationEventBatch _reservation_event_batch_from_cpp(
-    const cpp_ReservationEventBatch& batch
+cdef class MemoryEventBatch:
+    """
+    Memory events returned by draining or stopping a recording session.
+
+    Parameters
+    ----------
+    reservation_events
+        Recorded reservation events, in recording order.
+    dropped_reservation_event_count
+        Number of reservation events that could not be recorded.
+    spill_events
+        Recorded spill events, in recording order.
+    dropped_spill_event_count
+        Number of spill events that could not be recorded.
+    """
+
+    def __init__(
+        self,
+        *,
+        list reservation_events,
+        uint64_t dropped_reservation_event_count=0,
+        list spill_events=None,
+        uint64_t dropped_spill_event_count=0,
+    ):
+        self.reservation_events = reservation_events
+        self.dropped_reservation_event_count = dropped_reservation_event_count
+        self.spill_events = [] if spill_events is None else spill_events
+        self.dropped_spill_event_count = dropped_spill_event_count
+
+    def __repr__(self):
+        return (
+            "MemoryEventBatch("
+            f"reservation_events=<{len(self.reservation_events)} events>, "
+            "dropped_reservation_event_count="
+            f"{self.dropped_reservation_event_count}, "
+            f"spill_events=<{len(self.spill_events)} events>, "
+            f"dropped_spill_event_count={self.dropped_spill_event_count})"
+        )
+
+
+cdef MemoryEventBatch _memory_event_batch_from_cpp(
+    const cpp_MemoryEventBatch& batch
 ):
-    cdef list events = []
+    cdef list reservation_events = []
     cdef ReservationEvent event
     cdef size_t index
-    for index in range(batch.events.size()):
+    for index in range(batch.reservation_events.size()):
         event = ReservationEvent.__new__(ReservationEvent)
-        event.timestamp_ns = batch.events[index].timestamp_ns
+        event.timestamp_ns = batch.reservation_events[index].timestamp_ns
         event.reservation_context = ReservationContext.from_cpp(
-            batch.events[index].reservation_context
+            batch.reservation_events[index].reservation_context
         )
-        event._memory_type = batch.events[index].memory_type
-        event.byte_delta = batch.events[index].byte_delta
-        events.append(event)
-    cdef ReservationEventBatch result = ReservationEventBatch.__new__(
-        ReservationEventBatch
-    )
-    result.events = events
-    result.dropped_event_count = batch.dropped_event_count
+        event._memory_type = batch.reservation_events[index].memory_type
+        event.byte_delta = batch.reservation_events[index].byte_delta
+        reservation_events.append(event)
+    cdef list spill_events = []
+    cdef SpillEvent spill
+    for index in range(batch.spill_events.size()):
+        spill = SpillEvent.__new__(SpillEvent)
+        spill.start_ns = batch.spill_events[index].start_ns
+        spill.end_ns = batch.spill_events[index].end_ns
+        spill._reason = batch.spill_events[index].reason
+        spill.trigger = ReservationContext.from_cpp(batch.spill_events[index].trigger)
+        spill.owner = ReservationContext.from_cpp(batch.spill_events[index].owner)
+        spill._source_type = batch.spill_events[index].source_type
+        spill._destination_type = batch.spill_events[index].destination_type
+        spill.bytes = batch.spill_events[index].bytes
+        spill_events.append(spill)
+    cdef MemoryEventBatch result = MemoryEventBatch.__new__(MemoryEventBatch)
+    result.reservation_events = reservation_events
+    result.dropped_reservation_event_count = batch.dropped_reservation_event_count
+    result.spill_events = spill_events
+    result.dropped_spill_event_count = batch.dropped_spill_event_count
     return result
 
 
@@ -298,11 +417,11 @@ cdef class BufferResource:
     allow_overbooking_by_default
         Whether reservation requests that don't specify an overbooking policy may
         overbook memory. See the ``allow_overbooking_by_default`` configuration option.
-    max_reservation_events
-        Maximum number of reservation event records retained between drains while
-        recording. Further events are dropped and counted in
-        ``ReservationEventBatch.dropped_event_count``. See the
-        ``max_reservation_events`` configuration option.
+    max_memory_events
+        Maximum number of reservation events, and separately of spill events,
+        retained between drains while recording. Further events are dropped and
+        counted in ``MemoryEventBatch``. See the ``max_memory_events``
+        configuration option.
 
     Notes
     -----
@@ -329,10 +448,10 @@ cdef class BufferResource:
         spill_directory = None,
         memory_reserve_timeout = 0.1,
         allow_overbooking_by_default = True,
-        max_reservation_events = 1_000_000,
+        max_memory_events = 1_000_000,
     ):
-        if max_reservation_events < 0:
-            raise ValueError("max_reservation_events must not be negative")
+        if max_memory_events < 0:
+            raise ValueError("max_memory_events must not be negative")
         cdef unordered_map[MemoryType, int64_t] _mem_limits
         if memory_limits is not None:
             for mem_type, limit in memory_limits.items():
@@ -387,7 +506,7 @@ cdef class BufferResource:
         cdef AllowOverbooking cpp_allow_overbooking = (
             AllowOverbooking.YES if allow_overbooking_by_default else AllowOverbooking.NO
         )
-        cdef size_t cpp_max_reservation_events = <size_t>max_reservation_events
+        cdef size_t cpp_max_memory_events = <size_t>max_memory_events
         cdef optional[cpp_path] cpp_spill_directory
         if spill_directory is not None:
             cpp_spill_directory = cpp_path(<string>os.fsencode(spill_directory))
@@ -404,7 +523,7 @@ cdef class BufferResource:
                 cpp_spill_directory,
                 cpp_memory_reserve_timeout,
                 cpp_allow_overbooking,
-                cpp_max_reservation_events,
+                cpp_max_memory_events,
             )
         self.spill_manager = SpillManager._create(self)
 
@@ -464,7 +583,7 @@ cdef class BufferResource:
             allow_overbooking_by_default=allow_overbooking_by_default_from_options(
                 options
             ),
-            max_reservation_events=max_reservation_events_from_options(options),
+            max_memory_events=max_memory_events_from_options(options),
         )
 
     def __dealloc__(self):
@@ -614,15 +733,17 @@ cdef class BufferResource:
         )
 
     @property
-    def max_reservation_events(self):
+    def max_memory_events(self):
         """
-        Maximum number of reservation event records retained between drains.
+        Maximum number of events of each kind retained between drains.
+
+        Applies to reservation events and spill events separately.
 
         Returns
         -------
-        The maximum number of retained events.
+        The maximum number of retained events of each kind.
         """
-        return deref(self._handle).max_reservation_events()
+        return deref(self._handle).max_memory_events()
 
     def memory_available_for_reservation(self, MemoryType mem_type):
         """
@@ -706,35 +827,36 @@ cdef class BufferResource:
         with nogil:
             deref(self._handle).set_memory_limit(mem_type, limit)
 
-    def start_reservation_event_recording(self):
+    def start_memory_event_recording(self):
         """
-        Start a reservation event recording session.
+        Start a memory event recording session.
 
-        Recording serializes event appends on this buffer resource. Events are retained
-        without a fixed size limit until recording is drained or stopped.
+        Records reservation events and spill events. Recording serializes event
+        appends on this buffer resource. Events are retained until recording is
+        drained or stopped, at most ``max_memory_events`` of each kind.
         """
         with nogil:
-            deref(self._handle).start_reservation_event_recording()
+            deref(self._handle).start_memory_event_recording()
 
-    def drain_reservation_events(self):
+    def drain_memory_events(self):
         """
         Atomically return events recorded so far while keeping recording active.
 
         Returns
         -------
-        A ``ReservationEventBatch`` with the recorded events.
+        A ``MemoryEventBatch`` with the recorded events.
         """
-        cdef cpp_ReservationEventBatch batch
+        cdef cpp_MemoryEventBatch batch
         with nogil:
-            batch = deref(self._handle).drain_reservation_events()
-        return _reservation_event_batch_from_cpp(batch)
+            batch = deref(self._handle).drain_memory_events()
+        return _memory_event_batch_from_cpp(batch)
 
-    def stop_reservation_event_recording(self):
-        """Disable recording and return the final ``ReservationEventBatch``."""
-        cdef cpp_ReservationEventBatch batch
+    def stop_memory_event_recording(self):
+        """Disable recording and return the final ``MemoryEventBatch``."""
+        cdef cpp_MemoryEventBatch batch
         with nogil:
-            batch = deref(self._handle).stop_reservation_event_recording()
-        return _reservation_event_batch_from_cpp(batch)
+            batch = deref(self._handle).stop_memory_event_recording()
+        return _memory_event_batch_from_cpp(batch)
 
     def reserve(
         self,
@@ -991,8 +1113,8 @@ cdef extern from "<rapidsmpf/memory/buffer_resource.hpp>" nogil:
             cpp_Options options
         ) except +ex_handler
 
-    cdef size_t cpp_max_reservation_events_from_options \
-        "rapidsmpf::max_reservation_events_from_options"(
+    cdef size_t cpp_max_memory_events_from_options \
+        "rapidsmpf::max_memory_events_from_options"(
             cpp_Options options
         ) except +ex_handler
 
@@ -1118,9 +1240,9 @@ def allow_overbooking_by_default_from_options(Options options not None):
     return ret == AllowOverbooking.YES
 
 
-def max_reservation_events_from_options(Options options not None):
+def max_memory_events_from_options(Options options not None):
     """
-    Get the ``max_reservation_events`` parameter from configuration options.
+    Get the ``max_memory_events`` parameter from configuration options.
 
     Parameters
     ----------
@@ -1129,7 +1251,7 @@ def max_reservation_events_from_options(Options options not None):
 
     Returns
     -------
-    The maximum number of reservation event records retained between drains.
+    The maximum number of events of each kind retained between drains.
 
     Raises
     ------
@@ -1138,7 +1260,7 @@ def max_reservation_events_from_options(Options options not None):
     """
     cdef size_t ret
     with nogil:
-        ret = cpp_max_reservation_events_from_options(options._handle)
+        ret = cpp_max_memory_events_from_options(options._handle)
     return ret
 
 

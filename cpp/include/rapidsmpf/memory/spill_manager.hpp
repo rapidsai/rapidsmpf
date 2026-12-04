@@ -37,6 +37,10 @@ class SpillManager {
      * bytes, and returns the actual number of bytes spilled from that memory type. A
      * spill function that holds no data in the requested memory type returns zero.
      *
+     * A spill function must perform its evictions on the calling thread, so that the
+     * `SpillScope` of the caller attributes the spills it records, see
+     * `BufferResource::record_spill()`.
+     *
      * Spill functions must not capture owning references to the `BufferResource` that
      * owns this `SpillManager`, either directly or indirectly through objects that
      * allocate from `BufferResource::device_mr()`. Doing so creates a reference cycle:

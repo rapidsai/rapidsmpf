@@ -27,6 +27,9 @@ cdef extern from "<rapidsmpf/streaming/core/spillable_messages.hpp>" nogil:
             cpp_SpillOrder spill_order, cpp_ReservationContext reservation_context
         ) except +ex_handler
         cpp_MessageId insert(cpp_Message message) except +ex_handler
+        cpp_MessageId insert(
+            cpp_Message message, cpp_ReservationContext reservation_context
+        ) except +ex_handler
         cpp_Message extract(cpp_MessageId mid) except +ex_handler
         size_t spill(cpp_MessageId mid, cpp_BufferResource *br) except +ex_handler
         cpp_map[cpp_MessageId, cpp_ContentDescription] \

@@ -713,7 +713,7 @@ TEST_F(SparseAlltoallTest, reservation_context_is_recorded) {
         ));
     }
 
-    br->start_reservation_event_recording();
+    br->start_memory_event_recording();
     {
         rapidsmpf::coll::SparseAlltoall exchange(
             comm, 0, br.get(), srcs, dsts, nullptr, context
@@ -729,16 +729,26 @@ TEST_F(SparseAlltoallTest, reservation_context_is_recorded) {
         );
         EXPECT_EQ(exchange.extract(srcs.front()).size(), n_messages);
     }
-    auto batch = br->stop_reservation_event_recording();
+    auto batch = br->stop_memory_event_recording();
 
-    ASSERT_FALSE(batch.events.empty());
-    EXPECT_EQ(batch.dropped_event_count, 0);
+    ASSERT_FALSE(batch.reservation_events.empty());
+    EXPECT_EQ(batch.dropped_reservation_event_count, 0);
     std::int64_t delta_sum = 0;
-    for (auto const& event : batch.events) {
+    for (auto const& event : batch.reservation_events) {
         EXPECT_EQ(event.reservation_context, context);
         delta_sum += event.byte_delta;
     }
     EXPECT_EQ(delta_sum, 0);
+
+    EXPECT_EQ(batch.dropped_spill_event_count, 0);
+    std::uint64_t spilled_bytes = 0;
+    for (auto const& event : batch.spill_events) {
+        EXPECT_EQ(event.reason, rapidsmpf::SpillReason::UNKNOWN);
+        EXPECT_EQ(event.owner, context);
+        EXPECT_EQ(event.source_type, rapidsmpf::MemoryType::DEVICE);
+        spilled_bytes += event.bytes;
+    }
+    EXPECT_EQ(spilled_bytes, n_messages * sizeof(int));
 }
 
 TEST_F(SparseAlltoallTest, forces_receive_allocations_without_memory) {

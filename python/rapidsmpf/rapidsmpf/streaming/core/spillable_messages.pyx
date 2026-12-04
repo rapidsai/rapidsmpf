@@ -67,7 +67,12 @@ cdef class SpillableMessages:
         ret._br = br
         return ret
 
-    def insert(self, Message message not None):
+    def insert(
+        self,
+        Message message not None,
+        *,
+        ReservationContext reservation_context=None,
+    ):
         """
         Insert a new message into the container.
 
@@ -75,14 +80,26 @@ cdef class SpillableMessages:
         ----------
         message
             The message to insert.
+        reservation_context
+            Optional telemetry attribution of the message while it is held. It is
+            used for the reservations that spill the message and reported as the
+            owner of its spills. If None, the container's default context is used.
 
         Returns
         -------
         The unique identifier assigned to the inserted message.
         """
         cdef uint64_t ret
-        with nogil:
-            ret = deref(self._handle).insert(move(message._handle))
+        cdef cpp_ReservationContext c_reservation_context
+        if reservation_context is None:
+            with nogil:
+                ret = deref(self._handle).insert(move(message._handle))
+        else:
+            c_reservation_context = reservation_context.c_obj
+            with nogil:
+                ret = deref(self._handle).insert(
+                    move(message._handle), c_reservation_context
+                )
         return ret
 
     def extract(self, *, uint64_t mid):

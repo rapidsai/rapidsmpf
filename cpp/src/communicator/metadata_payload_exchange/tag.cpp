@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <utility>
 
@@ -11,6 +12,7 @@
 
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
 #include <rapidsmpf/error.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -536,7 +538,14 @@ void TagMetadataPayloadExchange::try_move_to_disk(std::unique_ptr<Buffer>& buffe
         return;
     }
     statistics_->add_bytes_stat("metadata-payload-exchange-moved-to-disk", buffer->size);
+    SpillScope const scope{SpillReason::FORCED_RECEIVE};
+    auto const source = buffer->mem_type();
+    auto const nbytes = buffer->size;
+    auto const start = std::chrono::steady_clock::now();
     buffer = br_->move(std::move(buffer), *reservation);
+    if (source != MemoryType::DISK) {
+        br_->record_spill(reservation_context_, source, MemoryType::DISK, nbytes, start);
+    }
 }
 
 void TagMetadataPayloadExchange::cleanup_completed_operations() {

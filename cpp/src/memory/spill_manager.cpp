@@ -15,6 +15,7 @@
 
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/memory/spill_manager.hpp>
 #include <rapidsmpf/nvtx.hpp>
 #include <rapidsmpf/utils/misc.hpp>
@@ -43,6 +44,7 @@ SpillManager::SpillManager(
         periodic_spill_thread_.emplace(
             // Only the spill thread touches `failures`.
             [this, failures = PerMemoryType<std::size_t>{}]() mutable {
+                SpillScope const scope{SpillReason::PERIODIC};
                 for (auto const mem_type : ADDRESSABLE_MEMORY_TYPES) {
                     periodic_spill(mem_type, failures[mem_type]);
                 }
