@@ -9,7 +9,9 @@ from libcpp.map cimport map as cpp_map
 from libcpp.memory cimport make_shared, shared_ptr
 from libcpp.utility cimport move
 
-from rapidsmpf.memory.buffer_resource cimport BufferResource
+from rapidsmpf.memory.buffer_resource cimport (BufferResource, SpillReason,
+                                               SpillRecorder,
+                                               cpp_SpillRecorder)
 from rapidsmpf.memory.content_description cimport content_description_from_cpp
 from rapidsmpf.memory.reservation_events cimport (ReservationContext,
                                                   cpp_ReservationContext,
@@ -67,7 +69,12 @@ cdef class SpillableMessages:
         ret._br = br
         return ret
 
-    def insert(self, Message message not None):
+    def insert(
+        self,
+        Message message not None,
+        *,
+        ReservationContext reservation_context=None,
+    ):
         """
         Insert a new message into the container.
 
@@ -75,14 +82,26 @@ cdef class SpillableMessages:
         ----------
         message
             The message to insert.
+        reservation_context
+            Optional telemetry attribution of the message while it is held. It is
+            used for the reservations that spill the message and reported as the
+            owner of its spills. If None, the container's default context is used.
 
         Returns
         -------
         The unique identifier assigned to the inserted message.
         """
         cdef uint64_t ret
-        with nogil:
-            ret = deref(self._handle).insert(move(message._handle))
+        cdef cpp_ReservationContext c_reservation_context
+        if reservation_context is None:
+            with nogil:
+                ret = deref(self._handle).insert(move(message._handle))
+        else:
+            c_reservation_context = reservation_context.c_obj
+            with nogil:
+                ret = deref(self._handle).insert(
+                    move(message._handle), c_reservation_context
+                )
         return ret
 
     def extract(self, *, uint64_t mid):
@@ -103,7 +122,13 @@ cdef class SpillableMessages:
             ret = deref(self._handle).extract(mid)
         return Message.from_handle(move(ret))
 
-    def spill(self, *, uint64_t mid, BufferResource br not None):
+    def spill(
+        self,
+        *,
+        uint64_t mid,
+        BufferResource br not None,
+        SpillRecorder recorder = None,
+    ):
         """
         Spill a specific message to an external buffer resource.
 
@@ -113,15 +138,28 @@ cdef class SpillableMessages:
             Identifier of the message to spill.
         br
             Buffer resource used for spill allocations.
+        recorder
+            The recorder of the spill request this spill belongs to, as given to a
+            spill function. The spill is recorded in the session of its buffer
+            resource, which may differ from ``br``. If ``None``, the spill is
+            recorded in the session of ``br`` with ``SpillReason.UNKNOWN`` and no
+            trigger.
 
         Returns
         -------
         The number of bytes spilled.
         """
+        if recorder is None:
+            recorder = SpillRecorder(br)
         cdef cpp_BufferResource* _br = br.ptr()
+        cdef cpp_BufferResource* recorder_br = recorder._br.get()
+        cdef SpillReason reason = recorder._reason
+        cdef cpp_ReservationContext trigger = recorder.trigger.c_obj
         cdef size_t ret
         with nogil:
-            ret = deref(self._handle).spill(mid, _br)
+            ret = deref(self._handle).spill(
+                mid, _br, cpp_SpillRecorder(deref(recorder_br), reason, trigger)
+            )
         return ret
 
     def get_content_descriptions(self):

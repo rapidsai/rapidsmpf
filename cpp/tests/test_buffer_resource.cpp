@@ -600,10 +600,10 @@ TEST(BufferResource, EnsureMemoryTypeRecordsReservationContext) {
         return move_to_disk(create_packed_data(metadata, payload, stream, br.get()), *br)
             .data;
     };
-    auto check_events = [&](ReservationEventBatch const& batch, MemoryType mem_type) {
-        ASSERT_FALSE(batch.events.empty());
-        EXPECT_EQ(batch.dropped_event_count, 0);
-        for (auto const& event : batch.events) {
+    auto check_events = [&](MemoryEventBatch const& batch, MemoryType mem_type) {
+        ASSERT_FALSE(batch.reservation_events.empty());
+        EXPECT_EQ(batch.dropped_reservation_event_count, 0);
+        for (auto const& event : batch.reservation_events) {
             EXPECT_EQ(event.reservation_context, context);
             EXPECT_EQ(event.memory_type, mem_type);
         }
@@ -611,19 +611,19 @@ TEST(BufferResource, EnsureMemoryTypeRecordsReservationContext) {
 
     // The data is created first, since that makes reservations without a context.
     auto data = make_disk_data();
-    br->start_reservation_event_recording();
+    br->start_memory_event_recording();
     auto ret = br->ensure_memory_type(std::move(data), ADDRESSABLE_MEMORY_TYPES, context);
     ASSERT_EQ(ret->mem_type(), MemoryType::HOST);
-    check_events(br->stop_reservation_event_recording(), MemoryType::HOST);
+    check_events(br->stop_memory_event_recording(), MemoryType::HOST);
 
     // The overbooking fallback carries the context too.
     br->set_memory_limit(MemoryType::DEVICE, 0);
     br->set_memory_limit(MemoryType::HOST, 0);
     data = make_disk_data();
-    br->start_reservation_event_recording();
+    br->start_memory_event_recording();
     ret = br->ensure_memory_type(std::move(data), ADDRESSABLE_MEMORY_TYPES, context);
     ASSERT_EQ(ret->mem_type(), MemoryType::HOST);
-    check_events(br->stop_reservation_event_recording(), MemoryType::HOST);
+    check_events(br->stop_memory_event_recording(), MemoryType::HOST);
 }
 
 TEST(BufferResource, EnsureMemoryTypeThrowsWithoutOverbooking) {

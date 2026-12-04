@@ -15,6 +15,7 @@
 
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/memory/spill_manager.hpp>
 #include <rapidsmpf/nvtx.hpp>
 #include <rapidsmpf/utils/misc.hpp>
@@ -67,7 +68,7 @@ SpillManager::SpillManager(
 
 void SpillManager::periodic_spill(MemoryType mem_type, std::size_t& failures) noexcept {
     try {
-        std::ignore = spill_to_make_headroom(0, mem_type);
+        std::ignore = spill_to_make_headroom(0, mem_type, SpillReason::PERIODIC);
     } catch (...) {
         // A spill function threw, e.g. because a buffer could not be allocated in the
         // memory type it spills to. The spill functions leave data they could not move
@@ -140,7 +141,9 @@ void SpillManager::remove_spill_function(SpillFunctionID fid) {
     }
 }
 
-std::size_t SpillManager::spill_unsafe(std::size_t amount, MemoryType mem_type) {
+std::size_t SpillManager::spill_unsafe(
+    std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+) {
     if (amount == 0) {
         return 0;
     }
@@ -168,7 +171,7 @@ std::size_t SpillManager::spill_unsafe(std::size_t amount, MemoryType mem_type) 
             break;
         }
         try {
-            spilled += spill_functions_.at(fid)(amount - spilled, mem_type);
+            spilled += spill_functions_.at(fid)(amount - spilled, mem_type, recorder);
         } catch (...) {
             // A failed target must not prevent lower-priority spill functions from
             // making headroom. Keep the first error in case they cannot satisfy the
@@ -192,15 +195,23 @@ std::uint64_t SpillManager::spill_generation(MemoryType mem_type) const noexcept
     return spill_generation_[mem_type].load(std::memory_order_acquire);
 }
 
-std::size_t SpillManager::spill(std::size_t amount, MemoryType mem_type) {
+std::size_t SpillManager::spill(
+    std::size_t amount,
+    MemoryType mem_type,
+    SpillReason reason,
+    ReservationContext trigger
+) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
     expect_spillable(mem_type);
     std::lock_guard<std::mutex> lock(mutex_);
-    return spill_unsafe(amount, mem_type);
+    return spill_unsafe(amount, mem_type, SpillRecorder{*br_, reason, trigger});
 }
 
 SpillManager::HeadroomResult SpillManager::spill_to_make_headroom(
-    std::int64_t headroom, MemoryType mem_type
+    std::int64_t headroom,
+    MemoryType mem_type,
+    SpillReason reason,
+    ReservationContext trigger
 ) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
     expect_spillable(mem_type);
@@ -210,7 +221,10 @@ SpillManager::HeadroomResult SpillManager::spill_to_make_headroom(
         return {.deficit = 0, .spilled = 0};
     }
     auto const deficit = safe_cast<std::size_t>(headroom - available);
-    return {.deficit = deficit, .spilled = spill_unsafe(deficit, mem_type)};
+    return {
+        .deficit = deficit,
+        .spilled = spill_unsafe(deficit, mem_type, SpillRecorder{*br_, reason, trigger})
+    };
 }
 
 }  // namespace rapidsmpf

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <chrono>
 #include <sstream>
 
 #include <rapidsmpf/communicator/communicator.hpp>
@@ -98,6 +99,7 @@ std::size_t ReceivedChunks::spill(
     BufferResource* br,
     std::size_t amount,
     MemoryType mem_type,
+    SpillRecorder const& recorder,
     ReservationContext reservation_context
 ) {
     RAPIDSMPF_NVTX_FUNC_RANGE(amount);
@@ -122,6 +124,7 @@ std::size_t ReceivedChunks::spill(
             // `move()` leaves `data` unchanged if it throws, so put it back to keep the
             // chunk and `data_sizes_` consistent, and let the caller decide what to do.
             auto data = chunk.release_data_buffer();
+            auto const start = std::chrono::steady_clock::now();
             try {
                 data = br->move(std::move(data), *reservation);
             } catch (...) {
@@ -129,6 +132,9 @@ std::size_t ReceivedChunks::spill(
                 throw;
             }
             chunk.set_data_buffer(std::move(data));
+            recorder.record(
+                reservation_context, mem_type, reservation->mem_type(), size, start
+            );
             data_sizes_[mem_type] -= size;
             data_sizes_[chunk.data_memory_type()] += size;
             if ((total_spilled += size) >= amount) {
