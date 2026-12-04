@@ -350,12 +350,13 @@ class MetadataPayloadExchange {
  * When a `MAY_FAIL` allocation fails and no reservable addressable memory type of `br`
  * has room for it, it calls `SpillManager::request_headroom()`, so that the periodic
  * spill thread makes room and a later attempt succeeds before the timeout forces a
- * message. It asks one reservable addressable type at a time, in order of preference.
- * A type is asked again once a spill of it has completed and the memory available for
- * reservation in it has grown. The next type is asked once a spill of the current one
- * has completed without freeing memory. Everything starts over after an allocation
- * succeeds. If nothing can be spilled, each type is asked once per stall. Never blocks
- * and never spills on the calling thread.
+ * message. It asks one reservable addressable type at a time, in order of preference,
+ * and waits until the spill thread has handled the request (see
+ * `SpillManager::handled_headroom_requests()`). If the spill thread found a deficit
+ * and spilled nothing, the next type is asked, otherwise the same type is asked again.
+ * Everything starts over after an allocation succeeds. If nothing can be spilled, each
+ * type is asked once per stall. Without a periodic spill thread, nothing is asked.
+ * Never blocks and never spills on the calling thread.
  *
  * Keeps the state of its requests, so each exchange needs its own instance. Not
  * thread-safe: an exchange calls its allocator from one thread at a time.
@@ -394,15 +395,10 @@ class HeadroomRequestingAllocator {
      */
     void request_headroom(BufferResource* br, std::size_t size);
 
-    /// @brief A headroom request made for a failed allocation.
-    struct HeadroomRequest {
-        std::uint64_t generation;  ///< `SpillManager::spill_generation()` at the time.
-        std::int64_t available;  ///< Memory available for reservation at the time.
-    };
-
     ReservationContext reservation_context_;
-    /// The last headroom request per memory type since an allocation succeeded.
-    PerMemoryType<std::optional<HeadroomRequest>> headroom_requests_{};
+    /// The round of the last headroom request per memory type since an allocation
+    /// succeeded, see `SpillManager::request_headroom()`.
+    PerMemoryType<std::optional<std::uint64_t>> headroom_rounds_{};
 };
 
 }  // namespace rapidsmpf::communicator

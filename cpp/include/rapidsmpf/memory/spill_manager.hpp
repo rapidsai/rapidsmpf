@@ -12,6 +12,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 #include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/pausable_thread_loop.hpp>
@@ -170,21 +171,50 @@ class SpillManager {
      * Records @p headroom as a target for @p mem_type and wakes the periodic spill
      * thread. Its next check of @p mem_type calls `spill_to_make_headroom()` with the
      * largest target recorded since its previous check, instead of zero, and clears it.
+     * Such a check is a round of headroom requests, see `handled_headroom_requests()`.
      * Never waits for a running spill and never spills on the calling thread.
      *
-     * Does nothing without a periodic spill thread, or if @p headroom is not positive.
      * A target recorded while no spill function is registered may be dropped.
-     *
-     * Use `spill_generation()` and `BufferResource::memory_available_for_reservation()`
-     * to see whether a spill completed and freed memory.
      *
      * @param headroom The target amount of headroom (in bytes).
      * @param mem_type The memory type to make headroom in.
+     * @return The round that handles this request, or `std::nullopt` if nothing was
+     * recorded because there is no periodic spill thread or @p headroom is not
+     * positive. The request has been handled once the round of
+     * `handled_headroom_requests()` reaches the returned round.
      *
      * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
      * into, i.e. `MemoryType::DISK`.
      */
-    void request_headroom(std::int64_t headroom, MemoryType mem_type);
+    std::optional<std::uint64_t> request_headroom(
+        std::int64_t headroom, MemoryType mem_type
+    );
+
+    /// @brief The latest round of headroom requests the periodic spill thread handled.
+    struct HandledHeadroomRequests {
+        /// Number of rounds handled, zero before the first.
+        std::uint64_t round;
+        /// What `spill_to_make_headroom()` found and did in that round. If a spill
+        /// function threw, `deficit` is the requested headroom and `spilled` is zero.
+        HeadroomResult result;
+    };
+
+    /**
+     * @brief The latest round of headroom requests for @p mem_type handled by the
+     * periodic spill thread.
+     *
+     * A round is handled once its spill has returned, also if it found no deficit and
+     * spilled nothing. Spills not made for a headroom request, such as a spill already
+     * running when the request was made, are not rounds.
+     *
+     * @param mem_type The memory type.
+     * @return The number of rounds handled and the result of the latest.
+     *
+     * @see request_headroom()
+     */
+    [[nodiscard]] HandledHeadroomRequests handled_headroom_requests(
+        MemoryType mem_type
+    ) const;
 
     /**
      * @brief Whether a spill that frees @p mem_type is executing right now.
@@ -235,16 +265,33 @@ class SpillManager {
      * @param headroom The headroom to make, see `request_headroom()`.
      * @param failures Consecutive failed checks of @p mem_type. Only the first failure
      * of a streak, and its end, are reported.
+     * @return The result of `spill_to_make_headroom()`, or `{headroom, 0}` if a spill
+     * function threw.
      */
-    void periodic_spill(
+    HeadroomResult periodic_spill(
         MemoryType mem_type, std::int64_t headroom, std::size_t& failures
     ) noexcept;
+
+    /**
+     * @brief Take the headroom target of @p mem_type for one periodic check.
+     *
+     * @param mem_type The memory type.
+     * @return The target and, if it is positive, the round it starts.
+     */
+    std::pair<std::int64_t, std::optional<std::uint64_t>> take_headroom_request(
+        MemoryType mem_type
+    );
 
     std::optional<detail::PausableThreadLoop> periodic_spill_thread_;
     PerMemoryType<std::atomic<int>> spills_in_flight_{};
     PerMemoryType<std::atomic<std::uint64_t>> spill_generation_{};
+    /// Guards the headroom request state below. Never held during a spill.
+    mutable std::mutex headroom_requests_mutex_;
     /// Targets of `request_headroom()` not yet taken by the periodic spill thread.
-    PerMemoryType<std::atomic<std::int64_t>> requested_headroom_{};
+    PerMemoryType<std::int64_t> requested_headroom_{};
+    /// Rounds of headroom requests taken by the periodic spill thread.
+    PerMemoryType<std::uint64_t> headroom_rounds_taken_{};
+    PerMemoryType<HandledHeadroomRequests> handled_headroom_requests_{};
 };
 
 

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -10,7 +11,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <tuple>
 #include <utility>
 
 #include <rapidsmpf/error.hpp>
@@ -44,11 +44,15 @@ SpillManager::SpillManager(
             // Only the spill thread touches `failures`.
             [this, failures = PerMemoryType<std::size_t>{}]() mutable {
                 for (auto const mem_type : ADDRESSABLE_MEMORY_TYPES) {
-                    periodic_spill(
-                        mem_type,
-                        requested_headroom_[mem_type].exchange(0),
-                        failures[mem_type]
-                    );
+                    auto const [headroom, round] = take_headroom_request(mem_type);
+                    auto const result =
+                        periodic_spill(mem_type, headroom, failures[mem_type]);
+                    if (round.has_value()) {
+                        std::lock_guard const lock(headroom_requests_mutex_);
+                        handled_headroom_requests_[mem_type] = {
+                            .round = *round, .result = result
+                        };
+                    }
                 }
                 // `request_headroom()` resumes the thread also when no spill function
                 // is registered. Pause it again, since there is nothing to spill.
@@ -75,11 +79,12 @@ SpillManager::SpillManager(
     }
 }
 
-void SpillManager::periodic_spill(
+SpillManager::HeadroomResult SpillManager::periodic_spill(
     MemoryType mem_type, std::int64_t headroom, std::size_t& failures
 ) noexcept {
+    HeadroomResult result{};
     try {
-        std::ignore = spill_to_make_headroom(headroom, mem_type);
+        result = spill_to_make_headroom(headroom, mem_type);
     } catch (...) {
         // A spill function threw, e.g. because a buffer could not be allocated in the
         // memory type it spills to. The spill functions leave data they could not move
@@ -97,7 +102,10 @@ void SpillManager::periodic_spill(
                 // report a recoverable spill error must not terminate the process.
             }
         }
-        return;
+        return {
+            .deficit = static_cast<std::size_t>(std::max<std::int64_t>(headroom, 0)),
+            .spilled = 0
+        };
     }
     if (failures > 0) {
         try {
@@ -109,6 +117,18 @@ void SpillManager::periodic_spill(
         }
         failures = 0;
     }
+    return result;
+}
+
+std::pair<std::int64_t, std::optional<std::uint64_t>> SpillManager::take_headroom_request(
+    MemoryType mem_type
+) {
+    std::lock_guard const lock(headroom_requests_mutex_);
+    auto const headroom = std::exchange(requested_headroom_[mem_type], 0);
+    if (headroom <= 0) {
+        return {0, std::nullopt};
+    }
+    return {headroom, ++headroom_rounds_taken_[mem_type]};
 }
 
 SpillManager::~SpillManager() {
@@ -152,16 +172,30 @@ void SpillManager::remove_spill_function(SpillFunctionID fid) {
     }
 }
 
-void SpillManager::request_headroom(std::int64_t headroom, MemoryType mem_type) {
+std::optional<std::uint64_t> SpillManager::request_headroom(
+    std::int64_t headroom, MemoryType mem_type
+) {
     expect_spillable(mem_type);
     if (!periodic_spill_thread_.has_value() || headroom <= 0) {
-        return;
+        return std::nullopt;
     }
-    auto& target = requested_headroom_[mem_type];
-    auto current = target.load();
-    while (current < headroom && !target.compare_exchange_weak(current, headroom)) {
+    std::uint64_t round{};
+    {
+        std::lock_guard const lock(headroom_requests_mutex_);
+        auto& target = requested_headroom_[mem_type];
+        target = std::max(target, headroom);
+        // The next round taken includes this target.
+        round = headroom_rounds_taken_[mem_type] + 1;
     }
     periodic_spill_thread_->resume();
+    return round;
+}
+
+SpillManager::HandledHeadroomRequests SpillManager::handled_headroom_requests(
+    MemoryType mem_type
+) const {
+    std::lock_guard const lock(headroom_requests_mutex_);
+    return handled_headroom_requests_[mem_type];
 }
 
 std::size_t SpillManager::spill_unsafe(std::size_t amount, MemoryType mem_type) {

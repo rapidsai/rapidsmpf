@@ -67,20 +67,13 @@ std::unique_ptr<Buffer> HeadroomRequestingAllocator::operator()(
         )
                   .first;
     }
-    headroom_requests_ = {};
+    headroom_rounds_ = {};
     return br->make_buffer(br->stream_pool()->get_stream(), std::move(*res));
 }
 
 void HeadroomRequestingAllocator::request_headroom(BufferResource* br, std::size_t size) {
     auto& spill_manager = br->spill_manager();
     auto const headroom = safe_cast<std::int64_t>(size);
-    // Read the spill generations before the available memory. A spill bumps its
-    // generation after it has freed memory, so `available` then includes what every
-    // spill counted in `generation` freed.
-    PerMemoryType<std::uint64_t> generation{};
-    for (auto const mem_type : ADDRESSABLE_MEMORY_TYPES) {
-        generation[mem_type] = spill_manager.spill_generation(mem_type);
-    }
     auto const available = br->memory_available_for_reservation();
     auto reservable =
         ADDRESSABLE_MEMORY_TYPES | std::views::filter([br](MemoryType mem_type) {
@@ -94,29 +87,25 @@ void HeadroomRequestingAllocator::request_headroom(BufferResource* br, std::size
         return;
     }
     // Ask the most preferred type that may still free memory. A type's request is
-    // pending until a spill of it has completed. If that spill freed memory, ask the
-    // type again, otherwise move on to the next type. If every type has freed nothing,
-    // the timeout forces a message. A spill that was already running when a request was
-    // made counts as the requested one. If an earlier allocation already used the memory
-    // it freed, the next type is asked early, which costs at most one extra spill.
+    // pending until the spill thread has handled its round. If that round found
+    // nothing to spill, move on to the next type, otherwise ask the type again. If
+    // every type has nothing to spill, the timeout forces a message.
     for (auto const mem_type : reservable) {
-        auto& last = headroom_requests_[mem_type];
-        if (last.has_value()) {
-            if (generation[mem_type] == last->generation) {
-                // Still pending. If the spill thread finds the headroom already
-                // available, it doesn't spill and the generation doesn't move, so the
-                // request stays pending until an allocation succeeds or the timeout
-                // forces a message, as without the request.
-                return;
+        auto const& last_round = headroom_rounds_[mem_type];
+        if (last_round.has_value()) {
+            auto const handled = spill_manager.handled_headroom_requests(mem_type);
+            if (handled.round < *last_round) {
+                return;  // Still pending.
             }
-            if (available[mem_type] <= last->available) {
-                continue;  // Freed nothing.
+            if (handled.result.deficit > 0 && handled.result.spilled == 0) {
+                continue;  // Nothing to spill.
             }
         }
-        spill_manager.request_headroom(headroom, mem_type);
-        last = HeadroomRequest{
-            .generation = generation[mem_type], .available = available[mem_type]
-        };
+        auto const round = spill_manager.request_headroom(headroom, mem_type);
+        if (!round.has_value()) {
+            return;  // No periodic spill thread.
+        }
+        headroom_rounds_[mem_type] = round;
         br->statistics()->add_stat("receive-headroom-requests", 1);
         return;
     }

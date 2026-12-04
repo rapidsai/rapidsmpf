@@ -631,66 +631,6 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomForReceives) {
     auto recv_br = br_at_limits(*mr);
     // Frees device memory by raising its limit, as spilling device data would.
     std::atomic<int> device_spills{0};
-    auto const fid = recv_br->spill_manager().add_spill_function(
-        [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
-            if (mem_type != MemoryType::DEVICE) {
-                return 0;
-            }
-            ++device_spills;
-            recv_br->set_memory_limit(
-                MemoryType::DEVICE,
-                recv_br->memory_limit(MemoryType::DEVICE)
-                    + safe_cast<std::int64_t>(amount)
-            );
-            return amount;
-        },
-        /* priority = */ 0
-    );
-
-    // The allocator never spills, and the timeout is an hour: only its headroom
-    // requests make room.
-    communicator::HeadroomRequestingAllocator allocator;
-    std::atomic<int> num_forced{0};
-    reset_exchange(
-        [&](BufferResource* resource, std::size_t size, AllocationMode mode) {
-            if (mode == AllocationMode::MUST_SUCCEED) {
-                ++num_forced;
-            }
-            return allocator(resource, size, mode);
-        },
-        std::chrono::hours{1},
-        OpID{42},
-        recv_br.get()
-    );
-    GlobalEnvironment->barrier();
-
-    auto received = send_and_receive(num_messages, data_size);
-    ASSERT_EQ(received.size(), num_messages);
-    for (int i = 0; i < num_messages; ++i) {
-        EXPECT_EQ(received[i]->metadata(), std::vector{static_cast<std::uint8_t>(i)});
-        EXPECT_EQ(received[i]->data()->mem_type(), MemoryType::DEVICE);
-        verify_data_content(received[i]->data(), data_size);
-    }
-    EXPECT_EQ(num_forced, 0);
-    EXPECT_GE(device_spills, 1);
-    received.clear();
-    finish_and_wait();
-    comm_interface.reset();
-    recv_br->spill_manager().remove_spill_function(fid);
-}
-
-TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomInDeviceFirst) {
-    if (comm->nranks() < 2) {
-        GTEST_SKIP() << "Test requires at least 2 ranks";
-    }
-    // One message, so no spill of an earlier request can still be running when it is
-    // asked for.
-    constexpr int num_messages = 1;
-    constexpr std::size_t data_size = 1024;
-
-    auto recv_br = br_at_limits(*mr);
-    // Frees device memory by raising its limit, as spilling device data would.
-    std::atomic<int> device_spills{0};
     std::atomic<int> host_spills{0};
     auto const fid = recv_br->spill_manager().add_spill_function(
         [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
@@ -735,7 +675,7 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomInDeviceFirst) {
     }
     EXPECT_EQ(num_forced, 0);
     EXPECT_GE(device_spills, 1);
-    // The device spill freed memory, so host was never asked.
+    // Every device round freed memory, so host was never asked.
     EXPECT_EQ(host_spills, 0);
     received.clear();
     finish_and_wait();

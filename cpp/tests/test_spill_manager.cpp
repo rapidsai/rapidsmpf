@@ -5,6 +5,7 @@
 
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -642,16 +644,25 @@ TEST(SpillManager, PeriodicSpillSurvivesAThrowingSpillFunction) {
 
 namespace {
 
-/// @brief Progress until the device spill generation of @p manager exceeds @p target.
-bool wait_for_device_generation(SpillManager const& manager, std::uint64_t target) {
+/// @brief Wait until the periodic spill thread of @p manager has handled device round
+/// @p round of headroom requests, and return what it found and did.
+std::optional<SpillManager::HeadroomResult> wait_for_device_round(
+    SpillManager const& manager, std::optional<std::uint64_t> round
+) {
+    if (!round.has_value()) {
+        return std::nullopt;
+    }
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
-    while (manager.spill_generation(MemoryType::DEVICE) < target) {
+    while (true) {
+        auto const handled = manager.handled_headroom_requests(MemoryType::DEVICE);
+        if (handled.round >= *round) {
+            return handled.result;
+        }
         if (std::chrono::steady_clock::now() > deadline) {
-            return false;
+            return std::nullopt;
         }
         std::this_thread::yield();
     }
-    return true;
 }
 
 }  // namespace
@@ -676,9 +687,13 @@ TEST(SpillManager, RequestHeadroomRunsOnTheSpillThread) {
         /* priority = */ 0
     );
 
-    auto const generation = manager.spill_generation(MemoryType::DEVICE);
-    manager.request_headroom(10_KiB, MemoryType::DEVICE);
-    ASSERT_TRUE(wait_for_device_generation(manager, generation + 1));
+    auto const result = wait_for_device_round(
+        manager, manager.request_headroom(10_KiB, MemoryType::DEVICE)
+    );
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(
+        *result, (SpillManager::HeadroomResult{.deficit = 10_KiB, .spilled = 10_KiB})
+    );
     {
         std::lock_guard lock(mutex);
         EXPECT_EQ(amounts, std::vector<std::size_t>{10_KiB});
@@ -713,24 +728,32 @@ TEST(SpillManager, RequestHeadroomTakesTheLargestTarget) {
         /* priority = */ 0
     );
 
-    auto const generation = manager.spill_generation(MemoryType::DEVICE);
-    manager.request_headroom(4_KiB, MemoryType::DEVICE);
+    auto const first = manager.request_headroom(4_KiB, MemoryType::DEVICE);
+    ASSERT_TRUE(first.has_value());
     {
         std::unique_lock lock(mutex);
         cv.wait(lock, [&] { return entered; });
     }
-    manager.request_headroom(5_KiB, MemoryType::DEVICE);
-    manager.request_headroom(20_KiB, MemoryType::DEVICE);
-    manager.request_headroom(10_KiB, MemoryType::DEVICE);
+    // The running spill has taken the first round, so these share the next one.
+    auto const second = manager.request_headroom(5_KiB, MemoryType::DEVICE);
+    EXPECT_EQ(manager.request_headroom(20_KiB, MemoryType::DEVICE), second);
+    EXPECT_EQ(manager.request_headroom(10_KiB, MemoryType::DEVICE), second);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_EQ(*second, *first + 1);
+    EXPECT_LT(manager.handled_headroom_requests(MemoryType::DEVICE).round, *first);
     {
         std::lock_guard lock(mutex);
         released = true;
     }
     cv.notify_all();
 
-    // The second spill makes the largest headroom requested meanwhile: 20 KiB, of
-    // which the first spill already made 4 KiB.
-    ASSERT_TRUE(wait_for_device_generation(manager, generation + 2));
+    // The second round makes the largest headroom requested meanwhile: 20 KiB, of
+    // which the first round already made 4 KiB.
+    auto const result = wait_for_device_round(manager, second);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(
+        *result, (SpillManager::HeadroomResult{.deficit = 16_KiB, .spilled = 16_KiB})
+    );
     {
         std::lock_guard lock(mutex);
         EXPECT_EQ(amounts, (std::vector<std::size_t>{4_KiB, 16_KiB}));
@@ -739,13 +762,48 @@ TEST(SpillManager, RequestHeadroomTakesTheLargestTarget) {
     manager.remove_spill_function(fid);
 }
 
+TEST(SpillManager, RequestHeadroomIsHandledWithoutADeficit) {
+    auto [br, limit] = br_at_device_limit(std::chrono::hours{1});
+    auto& manager = br->spill_manager();
+    std::atomic<bool> spilled{false};
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t amount, MemoryType) -> std::size_t {
+            spilled = true;
+            return amount;
+        },
+        /* priority = */ 0
+    );
+    // The headroom is already there, so the round spills nothing but is handled.
+    br->set_memory_limit(MemoryType::DEVICE, limit + safe_cast<std::int64_t>(10_KiB));
+    auto const result = wait_for_device_round(
+        manager, manager.request_headroom(4_KiB, MemoryType::DEVICE)
+    );
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, (SpillManager::HeadroomResult{.deficit = 0, .spilled = 0}));
+    EXPECT_FALSE(spilled);
+    manager.remove_spill_function(fid);
+}
+
+TEST(SpillManager, RequestHeadroomWithoutASpillFunctionIsHandled) {
+    // Nothing to spill: the round finds the deficit, spills nothing, and is handled.
+    auto br = br_at_device_limit(std::chrono::hours{1}).first;
+    auto& manager = br->spill_manager();
+    auto const result = wait_for_device_round(
+        manager, manager.request_headroom(4_KiB, MemoryType::DEVICE)
+    );
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, (SpillManager::HeadroomResult{.deficit = 4_KiB, .spilled = 0}));
+}
+
 TEST(SpillManager, RequestHeadroomArguments) {
     auto br = br_at_device_limit().first;
     auto& manager = br->spill_manager();
     EXPECT_THROW(
-        manager.request_headroom(1_KiB, MemoryType::DISK), std::invalid_argument
+        std::ignore = manager.request_headroom(1_KiB, MemoryType::DISK),
+        std::invalid_argument
     );
-    // Without a periodic spill thread a request does nothing, also not on this thread.
+    // Without a periodic spill thread a request records nothing and spills nothing,
+    // also not on this thread.
     bool spilled{false};
     auto const fid = manager.add_spill_function(
         [&](std::size_t amount, MemoryType) -> std::size_t {
@@ -754,7 +812,13 @@ TEST(SpillManager, RequestHeadroomArguments) {
         },
         /* priority = */ 0
     );
-    manager.request_headroom(10_KiB, MemoryType::DEVICE);
+    EXPECT_FALSE(manager.request_headroom(10_KiB, MemoryType::DEVICE).has_value());
     EXPECT_FALSE(spilled);
     manager.remove_spill_function(fid);
+
+    // A headroom that is not positive records nothing.
+    auto br_with_thread = br_at_device_limit(std::chrono::hours{1}).first;
+    EXPECT_FALSE(br_with_thread->spill_manager()
+                     .request_headroom(0, MemoryType::DEVICE)
+                     .has_value());
 }
