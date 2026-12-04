@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 
 #include <rapidsmpf/memory/memory_type.hpp>
@@ -20,7 +21,7 @@ namespace rapidsmpf {
  * `SpillEvent::trigger`.
  */
 enum class SpillReason : std::uint8_t {
-    UNKNOWN,  ///< No `SpillScope` was active, e.g. a direct `SpillManager::spill()`.
+    UNKNOWN,  ///< Not given by the initiator, e.g. a direct `SpillManager::spill()`.
     DEVICE_RESERVATION,  ///< Making room for `reserve_device_memory_and_spill()`.
     SHUFFLE_HEADROOM,  ///< Making device headroom after `Shuffler::insert()`.
     SHUFFLE_PLACEMENT,  ///< Placing an incoming shuffle chunk outside device memory.
@@ -71,8 +72,8 @@ struct SpillEvent {
     std::int64_t start_ns;  ///< Unix timestamp in nanoseconds when the move began.
     std::int64_t end_ns;  ///< Unix timestamp in nanoseconds when the move committed.
     SpillReason reason;  ///< Why the move happened.
-    /// Who caused the move. Unattributed when no operator call is on the stack, i.e.
-    /// on background threads (`PERIODIC`, `FORCED_RECEIVE`) or without a `SpillScope`.
+    /// Who caused the move. Unattributed when no operator call started it, i.e. on
+    /// background threads (`PERIODIC`, `FORCED_RECEIVE`) or when the initiator gave none.
     ReservationContext trigger;
     /// Who held the moved data, as recorded by the container that stored it.
     ReservationContext owner;
@@ -81,56 +82,74 @@ struct SpillEvent {
     std::uint64_t bytes;  ///< Payload bytes released from `source_type`.
 };
 
+class BufferResource;
+
 /**
- * @brief Attributes the spills performed on this thread while the scope is alive.
+ * @brief Records the spills of one spill request, bound to its reason and trigger.
  *
- * `BufferResource::record_spill()` reads the innermost scope on the calling thread for
- * the `SpillEvent::reason` and `SpillEvent::trigger`. Scopes nest: the innermost one
- * wins and the previous one is restored on destruction. Without an active scope, spills
- * are recorded as `SpillReason::UNKNOWN` with an unattributed trigger.
- *
- * A scope must be destroyed on the thread that created it, in reverse order of
- * creation, which holds for scopes with automatic storage duration.
+ * Whoever starts a spill knows why it happens and who caused it, and the container
+ * that moves the data knows who held it. The initiator creates a recorder, e.g.
+ * `SpillManager::spill()` passes one to every spill function, and the container calls
+ * `record()` with the owner of each move it completes. A recorder is a cheap value,
+ * it does not own the buffer resource, which must outlive it.
  */
-class SpillScope {
+class SpillRecorder {
   public:
     /**
-     * @brief Enter a spill scope on the calling thread.
+     * @brief Create a recorder that records into the session of @p br.
      *
-     * @param reason Why spills inside this scope happen.
+     * @param br The buffer resource whose memory-event recording session receives
+     * the events.
+     * @param reason Why the recorded spills happen.
      * @param trigger Who causes them, or the unattributed context if no operator does.
      */
-    SpillScope(SpillReason reason, ReservationContext trigger = {}) noexcept;
-
-    /// @brief Restore the scope that was active when this one was entered.
-    ~SpillScope() noexcept;
-
-    SpillScope(SpillScope const&) = delete;
-    SpillScope& operator=(SpillScope const&) = delete;
-    SpillScope(SpillScope&&) = delete;
-    SpillScope& operator=(SpillScope&&) = delete;
+    explicit SpillRecorder(
+        BufferResource& br,
+        SpillReason reason = SpillReason::UNKNOWN,
+        ReservationContext trigger = {}
+    ) noexcept
+        : br_{&br}, reason_{reason}, trigger_{trigger} {}
 
     /**
-     * @brief Get the innermost scope on the calling thread.
+     * @brief Record a completed spill of buffered data.
      *
-     * @return The active scope, or nullptr if none is active.
+     * Called once per source memory type released by a successful eviction or
+     * placement. Does nothing if recording is disabled or @p bytes is zero. A full
+     * event vector or a failed append is counted as a dropped spill event and never
+     * affects the spill itself.
+     *
+     * @param owner The context of the container that held the data.
+     * @param source The memory type the data was released from.
+     * @param destination The memory type the data was moved to.
+     * @param bytes The payload bytes released from @p source.
+     * @param start When the move began, i.e. right after the destination reservation
+     * succeeded and before the copy started.
+     * @param end When the move committed. A move that releases several source memory
+     * types records each of them with the same @p start and @p end.
      */
-    [[nodiscard]] static SpillScope const* current() noexcept;
+    void record(
+        ReservationContext owner,
+        MemoryType source,
+        MemoryType destination,
+        std::uint64_t bytes,
+        std::chrono::steady_clock::time_point start,
+        std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now()
+    ) const noexcept;
 
-    /// @return Why spills inside this scope happen.
+    /// @return Why the recorded spills happen.
     [[nodiscard]] constexpr SpillReason reason() const noexcept {
         return reason_;
     }
 
-    /// @return Who causes spills inside this scope.
+    /// @return Who causes the recorded spills.
     [[nodiscard]] constexpr ReservationContext trigger() const noexcept {
         return trigger_;
     }
 
   private:
+    BufferResource* br_;
     SpillReason reason_;
     ReservationContext trigger_;
-    SpillScope const* previous_;
 };
 
 }  // namespace rapidsmpf

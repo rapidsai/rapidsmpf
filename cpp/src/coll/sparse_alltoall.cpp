@@ -90,9 +90,9 @@ SparseAlltoall::SparseAlltoall(
     );
     // SparseAlltoall isn't movable, so the spill function can capture `this`.
     spill_function_id_ = br_->spill_manager().add_spill_function(
-        [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
-            return spill(amount, mem_type);
-        },
+        [this](
+            std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+        ) -> std::size_t { return spill(amount, mem_type, recorder); },
         /* priority = */ 0
     );
     // Register the progress function last, so that nothing can fail after it is
@@ -212,7 +212,9 @@ std::vector<PackedData> SparseAlltoall::extract(Rank src) {
     return result;
 }
 
-std::size_t SparseAlltoall::spill(std::size_t amount, MemoryType mem_type) {
+std::size_t SparseAlltoall::spill(
+    std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+) {
     std::size_t spilled{0};
     // Only spill from the ready (fully received) chunks.
     for (auto& chunks : std::views::values(received_)) {
@@ -225,6 +227,7 @@ std::size_t SparseAlltoall::spill(std::size_t amount, MemoryType mem_type) {
             amount - spilled,
             mem_type,
             preference_lt(mem_type, MEMORY_TYPES),
+            recorder,
             reservation_context_
         );
     }

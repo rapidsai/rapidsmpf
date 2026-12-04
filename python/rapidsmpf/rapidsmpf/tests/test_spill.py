@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     import rmm.mr
     from rmm.pylibrmm.stream import Stream
 
+    from rapidsmpf.memory.buffer_resource import SpillRecorder
+
 
 @pytest.mark.parametrize("num_elements", [0, 1, 10])
 @pytest.mark.parametrize("num_partitions", [1, 2, 10])
@@ -90,9 +92,8 @@ def test_spill_partitions_records_spill_events(
 
     assert batch.dropped_spill_event_count == 0
     (event,) = batch.spill_events
-    # A direct call runs outside any spill scope.
     assert event.reason == SpillReason.UNKNOWN
-    assert not event.trigger.is_attributed
+    assert event.trigger == owner
     assert event.owner == owner
     assert event.source_type == MemoryType.DEVICE
     assert event.destination_type == MemoryType.HOST
@@ -101,32 +102,29 @@ def test_spill_partitions_records_spill_events(
     assert 0 < event.start_ns <= event.end_ns
 
 
-def test_python_spill_function_inherits_caller_scope(
+def test_python_spill_function_receives_recorder(
     device_mr: rmm.mr.CudaMemoryResource,
-    stream: Stream,
 ) -> None:
     br = BufferResource(device_mr, periodic_spill_check=None)
     requester = ReservationContextCreator().create()
-    holder = ReservationContextCreator().create()
-    held = [generate_packed_data(10, 0, stream, br)]
+    recorders: list[SpillRecorder] = []
 
-    def spill(amount: int) -> int:
-        nonlocal held
-        held = spill_partitions(held, br=br, reservation_context=holder)
+    def spill(amount: int, recorder: SpillRecorder) -> int:
+        recorders.append(recorder)
         return amount
 
     br.set_memory_limit(MemoryType.DEVICE, 0)
     fid = br.spill_manager.add_spill_function(spill, 0)
-    br.start_memory_event_recording()
     try:
         br.reserve_device_memory_and_spill(
             1, allow_overbooking=True, reservation_context=requester
         )
+        br.spill_manager.spill(1)
     finally:
         br.spill_manager.remove_spill_function(fid)
-    batch = br.stop_memory_event_recording()
 
-    (event,) = batch.spill_events
-    assert event.reason == SpillReason.DEVICE_RESERVATION
-    assert event.trigger == requester
-    assert event.owner == holder
+    reserve, direct = recorders
+    assert reserve.reason == SpillReason.DEVICE_RESERVATION
+    assert reserve.trigger == requester
+    assert direct.reason == SpillReason.UNKNOWN
+    assert not direct.trigger.is_attributed

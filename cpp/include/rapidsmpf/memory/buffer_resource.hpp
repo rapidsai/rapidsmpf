@@ -432,34 +432,6 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     [[nodiscard]] MemoryEventBatch stop_memory_event_recording();
 
     /**
-     * @brief Record a completed spill of buffered data.
-     *
-     * Called by spilling containers once per source memory type released by a
-     * successful eviction or placement. The `SpillEvent::reason` and
-     * `SpillEvent::trigger` are read from the innermost `SpillScope` on the calling
-     * thread. Does nothing if recording is disabled or @p bytes is zero. A full event
-     * vector or a failed append is counted as a dropped spill event and never affects
-     * the spill itself.
-     *
-     * @param owner The context of the container that held the data.
-     * @param source The memory type the data was released from.
-     * @param destination The memory type the data was moved to.
-     * @param bytes The payload bytes released from @p source.
-     * @param start When the move began, i.e. right after the destination reservation
-     * succeeded and before the copy started.
-     * @param end When the move committed. A move that releases several source memory
-     * types records each of them with the same @p start and @p end.
-     */
-    void record_spill(
-        ReservationContext owner,
-        MemoryType source,
-        MemoryType destination,
-        std::uint64_t bytes,
-        std::chrono::steady_clock::time_point start,
-        std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now()
-    ) noexcept;
-
-    /**
      * @brief Returns the memory available to a new reservation, in bytes.
      *
      * A snapshot of `memory_available(mem_type)` minus the outstanding reservations
@@ -896,6 +868,19 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
         std::int64_t byte_delta,
         std::uint64_t expected_session = 0
     ) noexcept;
+
+    friend class SpillRecorder;
+    void record_spill(
+        SpillReason reason,
+        ReservationContext trigger,
+        ReservationContext owner,
+        MemoryType source,
+        MemoryType destination,
+        std::uint64_t bytes,
+        std::chrono::steady_clock::time_point start,
+        std::chrono::steady_clock::time_point end
+    ) noexcept;
+
     /** @brief Private constructor, use `create()` or `from_options()`. */
     BufferResource(
         cuda::mr::any_resource<cuda::mr::device_accessible> device_mr,

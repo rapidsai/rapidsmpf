@@ -23,25 +23,7 @@ std::int64_t clock_now_ns() {
         .count();
 }
 
-// Defined here rather than inline in the header so that every shared library that
-// links librapidsmpf sees the same thread-local, e.g. a Python spill function called
-// from inside a C++ scope.
-thread_local SpillScope const* current_spill_scope = nullptr;
-
 }  // namespace
-
-SpillScope::SpillScope(SpillReason reason, ReservationContext trigger) noexcept
-    : reason_{reason}, trigger_{trigger}, previous_{current_spill_scope} {
-    current_spill_scope = this;
-}
-
-SpillScope::~SpillScope() noexcept {
-    current_spill_scope = previous_;
-}
-
-SpillScope const* SpillScope::current() noexcept {
-    return current_spill_scope;
-}
 
 std::uint64_t BufferResource::record_reservation_event(
     ReservationContext reservation_context,
@@ -80,7 +62,20 @@ std::uint64_t BufferResource::record_reservation_event(
     return recording_->id;
 }
 
+void SpillRecorder::record(
+    ReservationContext owner,
+    MemoryType source,
+    MemoryType destination,
+    std::uint64_t bytes,
+    std::chrono::steady_clock::time_point start,
+    std::chrono::steady_clock::time_point end
+) const noexcept {
+    br_->record_spill(reason_, trigger_, owner, source, destination, bytes, start, end);
+}
+
 void BufferResource::record_spill(
+    SpillReason reason,
+    ReservationContext trigger,
     ReservationContext owner,
     MemoryType source,
     MemoryType destination,
@@ -91,9 +86,6 @@ void BufferResource::record_spill(
     if (bytes == 0 || !recording_enabled_.load(std::memory_order_acquire)) {
         return;
     }
-    auto const* scope = SpillScope::current();
-    auto const reason = scope != nullptr ? scope->reason() : SpillReason::UNKNOWN;
-    auto const trigger = scope != nullptr ? scope->trigger() : ReservationContext{};
     auto const to_ns = [](std::chrono::steady_clock::time_point t) {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch())
             .count();

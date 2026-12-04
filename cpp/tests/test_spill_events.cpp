@@ -16,6 +16,7 @@
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/spill.hpp>
 #include <rapidsmpf/memory/spill_events.hpp>
+#include <rapidsmpf/memory/spill_manager.hpp>
 
 #include "utils.hpp"
 
@@ -42,7 +43,7 @@ std::shared_ptr<BufferResource> make_resource(
 }
 
 void record(BufferResource& br, ReservationContext owner, std::uint64_t bytes = 8) {
-    br.record_spill(
+    SpillRecorder{br}.record(
         owner,
         MemoryType::DEVICE,
         MemoryType::HOST,
@@ -51,72 +52,98 @@ void record(BufferResource& br, ReservationContext owner, std::uint64_t bytes = 
     );
 }
 
-TEST(SpillEvents, ScopesNestAndRestore) {
-    auto const outer = ReservationContextCreator{}.create();
-    auto const inner = ReservationContextCreator{}.create();
-    EXPECT_EQ(SpillScope::current(), nullptr);
-    {
-        SpillScope const a{SpillReason::DEVICE_RESERVATION, outer};
-        ASSERT_EQ(SpillScope::current(), &a);
-        {
-            SpillScope const b{SpillReason::PERIODIC};
-            ASSERT_EQ(SpillScope::current(), &b);
-            EXPECT_EQ(b.reason(), SpillReason::PERIODIC);
-            EXPECT_FALSE(b.trigger().is_attributed());
-            {
-                SpillScope const c{SpillReason::SHUFFLE_HEADROOM, inner};
-                EXPECT_EQ(SpillScope::current()->trigger(), inner);
-            }
-            EXPECT_EQ(SpillScope::current(), &b);
-        }
-        EXPECT_EQ(SpillScope::current(), &a);
-        EXPECT_EQ(a.trigger(), outer);
-    }
-    EXPECT_EQ(SpillScope::current(), nullptr);
+// A spill function that records one move of `amount` bytes held by `holder`.
+SpillManager::SpillFunction record_as(ReservationContext holder) {
+    return [holder](
+               std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+           ) -> std::size_t {
+        recorder.record(
+            holder, mem_type, MemoryType::HOST, amount, std::chrono::steady_clock::now()
+        );
+        return amount;
+    };
 }
 
-TEST(SpillEvents, ScopesAreThreadLocal) {
-    SpillScope const scope{SpillReason::DEVICE_RESERVATION};
-    SpillScope const* seen = &scope;
-    std::thread([&] { seen = SpillScope::current(); }).join();
-    EXPECT_EQ(seen, nullptr);
-}
-
-TEST(SpillEvents, RecordReadsInnermostScope) {
+TEST(SpillEvents, RecorderStampsReasonAndTrigger) {
     auto br = make_resource();
     auto const owner = ReservationContextCreator{}.create();
     auto const trigger = ReservationContextCreator{}.create();
     br->start_memory_event_recording();
     record(*br, owner);
-    {
-        SpillScope const outer{SpillReason::PERIODIC};
-        SpillScope const scope{SpillReason::DEVICE_RESERVATION, trigger};
-        auto const start = std::chrono::steady_clock::now();
-        br->record_spill(owner, MemoryType::HOST, MemoryType::DISK, 16, start);
-    }
+    SpillRecorder const recorder{*br, SpillReason::DEVICE_RESERVATION, trigger};
+    EXPECT_EQ(recorder.reason(), SpillReason::DEVICE_RESERVATION);
+    EXPECT_EQ(recorder.trigger(), trigger);
+    auto const start = std::chrono::steady_clock::now();
+    recorder.record(owner, MemoryType::HOST, MemoryType::DISK, 16, start);
     auto batch = br->stop_memory_event_recording();
     EXPECT_TRUE(batch.reservation_events.empty());
     ASSERT_EQ(batch.spill_events.size(), 2);
     EXPECT_EQ(batch.dropped_spill_event_count, 0);
 
-    auto const& unscoped = batch.spill_events[0];
-    EXPECT_EQ(unscoped.reason, SpillReason::UNKNOWN);
-    EXPECT_FALSE(unscoped.trigger.is_attributed());
-    EXPECT_EQ(unscoped.owner, owner);
-    EXPECT_EQ(unscoped.source_type, MemoryType::DEVICE);
-    EXPECT_EQ(unscoped.destination_type, MemoryType::HOST);
-    EXPECT_EQ(unscoped.bytes, 8);
+    auto const& unattributed = batch.spill_events[0];
+    EXPECT_EQ(unattributed.reason, SpillReason::UNKNOWN);
+    EXPECT_FALSE(unattributed.trigger.is_attributed());
+    EXPECT_EQ(unattributed.owner, owner);
+    EXPECT_EQ(unattributed.source_type, MemoryType::DEVICE);
+    EXPECT_EQ(unattributed.destination_type, MemoryType::HOST);
+    EXPECT_EQ(unattributed.bytes, 8);
 
-    auto const& scoped = batch.spill_events[1];
-    EXPECT_EQ(scoped.reason, SpillReason::DEVICE_RESERVATION);
-    EXPECT_EQ(scoped.trigger, trigger);
-    EXPECT_EQ(scoped.owner, owner);
-    EXPECT_EQ(scoped.source_type, MemoryType::HOST);
-    EXPECT_EQ(scoped.destination_type, MemoryType::DISK);
-    EXPECT_EQ(scoped.bytes, 16);
+    auto const& attributed = batch.spill_events[1];
+    EXPECT_EQ(attributed.reason, SpillReason::DEVICE_RESERVATION);
+    EXPECT_EQ(attributed.trigger, trigger);
+    EXPECT_EQ(attributed.owner, owner);
+    EXPECT_EQ(attributed.source_type, MemoryType::HOST);
+    EXPECT_EQ(attributed.destination_type, MemoryType::DISK);
+    EXPECT_EQ(attributed.bytes, 16);
     for (auto const& event : batch.spill_events) {
         EXPECT_GT(event.start_ns, 0);
         EXPECT_LE(event.start_ns, event.end_ns);
+    }
+}
+
+TEST(SpillEvents, RecorderWorksFromAnyThread) {
+    auto br = make_resource();
+    auto const trigger = ReservationContextCreator{}.create();
+    br->start_memory_event_recording();
+    SpillRecorder const recorder{*br, SpillReason::SHUFFLE_HEADROOM, trigger};
+    std::thread([&] {
+        recorder.record(
+            {}, MemoryType::DEVICE, MemoryType::HOST, 8, std::chrono::steady_clock::now()
+        );
+    }).join();
+    auto batch = br->stop_memory_event_recording();
+    ASSERT_EQ(batch.spill_events.size(), 1);
+    EXPECT_EQ(batch.spill_events[0].reason, SpillReason::SHUFFLE_HEADROOM);
+    EXPECT_EQ(batch.spill_events[0].trigger, trigger);
+}
+
+TEST(SpillEvents, SpillManagerPassesCause) {
+    auto br = make_resource();
+    auto const trigger = ReservationContextCreator{}.create();
+    auto const holder = ReservationContextCreator{}.create();
+    auto const fid = br->spill_manager().add_spill_function(record_as(holder), 0);
+    br->start_memory_event_recording();
+    EXPECT_EQ(
+        br->spill_manager().spill(
+            10, MemoryType::DEVICE, SpillReason::SHUFFLE_HEADROOM, trigger
+        ),
+        10
+    );
+    br->set_memory_limit(MemoryType::DEVICE, -1);
+    std::ignore = br->spill_manager().spill_to_make_headroom(
+        0, MemoryType::DEVICE, SpillReason::SHUFFLE_PLACEMENT, holder
+    );
+    br->set_memory_limit(MemoryType::DEVICE, 1024);
+    auto batch = br->stop_memory_event_recording();
+    br->spill_manager().remove_spill_function(fid);
+
+    ASSERT_EQ(batch.spill_events.size(), 2);
+    EXPECT_EQ(batch.spill_events[0].reason, SpillReason::SHUFFLE_HEADROOM);
+    EXPECT_EQ(batch.spill_events[0].trigger, trigger);
+    EXPECT_EQ(batch.spill_events[1].reason, SpillReason::SHUFFLE_PLACEMENT);
+    EXPECT_EQ(batch.spill_events[1].trigger, holder);
+    for (auto const& event : batch.spill_events) {
+        EXPECT_EQ(event.owner, holder);
     }
 }
 
@@ -125,7 +152,7 @@ TEST(SpillEvents, TimestampsShareReservationAnchors) {
     br->start_memory_event_recording();
     auto reservation = br->reserve_or_fail(10, MemoryType::DEVICE);
     auto const start = std::chrono::steady_clock::now();
-    br->record_spill({}, MemoryType::DEVICE, MemoryType::HOST, 10, start);
+    SpillRecorder{*br}.record({}, MemoryType::DEVICE, MemoryType::HOST, 10, start);
     reservation.clear();
     auto batch = br->stop_memory_event_recording();
     ASSERT_EQ(batch.reservation_events.size(), 2);
@@ -172,19 +199,7 @@ TEST(SpillEvents, DeviceReservationAttributesTrigger) {
     auto br = make_resource();
     auto const requester = ReservationContextCreator{}.create();
     auto const holder = ReservationContextCreator{}.create();
-    auto const fid = br->spill_manager().add_spill_function(
-        [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
-            br->record_spill(
-                holder,
-                mem_type,
-                MemoryType::HOST,
-                amount,
-                std::chrono::steady_clock::now()
-            );
-            return amount;
-        },
-        0
-    );
+    auto const fid = br->spill_manager().add_spill_function(record_as(holder), 0);
     br->start_memory_event_recording();
     auto reservation =
         br->reserve_device_memory_and_spill(4096, AllowOverbooking::YES, requester);
@@ -195,25 +210,12 @@ TEST(SpillEvents, DeviceReservationAttributesTrigger) {
     EXPECT_EQ(batch.spill_events[0].reason, SpillReason::DEVICE_RESERVATION);
     EXPECT_EQ(batch.spill_events[0].trigger, requester);
     EXPECT_EQ(batch.spill_events[0].owner, holder);
-    EXPECT_EQ(SpillScope::current(), nullptr);
 }
 
 TEST(SpillEvents, DirectSpillIsUnknown) {
     auto br = make_resource();
     auto const holder = ReservationContextCreator{}.create();
-    auto const fid = br->spill_manager().add_spill_function(
-        [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
-            br->record_spill(
-                holder,
-                mem_type,
-                MemoryType::HOST,
-                amount,
-                std::chrono::steady_clock::now()
-            );
-            return amount;
-        },
-        0
-    );
+    auto const fid = br->spill_manager().add_spill_function(record_as(holder), 0);
     br->start_memory_event_recording();
     EXPECT_EQ(br->spill_manager().spill(10, MemoryType::DEVICE), 10);
     auto batch = br->stop_memory_event_recording();
@@ -232,11 +234,13 @@ TEST(SpillEvents, PeriodicSpillHasNoTrigger) {
     br->start_memory_event_recording();
     br->set_memory_limit(MemoryType::DEVICE, -1);
     auto const fid = br->spill_manager().add_spill_function(
-        [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
+        [&](std::size_t amount,
+            MemoryType mem_type,
+            SpillRecorder const& recorder) -> std::size_t {
             if (mem_type != MemoryType::DEVICE || spilled.exchange(true)) {
                 return 0;
             }
-            br->record_spill(
+            recorder.record(
                 holder,
                 mem_type,
                 MemoryType::HOST,
@@ -271,10 +275,7 @@ TEST(SpillEvents, SpillPartitionsRecordsOwner) {
     auto const device_bytes = partitions[0].data->size;
 
     br->start_memory_event_recording();
-    {
-        SpillScope const scope{SpillReason::DEVICE_RESERVATION, owner};
-        partitions = spill_partitions(std::move(partitions), br.get(), owner);
-    }
+    partitions = spill_partitions(std::move(partitions), br.get(), owner);
     // Unspilling promotes data back to the device, which is not a spill.
     partitions =
         unspill_partitions(std::move(partitions), br.get(), AllowOverbooking::YES, owner);
@@ -282,7 +283,7 @@ TEST(SpillEvents, SpillPartitionsRecordsOwner) {
 
     ASSERT_EQ(batch.spill_events.size(), 1);
     auto const& event = batch.spill_events[0];
-    EXPECT_EQ(event.reason, SpillReason::DEVICE_RESERVATION);
+    EXPECT_EQ(event.reason, SpillReason::UNKNOWN);
     EXPECT_EQ(event.trigger, owner);
     EXPECT_EQ(event.owner, owner);
     EXPECT_EQ(event.source_type, MemoryType::DEVICE);

@@ -269,9 +269,9 @@ Shuffler::Shuffler(
     // Register a spill function that spill buffers in this shuffler.
     // Note, the spill function can use `this` because a Shuffler isn't movable.
     spill_function_id_ = br_->spill_manager().add_spill_function(
-        [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
-            return spill(amount, mem_type);
-        },
+        [this](
+            std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+        ) -> std::size_t { return spill(amount, mem_type, recorder); },
         /* priority = */ 0
     );
 
@@ -419,21 +419,21 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
             // Spill the new chunk before inserting. This is opportunistic: if no target
             // has room or the move fails, insert the intact chunk on the device.
             if (reservation) {
-                SpillScope const scope{
-                    SpillReason::SHUFFLE_PLACEMENT, reservation_context_
-                };
                 auto data = chunk.release_data_buffer();
                 auto const nbytes = data->size;
                 auto const start = std::chrono::steady_clock::now();
                 try {
                     data = br_->move(std::move(data), *reservation);
-                    br_->record_spill(
-                        reservation_context_,
-                        MemoryType::DEVICE,
-                        reservation->mem_type(),
-                        nbytes,
-                        start
-                    );
+                    SpillRecorder{
+                        *br_, SpillReason::SHUFFLE_PLACEMENT, reservation_context_
+                    }
+                        .record(
+                            reservation_context_,
+                            MemoryType::DEVICE,
+                            reservation->mem_type(),
+                            nbytes,
+                            start
+                        );
                 } catch (...) {
                     try {
                         comm_->logger()->warn(
@@ -459,8 +459,9 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
     // inserted at this point, so this is best effort: propagating an error would make a
     // caller retry and insert them twice.
     try {
-        SpillScope const scope{SpillReason::SHUFFLE_HEADROOM, reservation_context_};
-        std::ignore = br_->spill_manager().spill_to_make_headroom(0);
+        std::ignore = br_->spill_manager().spill_to_make_headroom(
+            0, MemoryType::DEVICE, SpillReason::SHUFFLE_HEADROOM, reservation_context_
+        );
     } catch (...) {
         try {
             comm_->logger()->warn(
@@ -555,9 +556,11 @@ void Shuffler::wait(std::optional<std::chrono::milliseconds> timeout) {
     }
 }
 
-std::size_t Shuffler::spill(std::size_t amount, MemoryType mem_type) {
+std::size_t Shuffler::spill(
+    std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
-    return received_.spill(br_, amount, mem_type, reservation_context_);
+    return received_.spill(br_, amount, mem_type, recorder, reservation_context_);
 }
 
 detail::ChunkID Shuffler::get_new_cid() {

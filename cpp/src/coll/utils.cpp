@@ -224,6 +224,7 @@ std::size_t PostBox::spill(
     std::size_t amount,
     MemoryType mem_type,
     std::span<MemoryType const> spill_target_types,
+    SpillRecorder const& recorder,
     ReservationContext reservation_context
 ) {
     if (spill_target_types.empty() || amount == 0) {
@@ -256,7 +257,7 @@ std::size_t PostBox::spill(
             throw;
         }
         chunk->attach_data_buffer(std::move(data));
-        br->record_spill(
+        recorder.record(
             reservation_context,
             mem_type,
             reservation->mem_type(),

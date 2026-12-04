@@ -456,7 +456,10 @@ TEST_F(StreamingChannel, ShutdownAfterFailedSpillLeavesNoMessage) {
             )
         );
         auto const mid = sm->get_content_descriptions().begin()->first;
-        EXPECT_THROW(std::ignore = sm->spill(mid, br.get()), std::runtime_error);
+        EXPECT_THROW(
+            std::ignore = sm->spill(mid, br.get(), rapidsmpf::SpillRecorder{*br}),
+            std::runtime_error
+        );
         coro::sync_wait(ch->shutdown());
     }
     EXPECT_THAT(sm->get_content_descriptions(), ::testing::IsEmpty());

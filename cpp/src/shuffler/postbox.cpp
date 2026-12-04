@@ -99,6 +99,7 @@ std::size_t ReceivedChunks::spill(
     BufferResource* br,
     std::size_t amount,
     MemoryType mem_type,
+    SpillRecorder const& recorder,
     ReservationContext reservation_context
 ) {
     RAPIDSMPF_NVTX_FUNC_RANGE(amount);
@@ -131,7 +132,7 @@ std::size_t ReceivedChunks::spill(
                 throw;
             }
             chunk.set_data_buffer(std::move(data));
-            br->record_spill(
+            recorder.record(
                 reservation_context, mem_type, reservation->mem_type(), size, start
             );
             data_sizes_[mem_type] -= size;

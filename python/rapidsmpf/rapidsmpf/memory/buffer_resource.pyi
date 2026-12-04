@@ -80,6 +80,17 @@ class SpillEvent:
     @property
     def bytes(self) -> int: ...
 
+class SpillRecorder:
+    def __init__(
+        self,
+        reason: SpillReason = ...,
+        trigger: ReservationContext | None = None,
+    ) -> None: ...
+    @property
+    def reason(self) -> SpillReason: ...
+    @property
+    def trigger(self) -> ReservationContext: ...
+
 class MemoryEventBatch:
     def __init__(
         self,

@@ -82,7 +82,7 @@ Message SpillableMessages::copy(MessageId mid, MemoryReservation& reservation) {
 }
 
 std::size_t SpillableMessages::spill(
-    MessageId mid, BufferResource* br, MemoryType mem_type
+    MessageId mid, BufferResource* br, SpillRecorder const& recorder, MemoryType mem_type
 ) const {
     // Find item, if it exist.
     std::unique_lock global_lock(global_mutex_);
@@ -148,7 +148,7 @@ std::size_t SpillableMessages::spill(
         if (source != res->mem_type()
             && old_cd.content_size(source) > new_cd.content_size(source))
         {
-            br->record_spill(
+            recorder.record(
                 item->reservation_context,
                 source,
                 res->mem_type(),
@@ -171,7 +171,10 @@ std::size_t SpillableMessages::spill(
 }
 
 std::size_t SpillableMessages::try_spill(
-    BufferResource* br, std::size_t amount, MemoryType mem_type
+    BufferResource* br,
+    std::size_t amount,
+    MemoryType mem_type,
+    SpillRecorder const& recorder
 ) const {
     // Recall that std::map is sorted by key, so iteration follows the order in which
     // messages were inserted.
@@ -185,7 +188,7 @@ std::size_t SpillableMessages::try_spill(
                 break;
             }
             if (cd.spillable() && cd.content_size(mem_type) > 0) {
-                total_spilled += spill(id, br, mem_type);
+                total_spilled += spill(id, br, recorder, mem_type);
             }
         }
         return total_spilled;

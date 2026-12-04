@@ -306,8 +306,9 @@ MemoryReservation BufferResource::reserve_device_memory_and_spill(
         // With a headroom of zero, `deficit` is the overbooking still outstanding
         // once the spill lock is held. All of it is spilled, but this call is judged
         // only on its own share.
-        SpillScope const scope{SpillReason::DEVICE_RESERVATION, reservation_context};
-        auto const [deficit, spilled] = spill_manager_.spill_to_make_headroom();
+        auto const [deficit, spilled] = spill_manager_.spill_to_make_headroom(
+            0, MemoryType::DEVICE, SpillReason::DEVICE_RESERVATION, reservation_context
+        );
         RAPIDSMPF_EXPECTS(
             allow_overbooking == AllowOverbooking::YES
                 || spilled >= std::min(own_overbooking, deficit),

@@ -104,9 +104,9 @@ TEST_F(StreamingSpillableMessages, InsertSpillExtract) {
         msgs.get_content_descriptions().at(mid1).content_size(MemoryType::DEVICE),
         sizeof(int)
     );
-    EXPECT_EQ(msgs.spill(mid1, br.get()), sizeof(int));
-    EXPECT_EQ(msgs.spill(mid1, br.get()), 0);
-    EXPECT_EQ(msgs.spill(123, br.get()), 0);
+    EXPECT_EQ(msgs.spill(mid1, br.get(), SpillRecorder{*br}), sizeof(int));
+    EXPECT_EQ(msgs.spill(mid1, br.get(), SpillRecorder{*br}), 0);
+    EXPECT_EQ(msgs.spill(123, br.get(), SpillRecorder{*br}), 0);
 
     auto mid2 = msgs.insert(
         create_int_msg(2, 3, MemoryType::DEVICE, ContentDescription::Spillable::NO)
@@ -116,7 +116,7 @@ TEST_F(StreamingSpillableMessages, InsertSpillExtract) {
         msgs.get_content_descriptions().at(mid2).content_size(MemoryType::DEVICE),
         sizeof(int)
     );
-    EXPECT_EQ(msgs.spill(mid2, br.get()), 0);
+    EXPECT_EQ(msgs.spill(mid2, br.get(), SpillRecorder{*br}), 0);
 
     auto msg = msgs.extract(mid1);
     EXPECT_EQ(msg.sequence_number(), 1);
@@ -140,7 +140,7 @@ TEST_F(StreamingSpillableMessages, SpillUsesMessageReservationContext) {
     );
 
     br->start_memory_event_recording();
-    EXPECT_EQ(msgs.spill(mid, br.get()), sizeof(int));
+    EXPECT_EQ(msgs.spill(mid, br.get(), SpillRecorder{*br}), sizeof(int));
     auto batch = br->stop_memory_event_recording();
 
     ASSERT_FALSE(batch.reservation_events.empty());
@@ -166,12 +166,10 @@ TEST_F(StreamingSpillableMessages, SpillRecordsOwnerAndTrigger) {
     );
 
     br->start_memory_event_recording();
-    {
-        SpillScope const scope{SpillReason::DEVICE_RESERVATION, trigger};
-        EXPECT_EQ(msgs.spill(mid, br.get()), sizeof(int));
-        EXPECT_EQ(msgs.spill(mid, br.get()), 0);
-        EXPECT_EQ(msgs.spill(unspillable, br.get()), 0);
-    }
+    SpillRecorder const recorder{*br, SpillReason::DEVICE_RESERVATION, trigger};
+    EXPECT_EQ(msgs.spill(mid, br.get(), recorder), sizeof(int));
+    EXPECT_EQ(msgs.spill(mid, br.get(), recorder), 0);
+    EXPECT_EQ(msgs.spill(unspillable, br.get(), recorder), 0);
     // Copies don't evict anything.
     auto res = br->reserve_or_fail(sizeof(int), MemoryType::HOST);
     std::ignore = msgs.copy(mid, res);
@@ -221,7 +219,7 @@ TEST_F(StreamingSpillableMessages, SpillRecordsOneEventPerSourceType) {
     );
 
     br->start_memory_event_recording();
-    EXPECT_EQ(msgs.spill(mid, br.get(), MemoryType::PINNED_HOST), 8);
+    EXPECT_EQ(msgs.spill(mid, br.get(), SpillRecorder{*br}, MemoryType::PINNED_HOST), 8);
     auto batch = br->stop_memory_event_recording();
 
     ASSERT_EQ(batch.spill_events.size(), 2);
@@ -249,7 +247,9 @@ TEST_F(StreamingSpillableMessages, ChannelSendAttributesHeldMessages) {
             sender
         ))
     );
-    EXPECT_EQ(sm->try_spill(br.get(), 1, MemoryType::DEVICE), sizeof(int));
+    EXPECT_EQ(
+        sm->try_spill(br.get(), 1, MemoryType::DEVICE, SpillRecorder{*br}), sizeof(int)
+    );
     coro::sync_wait(ch->shutdown());
     auto batch = br->stop_memory_event_recording();
 
@@ -267,13 +267,13 @@ TEST_F(StreamingSpillableMessages, SpillWithoutReservation) {
     );
 
     br->set_memory_limit(MemoryType::HOST, 0);
-    EXPECT_EQ(msgs.spill(mid, br.get()), 0);
+    EXPECT_EQ(msgs.spill(mid, br.get(), SpillRecorder{*br}), 0);
     EXPECT_EQ(
         msgs.get_content_description(mid).content_size(MemoryType::DEVICE), sizeof(int)
     );
 
     br->set_memory_limit(MemoryType::HOST, sizeof(int));
-    EXPECT_EQ(msgs.spill(mid, br.get()), sizeof(int));
+    EXPECT_EQ(msgs.spill(mid, br.get(), SpillRecorder{*br}), sizeof(int));
     EXPECT_EQ(msgs.extract(mid).get<int>(), 42);
 }
 
@@ -290,7 +290,7 @@ TEST_F(StreamingSpillableMessages, DiskSpill) {
             generate_packed_data(n_elements, 0, stream, *disk_br)
         )
     ));
-    EXPECT_EQ(msgs.spill(mid, disk_br.get()), size);
+    EXPECT_EQ(msgs.spill(mid, disk_br.get(), SpillRecorder{*disk_br}), size);
     EXPECT_EQ(msgs.get_content_description(mid).content_size(MemoryType::DISK), size);
 
     // Extraction returns the message in its current (disk) memory tier.
@@ -314,11 +314,15 @@ TEST_F(StreamingSpillableMessages, SpillFromHostToDisk) {
     ));
 
     // Nothing on the device.
-    EXPECT_EQ(msgs.spill(mid, disk_br.get()), 0);
-    EXPECT_EQ(msgs.spill(mid, disk_br.get(), MemoryType::HOST), size);
+    EXPECT_EQ(msgs.spill(mid, disk_br.get(), SpillRecorder{*disk_br}), 0);
+    EXPECT_EQ(
+        msgs.spill(mid, disk_br.get(), SpillRecorder{*disk_br}, MemoryType::HOST), size
+    );
     EXPECT_EQ(msgs.get_content_description(mid).content_size(MemoryType::DISK), size);
     // DISK has no spill target.
-    EXPECT_EQ(msgs.spill(mid, disk_br.get(), MemoryType::DISK), 0);
+    EXPECT_EQ(
+        msgs.spill(mid, disk_br.get(), SpillRecorder{*disk_br}, MemoryType::DISK), 0
+    );
 
     auto spilled = msgs.extract(mid).release<PackedData>();
     EXPECT_EQ(spilled.data->mem_type(), MemoryType::DISK);
@@ -338,7 +342,9 @@ TEST_F(StreamingSpillableMessages, SpillToFullTargetIsPartial) {
         )
     ));
     std::size_t spilled{1};
-    EXPECT_NO_THROW(spilled = msgs.spill(mid, no_room_br.get()));
+    EXPECT_NO_THROW(
+        spilled = msgs.spill(mid, no_room_br.get(), SpillRecorder{*no_room_br})
+    );
     EXPECT_EQ(spilled, 0);
 }
 
@@ -375,7 +381,7 @@ TEST_F(StreamingSpillableMessages, MultiThreadedRandomInsertSpillExtract) {
             std::mt19937 rng{static_cast<std::mt19937::result_type>(0xD00 + i)};
             std::uniform_int_distribution<MID> dist(0, total_msgs * num_spillers);
             for (int j = 0; j < total_msgs; ++j) {
-                std::ignore = msgs.spill(dist(rng), br.get());
+                std::ignore = msgs.spill(dist(rng), br.get(), SpillRecorder{*br});
             }
         });
     }
@@ -557,7 +563,7 @@ TEST_F(StreamingSpillableMessages, SpillMovesRatherThanCopies) {
 
     SpillableMessages msgs;
     auto mid = msgs.insert(Message{1, std::make_unique<int>(2), cd, callbacks});
-    EXPECT_EQ(msgs.spill(mid, br.get()), sizeof(int));
+    EXPECT_EQ(msgs.spill(mid, br.get(), SpillRecorder{*br}), sizeof(int));
     EXPECT_EQ(moves, 1);
     EXPECT_EQ(copies, 0);
     EXPECT_EQ(msgs.extract(mid).get<int>(), 2);
@@ -584,7 +590,7 @@ TEST_F(StreamingSpillableMessages, SpillingPackedDataIsTracked) {
 
     SpillableMessages msgs;
     auto mid = msgs.insert(to_message(0, std::move(packed)));
-    EXPECT_EQ(msgs.spill(mid, tracked_br.get()), size);
+    EXPECT_EQ(msgs.spill(mid, tracked_br.get(), SpillRecorder{*tracked_br}), size);
     EXPECT_FALSE(stats->has_stat("buffer-spilled-time"));  // Still away.
 
     auto spilled = msgs.extract(mid).release<PackedData>();
@@ -612,7 +618,7 @@ TEST_F(StreamingSpillableMessages, FailedSpillIsReportedByExtract) {
     SpillableMessages msgs;
     auto mid = msgs.insert(to_message(0, std::move(packed)));
     try {
-        std::ignore = msgs.spill(mid, capped_br.get());
+        std::ignore = msgs.spill(mid, capped_br.get(), SpillRecorder{*capped_br});
         GTEST_SKIP() << "the capped pinned pool served " << size << " bytes";
     } catch (cuda::cuda_error const&) {
     }
@@ -620,7 +626,7 @@ TEST_F(StreamingSpillableMessages, FailedSpillIsReportedByExtract) {
     // `Message::move()` lost the payload. The message is not spilled again, and
     // extracting it reports the failure instead of returning an empty message.
     EXPECT_EQ(msgs.get_content_description(mid).content_size(MemoryType::DEVICE), 0);
-    EXPECT_EQ(msgs.spill(mid, capped_br.get()), 0);
+    EXPECT_EQ(msgs.spill(mid, capped_br.get(), SpillRecorder{*capped_br}), 0);
     EXPECT_THROW(std::ignore = msgs.extract(mid), std::runtime_error);
     EXPECT_THROW(std::ignore = msgs.extract(mid), std::out_of_range);  // Removed.
 }
@@ -640,7 +646,9 @@ TEST_F(StreamingSpillableMessages, DiscardAfterFailedSpill) {
             }}
         }
     );
-    EXPECT_THROW(std::ignore = msgs.spill(mid, br.get()), std::runtime_error);
+    EXPECT_THROW(
+        std::ignore = msgs.spill(mid, br.get(), SpillRecorder{*br}), std::runtime_error
+    );
     EXPECT_NO_THROW(msgs.discard(mid));
     EXPECT_TRUE(msgs.get_content_descriptions().empty());
     EXPECT_NO_THROW(msgs.discard(mid));
@@ -654,7 +662,9 @@ TEST_F(StreamingSpillableMessages, SpillThatFailsBeforeMovingKeepsTheMessage) {
     };
     SpillableMessages msgs;
     auto mid = msgs.insert(Message{0, std::make_unique<int>(42), cd, {}});
-    EXPECT_THROW(std::ignore = msgs.spill(mid, br.get()), std::invalid_argument);
+    EXPECT_THROW(
+        std::ignore = msgs.spill(mid, br.get(), SpillRecorder{*br}), std::invalid_argument
+    );
     EXPECT_EQ(msgs.extract(mid).get<int>(), 42);
 }
 
@@ -689,7 +699,10 @@ TEST_P(StreamingSpillableMessagesWithSpillOrder, Spill) {
     }
 
     // Spilling one message's worth must stop after a single message.
-    EXPECT_EQ(msgs.try_spill(br.get(), sizeof(int), MemoryType::DEVICE), sizeof(int));
+    EXPECT_EQ(
+        msgs.try_spill(br.get(), sizeof(int), MemoryType::DEVICE, SpillRecorder{*br}),
+        sizeof(int)
+    );
 
     auto const cds = msgs.get_content_descriptions();
     bool const earliest = order == SpillableMessages::SpillOrder::EARLIEST_FIRST;
@@ -702,7 +715,9 @@ TEST_P(StreamingSpillableMessagesWithSpillOrder, Spill) {
 
     // Spilling more than what remains spills everything else.
     EXPECT_EQ(
-        msgs.try_spill(br.get(), 100 * sizeof(int), MemoryType::DEVICE),
+        msgs.try_spill(
+            br.get(), 100 * sizeof(int), MemoryType::DEVICE, SpillRecorder{*br}
+        ),
         (num_msgs - 1) * sizeof(int)
     );
 }

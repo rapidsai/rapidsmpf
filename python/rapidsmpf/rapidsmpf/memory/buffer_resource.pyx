@@ -217,8 +217,8 @@ cdef class SpillEvent:
     reason
         Why the move happened.
     trigger
-        Who caused the move. Unattributed on background threads and without a
-        spill scope.
+        Who caused the move. Unattributed on background threads and when the
+        initiator of the spill gave none.
     owner
         Who held the moved data.
     source_type
@@ -287,6 +287,36 @@ cdef class SpillEvent:
             f"source_type={self.source_type!r}, "
             f"destination_type={self.destination_type!r}, bytes={self.bytes})"
         )
+
+
+cdef class SpillRecorder:
+    """
+    The reason and trigger of a spill request, given to spill functions.
+
+    A spill function passes its recorder to the containers it spills from, e.g.
+    ``SpillableMessages.spill()``, which record each completed move with it.
+
+    Parameters
+    ----------
+    reason
+        Why the recorded spills happen.
+    trigger
+        Who causes them, or ``None`` if no operator does.
+    """
+
+    def __init__(self, SpillReason reason=SpillReason.UNKNOWN, trigger=None):
+        self._reason = reason
+        self.trigger = (
+            ReservationContext.from_cpp(unwrap_reservation_context(trigger))
+        )
+
+    @property
+    def reason(self):
+        """Why the recorded spills happen."""
+        return self._reason
+
+    def __repr__(self):
+        return f"SpillRecorder(reason={self.reason!r}, trigger={self.trigger})"
 
 
 cdef class MemoryEventBatch:

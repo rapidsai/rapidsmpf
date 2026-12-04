@@ -30,12 +30,13 @@ std::vector<PackedData> spill_partitions(
     auto reservation = br->reserve_or_fail(
         device_size, preference_lt(MemoryType::DEVICE, MEMORY_TYPES), reservation_context
     );
+    SpillRecorder const recorder{*br, SpillReason::UNKNOWN, reservation_context};
     for (auto& [_, data] : partitions) {
         if (data->mem_type() == MemoryType::DEVICE) {
             auto const nbytes = data->size;
             auto const start = std::chrono::steady_clock::now();
             data = br->move(std::move(data), reservation);
-            br->record_spill(
+            recorder.record(
                 reservation_context,
                 MemoryType::DEVICE,
                 reservation.mem_type(),

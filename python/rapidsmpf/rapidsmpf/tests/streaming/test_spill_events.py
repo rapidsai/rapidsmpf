@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from rapidsmpf.memory.buffer import MemoryType
-from rapidsmpf.memory.buffer_resource import SpillReason
+from rapidsmpf.memory.buffer_resource import BufferResource, SpillReason
 from rapidsmpf.memory.reservation_events import ReservationContextCreator
 from rapidsmpf.streaming.chunks.packed_data import PackedDataChunk
 from rapidsmpf.streaming.coll.sparse_alltoall import SparseAlltoall
@@ -18,8 +18,10 @@ from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
 from rapidsmpf.testing import generate_packed_data, validate_packed_data
 
 if TYPE_CHECKING:
+    import rmm.mr
+
     from rapidsmpf.communicator.communicator import Communicator
-    from rapidsmpf.memory.buffer_resource import MemoryEventBatch
+    from rapidsmpf.memory.buffer_resource import MemoryEventBatch, SpillRecorder
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
 
@@ -62,6 +64,39 @@ def test_spillable_messages_insert_records_owner(context: Context) -> None:
             break
     else:
         pytest.fail("the spill reservation is not attributed to the owner")
+
+
+def test_spill_function_forwards_recorder(
+    device_mr: rmm.mr.CudaMemoryResource,
+) -> None:
+    br = BufferResource(device_mr, periodic_spill_check=None)
+    requester = ReservationContextCreator().create()
+    holder = ReservationContextCreator().create()
+    messages = SpillableMessages(br)
+    stream = br.stream_pool.get_stream()
+    chunk = PackedDataChunk.from_packed_data(
+        generate_packed_data(10, 0, stream, br), br=br
+    )
+    mid = messages.insert(Message(0, chunk), reservation_context=holder)
+
+    def spill(amount: int, recorder: SpillRecorder) -> int:
+        return messages.spill(mid=mid, br=br, recorder=recorder)
+
+    br.set_memory_limit(MemoryType.DEVICE, 0)
+    fid = br.spill_manager.add_spill_function(spill, 0)
+    br.start_memory_event_recording()
+    try:
+        br.reserve_device_memory_and_spill(
+            1, allow_overbooking=True, reservation_context=requester
+        )
+    finally:
+        br.spill_manager.remove_spill_function(fid)
+    batch = br.stop_memory_event_recording()
+
+    (event,) = batch.spill_events
+    assert event.reason == SpillReason.DEVICE_RESERVATION
+    assert event.trigger == requester
+    assert event.owner == holder
 
 
 def test_channel_send_records_owner(context: Context) -> None:

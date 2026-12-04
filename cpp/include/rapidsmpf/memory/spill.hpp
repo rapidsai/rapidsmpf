@@ -25,7 +25,9 @@ namespace rapidsmpf {
  *
  * @param partitions The partitions to spill.
  * @param br Buffer resource used to reserve host memory and perform the move.
- * @param reservation_context Opaque telemetry attribution token for the spill.
+ * @param reservation_context Opaque telemetry attribution token for the spill. The
+ * spills are recorded with `SpillReason::UNKNOWN`, and with this context as both
+ * their trigger and their owner.
  *
  * @return A vector of `PackedData`, where each buffer resides in host memory.
  *
