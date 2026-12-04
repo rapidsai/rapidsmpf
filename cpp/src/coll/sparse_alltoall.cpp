@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <rapidsmpf/coll/sparse_alltoall.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/factory.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
 #include <rapidsmpf/detail/progress_error.hpp>
 #include <rapidsmpf/error.hpp>
@@ -74,7 +75,7 @@ SparseAlltoall::SparseAlltoall(
     // The peers are the union of the sources and the destinations.
     std::set<Rank> peers{srcs_.begin(), srcs_.end()};
     peers.insert(dsts_.begin(), dsts_.end());
-    exchange_ = std::make_unique<communicator::TagMetadataPayloadExchange>(
+    exchange_ = communicator::make_metadata_payload_exchange(
         comm_,
         op_id,
         std::vector<Rank>(peers.begin(), peers.end()),

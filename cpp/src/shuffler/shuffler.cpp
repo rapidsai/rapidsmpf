@@ -17,6 +17,7 @@
 
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/factory.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
 #include <rapidsmpf/detail/progress_error.hpp>
 #include <rapidsmpf/error.hpp>
@@ -242,7 +243,7 @@ Shuffler::Shuffler(
           RAPIDSMPF_EXPECTS(comm != nullptr, "the communicator pointer cannot be NULL");
           return std::move(comm);
       }()},
-      mpe_{std::make_unique<communicator::TagMetadataPayloadExchange>(
+      mpe_{communicator::make_metadata_payload_exchange(
           comm_,
           op_id,
           all_remote_ranks(*comm_),
