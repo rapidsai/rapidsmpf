@@ -654,9 +654,9 @@ std::optional<SpillManager::HeadroomResult> wait_for_device_round(
     }
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
     while (true) {
-        auto const handled = manager.handled_headroom_requests(MemoryType::DEVICE);
-        if (handled.round >= *round) {
-            return handled.result;
+        auto const requests = manager.headroom_requests(MemoryType::DEVICE);
+        if (requests.rounds_handled >= *round) {
+            return requests.last_result;
         }
         if (std::chrono::steady_clock::now() > deadline) {
             return std::nullopt;
@@ -740,7 +740,11 @@ TEST(SpillManager, RequestHeadroomTakesTheLargestTarget) {
     EXPECT_EQ(manager.request_headroom(10_KiB, MemoryType::DEVICE), second);
     ASSERT_TRUE(second.has_value());
     EXPECT_EQ(*second, *first + 1);
-    EXPECT_LT(manager.handled_headroom_requests(MemoryType::DEVICE).round, *first);
+    // The second round's target is the largest requested since the first was taken.
+    auto const requests = manager.headroom_requests(MemoryType::DEVICE);
+    EXPECT_EQ(requests.target, 20_KiB);
+    EXPECT_EQ(requests.rounds_taken, *first);
+    EXPECT_LT(requests.rounds_handled, *first);
     {
         std::lock_guard lock(mutex);
         released = true;

@@ -352,7 +352,7 @@ class MetadataPayloadExchange {
  * spill thread makes room and a later attempt succeeds before the timeout forces a
  * message. It asks one reservable addressable type at a time, in order of preference,
  * and waits until the spill thread has handled the request (see
- * `SpillManager::handled_headroom_requests()`). If the spill thread found a deficit
+ * `SpillManager::headroom_requests()`). If the spill thread found a deficit
  * and spilled nothing, the next type is asked, otherwise the same type is asked again.
  * Everything starts over after an allocation succeeds. If nothing can be spilled, each
  * type is asked once per stall. Without a periodic spill thread, nothing is asked.

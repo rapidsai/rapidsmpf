@@ -93,11 +93,11 @@ void HeadroomRequestingAllocator::request_headroom(BufferResource* br, std::size
     for (auto const mem_type : reservable) {
         auto const& last_round = headroom_rounds_[mem_type];
         if (last_round.has_value()) {
-            auto const handled = spill_manager.handled_headroom_requests(mem_type);
-            if (handled.round < *last_round) {
+            auto const requests = spill_manager.headroom_requests(mem_type);
+            if (requests.rounds_handled < *last_round) {
                 return;  // Still pending.
             }
-            if (handled.result.deficit > 0 && handled.result.spilled == 0) {
+            if (requests.last_result.deficit > 0 && requests.last_result.spilled == 0) {
                 continue;  // Nothing to spill.
             }
         }
