@@ -801,9 +801,14 @@ TEST_F(MetadataPayloadExchangeTest, ForcesWhenSpillsFreeNothing) {
         verify_data_content(received[i]->data(), data_size);
     }
     EXPECT_EQ(num_forced, num_messages);
-    // A type that freed nothing is skipped once, so both device and host are asked.
+    // Both device and host are asked. A request that freed nothing stays queued, so each
+    // message makes one request, which wakes the spill thread once. The thread stops at
+    // the first request that frees nothing, so a wake costs one spill per type, and
+    // the spill period (10 s here) never passes.
     EXPECT_GE(device_spills, 1);
+    EXPECT_LE(device_spills, num_messages);
     EXPECT_GE(host_spills, 1);
+    EXPECT_LE(host_spills, num_messages);
     received.clear();
     finish_and_wait();
     comm_interface.reset();

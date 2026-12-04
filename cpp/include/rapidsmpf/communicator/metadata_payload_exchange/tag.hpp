@@ -156,19 +156,6 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
     bool is_idle() const override;
 
   private:
-    /// @brief What the spills requested to make room for a message tell the next one.
-    enum class SpillState : std::uint8_t {
-        /// Spills may be requested in any memory type: none was requested yet, one is
-        /// running, or the last one made room or found room already.
-        ACTIVE,
-        /// The last spill found a deficit but spilled nothing, or a spill function
-        /// failed, so the next request skips its memory type.
-        FREED_NOTHING,
-        /// No spill will ever run (no periodic spill thread, or it has failed or is
-        /// shutting down), so no more are requested.
-        FAILED,
-    };
-
     /**
      * @brief Internal wrapper for tracking protocol-specific state.
      *
@@ -183,13 +170,9 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
         std::uint64_t arrival{0};  ///< Local arrival order, used to pick the oldest.
         /// Whether the receive buffer was allocated by forcing progress.
         bool forced_allocation{false};
-        /// The spill requested to make room for the receive buffer, while it runs or
-        /// until its result is read. Invalid if none is outstanding.
-        std::future<SpillManager::HeadroomResult> spill;
-        /// The memory type `spill` makes headroom in.
-        MemoryType spill_mem_type{MemoryType::DEVICE};
-        /// What the spills for this message tell the next request.
-        SpillState spill_state{SpillState::ACTIVE};
+        /// The last spill requested to make room for the receive buffer. Only used to
+        /// keep one request in flight; its result is not read.
+        std::future<SpillManager::TypedHeadroomResult> spill;
 
         TagMessage(
             std::unique_ptr<Message> msg,
@@ -270,6 +253,9 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
     BufferResource* br_;
     ForcedReceive const forced_receive_;
     ReservationContext const reservation_context_;
+    /// The reservable addressable memory types of `br_`, in order of preference, in
+    /// which spills are requested to make room for receive buffers.
+    std::vector<MemoryType> spill_mem_types_;
 
     // The state of each peer.
     std::unordered_map<Rank, PeerState> peers_;
@@ -355,22 +341,16 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
     /**
      * @brief Ask the spill manager for room for a message whose allocation failed.
      *
-     * Does nothing while an earlier request for @p tag_msg is still running. Otherwise,
-     * reads the result of that request, if any. If no request will ever run (it failed
-     * with `broken_promise`, e.g. there is no periodic spill thread), no more spills are
-     * requested for @p tag_msg. A spill function that failed counts as having spilled
-     * nothing. Then, unless a
-     * reservable addressable memory type already has room in a snapshot of
-     * `BufferResource::memory_available_for_reservation()`, requests headroom for the
-     * payload, with `SpillManager::async_spill_to_make_headroom()`, in the type with the
-     * smallest deficit. Ties go to the preferred type, in the order of
-     * `ADDRESSABLE_MEMORY_TYPES`. If the last request found a deficit but spilled
-     * nothing, its type is skipped this once, so a type with nothing to spill cannot
-     * keep another one from being asked. If nothing ever frees room, the allocation
-     * timeout forces the message as before.
+     * Does nothing while an earlier request for @p tag_msg is still running, or if a
+     * reservable addressable memory type already has room. Otherwise requests headroom
+     * for the payload in every reservable addressable memory type, with
+     * `SpillManager::async_spill_to_make_headroom()`, which completes only once a type
+     * has room or a spill freed something, so the pending request is the backoff. The
+     * result is not read: the next allocation attempt finds any room made. If nothing
+     * frees room, the allocation timeout forces the message as before.
      *
-     * Never blocks: the spill runs on the periodic spill thread, and later allocation
-     * attempts find the room it made. At most one request per message is in flight.
+     * Never blocks: the spill runs on the periodic spill thread. At most one request per
+     * message is in flight.
      *
      * @param tag_msg The message, which must be waiting for a buffer.
      */

@@ -9,8 +9,7 @@
 #include <cstring>
 #include <exception>
 #include <future>
-#include <optional>
-#include <ranges>
+#include <span>
 #include <utility>
 
 #include <cuda_runtime.h>
@@ -73,6 +72,11 @@ TagMetadataPayloadExchange::TagMetadataPayloadExchange(
       forced_receive_(forced_receive),
       reservation_context_(reservation_context) {
     RAPIDSMPF_EXPECTS(br_ != nullptr, "the buffer resource pointer cannot be NULL");
+    for (auto const mem_type : ADDRESSABLE_MEMORY_TYPES) {
+        if (br_->is_reservable(mem_type)) {
+            spill_mem_types_.push_back(mem_type);
+        }
+    }
     for (Rank peer : peers) {
         RAPIDSMPF_EXPECTS(
             peer >= 0 && peer < nranks_, "peer is not a valid rank", std::out_of_range
@@ -540,64 +544,27 @@ void TagMetadataPayloadExchange::force_allocation_progress_if_stalled() {
 }
 
 void TagMetadataPayloadExchange::request_spill(TagMessage& tag_msg) {
-    if (tag_msg.spill_state == SpillState::FAILED) {
+    // One request in flight per message. Its result is not read: the next allocation
+    // attempt finds any room it made.
+    if (spill_mem_types_.empty()
+        || (tag_msg.spill.valid()
+            && tag_msg.spill.wait_for(std::chrono::seconds{0})
+                   != std::future_status::ready))
+    {
         return;
-    }
-    if (tag_msg.spill.valid()) {
-        if (tag_msg.spill.wait_for(std::chrono::seconds{0}) != std::future_status::ready)
-        {
-            return;  // The requested spill is still running.
-        }
-        try {
-            auto const result = tag_msg.spill.get();
-            if (result.deficit > 0 && result.spilled == 0) {
-                tag_msg.spill_state = SpillState::FREED_NOTHING;
-            }
-        } catch (std::future_error const&) {
-            // No request will ever run: no periodic spill thread, or it has failed or
-            // is shutting down.
-            tag_msg.spill_state = SpillState::FAILED;
-            return;
-        } catch (...) {
-            // A spill function failed. That may pass, so try another type next.
-            tag_msg.spill_state = SpillState::FREED_NOTHING;
-        }
     }
     auto const size = safe_cast<std::int64_t>(tag_msg.expected_payload_size);
-    auto const available = br_->memory_available_for_reservation();
-    auto const deficit = [&](MemoryType mem_type) { return size - available[mem_type]; };
-    // Not-reservable types report zero available but hold nothing to spill.
-    auto reservable =
-        ADDRESSABLE_MEMORY_TYPES | std::views::filter([&](MemoryType mem_type) {
-            return br_->is_reservable(mem_type);
-        });
     // If a type has room, the next allocation attempt can take it.
-    if (std::ranges::any_of(reservable, [&](MemoryType t) { return deficit(t) <= 0; })) {
+    auto const available = br_->memory_available_for_reservation();
+    if (std::ranges::any_of(spill_mem_types_, [&](MemoryType mem_type) {
+            return available[mem_type] >= size;
+        }))
+    {
         return;
     }
-    // Ask the type with the smallest deficit. Ties go to the earlier, preferred type.
-    // If the last spill freed nothing, skip its type this time, so that a type with
-    // nothing to spill cannot keep the others from being asked.
-    bool const skip_last = tag_msg.spill_state == SpillState::FREED_NOTHING;
-    std::optional<MemoryType> target;
-    for (MemoryType mem_type : reservable) {
-        if (skip_last && mem_type == tag_msg.spill_mem_type) {
-            continue;
-        }
-        if (!target.has_value() || deficit(mem_type) < deficit(*target)) {
-            target = mem_type;
-        }
-    }
-    // The skipped type was the only reservable one, so ask it again.
-    if (!target.has_value() && skip_last) {
-        target = tag_msg.spill_mem_type;
-    }
-    if (!target.has_value()) {
-        return;  // No reservable addressable type.
-    }
-    tag_msg.spill = br_->spill_manager().async_spill_to_make_headroom(size, *target);
-    tag_msg.spill_mem_type = *target;
-    tag_msg.spill_state = SpillState::ACTIVE;
+    tag_msg.spill = br_->spill_manager().async_spill_to_make_headroom(
+        size, std::span<MemoryType const>{spill_mem_types_}
+    );
     statistics_->add_stat("metadata-payload-exchange-spill-requests", 1);
 }
 
