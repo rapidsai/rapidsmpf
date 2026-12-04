@@ -72,6 +72,8 @@ class SparseAlltoall {
      * the other ranks are not notified. Those that need data from this rank block in
      * `wait` until its timeout, if one is given, and destroying their unfinished
      * collective blocks forever, since it waits for its progress function to finish.
+     * Calling `Communicator::abort()` on the failed rank makes the collective fail on all
+     * ranks instead, which also lets them destroy it.
      *
      * @note The caller promises that inserted buffers are stream-ordered with respect
      * to their own stream, and extracted buffers are likewise guaranteed to be stream-
