@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -336,31 +337,74 @@ class MetadataPayloadExchange {
 };
 
 /**
- * @brief The default receive buffer allocator of a `MetadataPayloadExchange`.
+ * @brief The receive buffer allocator of a `MetadataPayloadExchange`.
  *
  * See `MetadataPayloadExchange::AllocateBufferFn`. Reserves memory in
  * `ADDRESSABLE_MEMORY_TYPES`, in order of preference, without overbooking. If nothing
  * fits:
  * - With `AllocationMode::MAY_FAIL`, it returns `nullptr`.
  * - With `AllocationMode::MUST_SUCCEED`, it overbooks host memory if
- *   `allow_overbooking_by_default()` of @p br allows it, and otherwise throws
+ *   `allow_overbooking_by_default()` of `br` allows it, and otherwise throws
  *   `std::runtime_error`, which is a fatal, unrecoverable error for the exchange.
  *
- * @param br The buffer resource to allocate from.
- * @param size The size of the buffer in bytes.
- * @param mode Whether the allocation may fail.
- * @param reservation_context Opaque telemetry attribution token attached to the memory
- * reservation.
- * @return The buffer, or `nullptr` if @p mode allows failing and nothing fits.
+ * When a `MAY_FAIL` allocation fails and no reservable addressable memory type of `br`
+ * has room for it, it calls `SpillManager::request_headroom()`, so that the periodic
+ * spill thread makes room and a later attempt succeeds before the timeout forces a
+ * message. It asks one reservable addressable type at a time, in order of preference:
+ * - A request is pending until the spill thread has handled it (see
+ *   `SpillManager::headroom_requests()`). Nothing else is asked meanwhile.
+ * - If the spill thread found a deficit and spilled nothing, the next type is asked.
+ *   Otherwise the same type is asked again.
+ * - A type that had nothing to spill is asked again once the periodic spill check
+ *   interval (`SpillManager::periodic_spill_check()`) has passed since its round was
+ *   handled, since data may have become spillable meanwhile. If nothing can be spilled,
+ * each type is asked about once per interval.
+ * - Everything starts over after an allocation succeeds.
+ * - Without a periodic spill thread, nothing is asked.
  *
- * @throws std::runtime_error If the allocation must succeed, nothing fits, and
- * overbooking is not allowed.
+ * Never blocks and never spills on the calling thread.
+ *
+ * Keeps the state of its requests, so each exchange needs its own instance. Not
+ * thread-safe: an exchange calls its allocator from one thread at a time.
  */
-[[nodiscard]] std::unique_ptr<Buffer> default_allocate_buffer(
-    BufferResource* br,
-    std::size_t size,
-    MetadataPayloadExchange::AllocationMode mode,
-    ReservationContext reservation_context = {}
-);
+class HeadroomRequestingAllocator {
+  public:
+    /**
+     * @brief Construct an allocator.
+     *
+     * @param reservation_context Opaque telemetry attribution token attached to the
+     * memory reservations.
+     */
+    explicit HeadroomRequestingAllocator(ReservationContext reservation_context = {});
+
+    /**
+     * @brief Allocate a receive buffer, see `MetadataPayloadExchange::AllocateBufferFn`.
+     *
+     * @param br The buffer resource to allocate from.
+     * @param size The size of the buffer in bytes.
+     * @param mode Whether the allocation may fail.
+     * @return The buffer, or `nullptr` if @p mode allows failing and nothing fits.
+     *
+     * @throws std::runtime_error If the allocation must succeed, nothing fits, and
+     * overbooking is not allowed.
+     */
+    [[nodiscard]] std::unique_ptr<Buffer> operator()(
+        BufferResource* br, std::size_t size, MetadataPayloadExchange::AllocationMode mode
+    );
+
+  private:
+    /**
+     * @brief Ask the spill manager of @p br for room for @p size bytes.
+     *
+     * @param br The buffer resource the allocation failed in.
+     * @param size The size of the buffer in bytes.
+     */
+    void request_headroom(BufferResource* br, std::size_t size);
+
+    ReservationContext reservation_context_;
+    /// The round of the last headroom request per memory type since an allocation
+    /// succeeded, see `SpillManager::request_headroom()`.
+    PerMemoryType<std::optional<std::uint64_t>> headroom_rounds_{};
+};
 
 }  // namespace rapidsmpf::communicator
