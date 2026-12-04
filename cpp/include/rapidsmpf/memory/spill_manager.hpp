@@ -100,6 +100,10 @@ class SpillManager {
      * `async_spill_to_make_headroom()` that have not started running when destruction
      * begins are not run: their futures fail with a `std::future_error` whose code is
      * `std::future_errc::broken_promise`. A spill already running finishes first.
+     *
+     * No other thread may call into the spill manager concurrently with or after its
+     * destruction. Only spill functions may, since destruction waits for a running
+     * spill to return.
      */
     ~SpillManager();
 
@@ -190,9 +194,10 @@ class SpillManager {
      * @param mem_type The memory type to make headroom in, `MemoryType::DEVICE` by
      * default.
      * @return A future holding the result of `spill_to_make_headroom()`, or the exception
-     * it threw. If the spill manager is destroyed before the request starts, or while it
-     * is being destroyed, the future fails with a `std::future_error` whose code is
-     * `std::future_errc::broken_promise`.
+     * it threw. If the spill manager is destroyed before the request starts, the future
+     * fails with a `std::future_error` whose code is `std::future_errc::broken_promise`.
+     * Must not be called concurrently with or after the destruction of the spill
+     * manager, see `~SpillManager()`.
      *
      * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
      * into, i.e. `MemoryType::DISK`. Thrown at once, not through the future.

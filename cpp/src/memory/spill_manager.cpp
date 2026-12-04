@@ -286,7 +286,8 @@ std::future<SpillManager::HeadroomResult> SpillManager::async_spill_to_make_head
     // The loop marks itself failed before calling its error handler, which fails the
     // queued requests. So a request queued before the failure is failed by the handler,
     // and one that arrives after it sees the failure here. Either way, no request is
-    // left queued for a thread that will never run it.
+    // left queued for a thread that will never run it. Likewise once stopping, which a
+    // spill function running during destruction can see.
     if (periodic_spill_thread_.has_value() && periodic_spill_thread_->is_stopping()) {
         promise.set_exception(broken_promise());
         return future;
@@ -303,8 +304,9 @@ std::future<SpillManager::HeadroomResult> SpillManager::async_spill_to_make_head
     headroom_requests_.push_back(
         {.headroom = headroom, .mem_type = mem_type, .promise = std::move(promise)}
     );
-    // Resuming under the lock keeps `remove_spill_function()` from pausing the thread
-    // between queueing and resuming.
+    // Resuming under the lock is not needed for correctness: a pause only happens with an
+    // empty queue, so after the thread has taken this request, and the resume below then
+    // costs at most one extra iteration.
     periodic_spill_thread_->resume();
     return future;
 }
