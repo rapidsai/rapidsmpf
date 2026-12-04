@@ -5,8 +5,16 @@
 
 
 #include <algorithm>
+#include <array>
+#include <charconv>
+#include <fstream>
+#include <istream>
 #include <iterator>
+#include <span>
+#include <sstream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <sched.h>
@@ -17,6 +25,7 @@
 #include <rapidsmpf/detail/system_info.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/system_info.hpp>
+#include <rapidsmpf/utils/misc.hpp>
 
 
 #if RAPIDSMPF_HAVE_NUMA
@@ -256,6 +265,95 @@ std::uint64_t get_host_memory_per_gpu() {
                / safe_cast<std::uint64_t>(gpu_count);
     }();
     return ret;
+}
+
+bool is_network_fs(std::string_view fs_type) noexcept {
+    static constexpr std::array<std::string_view, 18> network_fs_types{
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb3",
+        "smbfs",
+        "ceph",
+        "lustre",
+        "gpfs",
+        "beegfs",
+        "glusterfs",
+        "afs",
+        "wekafs",
+        "orangefs",
+        "pvfs2",
+        "fuse.glusterfs",
+        "fuse.juicefs",
+        "fuse.sshfs",
+        "fuse.s3fs"
+    };
+    return contains(network_fs_types, fs_type);
+}
+
+std::vector<Mount> detail::parse_mounts(std::istream& mounts) {
+    // A row is "<id> <parent id> <major:minor> <root> <mount point> <options>
+    // [<optional fields>...] - <fs type> <source> <super options>". Whitespace inside
+    // the root, the mount point and the source is escaped as octal (`\040` for a space,
+    // `\134` for a backslash, ...), so splitting on whitespace is safe. The number of
+    // optional fields varies, and a lone "-" ends them.
+    auto const unescape = [](std::string_view field) {
+        std::string decoded;
+        decoded.reserve(field.size());  // Decoding never makes the field longer.
+        while (!field.empty()) {
+            // Copy everything up to the next backslash in one go.
+            auto const pos = field.find('\\');
+            decoded.append(field.substr(0, pos));
+            if (pos == std::string_view::npos) {
+                break;
+            }
+            field.remove_prefix(pos);
+            // `field` starts with a backslash: decode it if three octal digits follow.
+            char const* const digits = field.data() + 1;
+            unsigned value = 0;
+            if (field.size() >= 4
+                && std::from_chars(digits, digits + 3, value, 8).ptr == digits + 3)
+            {
+                decoded.push_back(static_cast<char>(value));
+                field.remove_prefix(4);
+            } else {
+                decoded.push_back('\\');
+                field.remove_prefix(1);
+            }
+        }
+        return decoded;
+    };
+
+    std::vector<Mount> ret;
+    std::string line;
+    while (std::getline(mounts, line)) {
+        std::istringstream row{line};
+        std::vector<std::string> fields{
+            std::istream_iterator<std::string>{row}, std::istream_iterator<std::string>{}
+        };
+        // Fixed fields up to the options, then the separator, the fs type and the source.
+        constexpr std::size_t n_fixed = 6;
+        if (fields.size() <= n_fixed) {
+            continue;
+        }
+        auto const separator = std::find(fields.begin() + n_fixed, fields.end(), "-");
+        if (fields.end() - separator < 3) {
+            continue;
+        }
+        ret.push_back(
+            {.mount_point = unescape(fields[4]),
+             .fs_type = std::move(separator[1]),
+             .source = unescape(separator[2]),
+             .root = unescape(fields[3])}
+        );
+    }
+    return ret;
+}
+
+std::vector<Mount> get_mounts() {
+    // An unreadable mount table (e.g. no /proc) gives no mounts.
+    std::ifstream mounts{"/proc/self/mountinfo"};
+    return detail::parse_mounts(mounts);
 }
 
 }  // namespace rapidsmpf
