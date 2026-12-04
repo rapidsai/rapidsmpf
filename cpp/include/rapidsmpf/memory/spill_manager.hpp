@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <compare>
 #include <cstdint>
 #include <functional>
@@ -210,6 +211,8 @@ class SpillManager {
         /// If a spill function threw, `deficit` is the requested headroom and
         /// `spilled` is zero.
         HeadroomResult last_result{};
+        /// When the latest round was handled.
+        std::chrono::steady_clock::time_point last_handled_at{};
     };
 
     /**
@@ -221,6 +224,14 @@ class SpillManager {
      * @see request_headroom()
      */
     [[nodiscard]] HeadroomRequests headroom_requests(MemoryType mem_type) const;
+
+    /**
+     * @brief The pause between periodic spill checks.
+     *
+     * @return The `periodic_spill_check` passed to the constructor, `std::nullopt` if
+     * there is no periodic spill thread.
+     */
+    [[nodiscard]] std::optional<Duration> periodic_spill_check() const noexcept;
 
     /**
      * @brief Whether a spill that frees @p mem_type is executing right now.
@@ -288,6 +299,7 @@ class SpillManager {
         MemoryType mem_type
     );
 
+    std::optional<Duration> periodic_spill_check_;
     std::optional<detail::PausableThreadLoop> periodic_spill_thread_;
     PerMemoryType<std::atomic<int>> spills_in_flight_{};
     PerMemoryType<std::atomic<std::uint64_t>> spill_generation_{};

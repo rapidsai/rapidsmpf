@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -38,7 +39,7 @@ void expect_spillable(MemoryType mem_type) {
 SpillManager::SpillManager(
     BufferResource* br, std::optional<Duration> periodic_spill_check
 )
-    : br_{br} {
+    : br_{br}, periodic_spill_check_{periodic_spill_check} {
     if (periodic_spill_check.has_value()) {
         periodic_spill_thread_.emplace(
             // Only the spill thread touches `failures`.
@@ -52,6 +53,7 @@ SpillManager::SpillManager(
                         auto& requests = headroom_requests_[mem_type];
                         requests.rounds_handled = *round;
                         requests.last_result = result;
+                        requests.last_handled_at = std::chrono::steady_clock::now();
                     }
                 }
                 // `request_headroom()` resumes the thread also when no spill function
@@ -241,6 +243,10 @@ std::size_t SpillManager::spill_unsafe(std::size_t amount, MemoryType mem_type) 
         std::rethrow_exception(first_error);
     }
     return spilled;
+}
+
+std::optional<Duration> SpillManager::periodic_spill_check() const noexcept {
+    return periodic_spill_check_;
 }
 
 bool SpillManager::spilling_now(MemoryType mem_type) const noexcept {

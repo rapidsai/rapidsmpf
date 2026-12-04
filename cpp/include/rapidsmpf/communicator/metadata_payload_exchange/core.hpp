@@ -350,12 +350,18 @@ class MetadataPayloadExchange {
  * When a `MAY_FAIL` allocation fails and no reservable addressable memory type of `br`
  * has room for it, it calls `SpillManager::request_headroom()`, so that the periodic
  * spill thread makes room and a later attempt succeeds before the timeout forces a
- * message. It asks one reservable addressable type at a time, in order of preference,
- * and waits until the spill thread has handled the request (see
- * `SpillManager::headroom_requests()`). If the spill thread found a deficit
- * and spilled nothing, the next type is asked, otherwise the same type is asked again.
- * Everything starts over after an allocation succeeds. If nothing can be spilled, each
- * type is asked once per stall. Without a periodic spill thread, nothing is asked.
+ * message. It asks one reservable addressable type at a time, in order of preference:
+ * - A request is pending until the spill thread has handled it (see
+ *   `SpillManager::headroom_requests()`). Nothing else is asked meanwhile.
+ * - If the spill thread found a deficit and spilled nothing, the next type is asked.
+ *   Otherwise the same type is asked again.
+ * - A type that had nothing to spill is asked again once the periodic spill check
+ *   interval (`SpillManager::periodic_spill_check()`) has passed since its round was
+ *   handled, since data may have become spillable meanwhile. If nothing can be spilled,
+ * each type is asked about once per interval.
+ * - Everything starts over after an allocation succeeds.
+ * - Without a periodic spill thread, nothing is asked.
+ *
  * Never blocks and never spills on the calling thread.
  *
  * Keeps the state of its requests, so each exchange needs its own instance. Not

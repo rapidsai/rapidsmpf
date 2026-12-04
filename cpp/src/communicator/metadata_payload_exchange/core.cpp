@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <ranges>
 
@@ -88,16 +89,24 @@ void HeadroomRequestingAllocator::request_headroom(BufferResource* br, std::size
     }
     // Ask the most preferred type that may still free memory. A type's request is
     // pending until the spill thread has handled its round. If that round found
-    // nothing to spill, move on to the next type, otherwise ask the type again. If
-    // every type has nothing to spill, the timeout forces a message.
+    // nothing to spill, move on to the next type until a periodic spill check interval
+    // has passed, otherwise ask the type again. Data can become spillable without an
+    // allocation succeeding, e.g. a received message that reaches its consumer.
+    auto const interval = spill_manager.periodic_spill_check();
+    if (!interval.has_value()) {
+        return;  // No periodic spill thread.
+    }
     for (auto const mem_type : reservable) {
-        auto const& last_round = headroom_rounds_[mem_type];
+        auto& last_round = headroom_rounds_[mem_type];
         if (last_round.has_value()) {
             auto const requests = spill_manager.headroom_requests(mem_type);
             if (requests.rounds_handled < *last_round) {
                 return;  // Still pending.
             }
-            if (requests.last_result.deficit > 0 && requests.last_result.spilled == 0) {
+            if (requests.last_result.deficit > 0 && requests.last_result.spilled == 0
+                && std::chrono::steady_clock::now() - requests.last_handled_at
+                       < *interval)
+            {
                 continue;  // Nothing to spill.
             }
         }
@@ -105,7 +114,7 @@ void HeadroomRequestingAllocator::request_headroom(BufferResource* br, std::size
         if (!round.has_value()) {
             return;  // No periodic spill thread.
         }
-        headroom_rounds_[mem_type] = round;
+        last_round = round;
         br->statistics()->add_stat("receive-headroom-requests", 1);
         return;
     }
