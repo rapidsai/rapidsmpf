@@ -32,7 +32,8 @@ namespace {
  * @param msg The message to broadcast. Each channel receives a deep copy of the original
  * message.
  * @param chs_out The set of output channels to which the message is sent.
- * @param reservation_context Opaque telemetry attribution token for message copies.
+ * @param reservation_context Opaque telemetry attribution token for message copies
+ * and the messages sent to the output channels.
  */
 Actor send_to_channels(
     Context& ctx,
@@ -52,7 +53,7 @@ Actor send_to_channels(
         auto const& cd = msg_.content_description();
         auto const mem_types = preference_leq(cd.principal_memory_type(), MEMORY_TYPES);
         auto res = ctx_.br()->reserve_or_fail(msg_sz_, mem_types, reservation_context_);
-        co_return co_await ch_.send(msg_.copy(res));
+        co_return co_await ch_.send(msg_.copy(res), reservation_context_);
     };
 
     // async copy & send tasks for all channels except the last one
@@ -70,7 +71,7 @@ Actor send_to_channels(
     coro_results(co_await coro::when_all(std::move(async_send_tasks)));
 
     // move the message to the last channel to avoid extra copy
-    co_await chs_out.back()->send(std::move(msg));
+    co_await chs_out.back()->send(std::move(msg), reservation_context);
 }
 
 /**
@@ -82,7 +83,8 @@ Actor send_to_channels(
  * @param ctx The context to use.
  * @param ch_in The input channel to receive messages from.
  * @param chs_out The output channels to send messages to.
- * @param reservation_context Opaque telemetry attribution token for message copies.
+ * @param reservation_context Opaque telemetry attribution token for message copies
+ * and the messages sent to the output channels.
  * @return An actor representing the bounded fanout operation.
  */
 Actor bounded_fanout(
@@ -230,7 +232,8 @@ struct UnboundedFanout {
      * @param self_next_idx Next index to send for the current channel (passed by ref
      * because it needs to be updated)
      * @param ch_out The output channel to send messages to.
-     * @param reservation_context Opaque telemetry attribution token for message copies.
+     * @param reservation_context Opaque telemetry attribution token for message copies
+     * and the messages sent to the output channels.
      * @return A coroutine representing the task.
      */
     Actor send_task(
@@ -279,7 +282,10 @@ struct UnboundedFanout {
                 auto res = ctx.br()->reserve_or_fail(
                     cd.content_size(), mem_types, reservation_context
                 );
-                if (!co_await ch_out->send(spillable_msgs.copy(msg_id, res))) {
+                if (!co_await ch_out->send(
+                        spillable_msgs.copy(msg_id, res), reservation_context
+                    ))
+                {
                     // Failed to send message. Could be that the channel is shut down.
                     // So we need to abort the send task, and notify the process input
                     // task
@@ -458,7 +464,8 @@ struct UnboundedFanout {
  * @param ctx The context to use.
  * @param ch_in The input channel to receive messages from.
  * @param chs_out The output channels to send messages to.
- * @param reservation_context Opaque telemetry attribution token for message copies.
+ * @param reservation_context Opaque telemetry attribution token for message copies
+ * and the messages sent to the output channels.
  * @return An actor representing the unbounded fanout operation.
  */
 Actor unbounded_fanout(

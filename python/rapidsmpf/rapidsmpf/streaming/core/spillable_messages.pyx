@@ -140,22 +140,25 @@ cdef class SpillableMessages:
             Buffer resource used for spill allocations.
         recorder
             The recorder of the spill request this spill belongs to, as given to a
-            spill function. If ``None``, the spill is recorded with
-            ``SpillReason.UNKNOWN`` and no trigger.
+            spill function. The spill is recorded in the session of its buffer
+            resource, which may differ from ``br``. If ``None``, the spill is
+            recorded in the session of ``br`` with ``SpillReason.UNKNOWN`` and no
+            trigger.
 
         Returns
         -------
         The number of bytes spilled.
         """
         if recorder is None:
-            recorder = SpillRecorder()
+            recorder = SpillRecorder(br)
         cdef cpp_BufferResource* _br = br.ptr()
+        cdef cpp_BufferResource* recorder_br = recorder._br.get()
         cdef SpillReason reason = recorder._reason
         cdef cpp_ReservationContext trigger = recorder.trigger.c_obj
         cdef size_t ret
         with nogil:
             ret = deref(self._handle).spill(
-                mid, _br, cpp_SpillRecorder(deref(_br), reason, trigger)
+                mid, _br, cpp_SpillRecorder(deref(recorder_br), reason, trigger)
             )
         return ret
 

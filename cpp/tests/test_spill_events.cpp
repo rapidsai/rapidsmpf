@@ -173,6 +173,23 @@ TEST(SpillEvents, NothingRecordedWhenDisabledOrEmpty) {
     EXPECT_TRUE(br->drain_memory_events().spill_events.empty());
 }
 
+TEST(SpillEvents, SpillFromPriorSessionIsNotRecorded) {
+    auto br = make_resource();
+    br->start_memory_event_recording();
+    auto const start = std::chrono::steady_clock::now();
+    auto const end = std::chrono::steady_clock::now();
+    auto const prior = br->stop_memory_event_recording();
+    br->start_memory_event_recording();
+    SpillRecorder{*br}.record({}, MemoryType::DEVICE, MemoryType::HOST, 10, start, end);
+    // A spill that straddles the session start is kept.
+    SpillRecorder{*br}.record({}, MemoryType::DEVICE, MemoryType::HOST, 20, start);
+    auto const next = br->stop_memory_event_recording();
+    EXPECT_TRUE(prior.spill_events.empty());
+    ASSERT_EQ(next.spill_events.size(), 1);
+    EXPECT_EQ(next.spill_events[0].bytes, 20);
+    EXPECT_EQ(next.dropped_spill_event_count, 0);
+}
+
 TEST(SpillEvents, CapAppliesPerEventKind) {
     auto br = make_resource(2);
     br->start_memory_event_recording();

@@ -138,12 +138,13 @@ std::size_t SpillableMessages::spill(
         }
         throw;
     }
+    // Sampled before unlocking, after which the moved message can be extracted.
+    auto const end = std::chrono::steady_clock::now();
     item_lock.unlock();
 
     // A move can release several source memory types at once, e.g. device and host
     // content both going to disk, and its packed size may differ from the source size,
     // so record what each other memory type gave up.
-    auto const end = std::chrono::steady_clock::now();
     for (auto const source : MEMORY_TYPES) {
         if (source != res->mem_type()
             && old_cd.content_size(source) > new_cd.content_size(source))

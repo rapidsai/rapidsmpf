@@ -3,15 +3,16 @@
 
 from cython.operator cimport dereference as deref
 from libc.stddef cimport size_t
+from libcpp.memory cimport shared_ptr
 
 from rapidsmpf._detail.exception_handling cimport (
     CppExcept, ex_handler, throw_py_as_cpp_exception,
     translate_py_to_cpp_exception)
 from rapidsmpf.memory.buffer cimport MemoryType
 from rapidsmpf.memory.buffer_resource cimport (BufferResource, SpillReason,
-                                               SpillRecorder)
-from rapidsmpf.memory.reservation_events cimport (ReservationContext,
-                                                  cpp_ReservationContext)
+                                               SpillRecorder,
+                                               cpp_BufferResource)
+from rapidsmpf.memory.reservation_events cimport cpp_ReservationContext
 
 import weakref
 
@@ -19,6 +20,7 @@ import weakref
 cdef size_t cython_invoke_python_spill_function(
     void* py_spill_function,
     size_t amount,
+    shared_ptr[cpp_BufferResource] br,
     SpillReason reason,
     cpp_ReservationContext trigger,
 ) noexcept nogil:
@@ -38,6 +40,8 @@ cdef size_t cython_invoke_python_spill_function(
         A pointer to a Python callable that implements a spill function.
     amount
         The amount of memory (in bytes) to be spilled.
+    br
+        The buffer resource that records the spills, from the C++ `SpillRecorder`.
     reason
         Why the spill happens, from the C++ `SpillRecorder`.
     trigger
@@ -56,7 +60,7 @@ cdef size_t cython_invoke_python_spill_function(
         try:
             return (<object?>py_spill_function)(
                 amount,
-                SpillRecorder(reason, ReservationContext.from_cpp(trigger)),
+                SpillRecorder.from_cpp(br, reason, trigger),
             )
         except BaseException as e:
             err = translate_py_to_cpp_exception(e)
@@ -82,6 +86,7 @@ cdef extern from *:
                        ? wrapper(
                              py_spill_function,
                              amount,
+                             recorder.buffer_resource().shared_from_this(),
                              recorder.reason(),
                              recorder.trigger()
                          )
@@ -90,7 +95,13 @@ cdef extern from *:
     }
     """
     cpp_SpillFunction cython_to_cpp_closure_lambda(
-         size_t (*wrapper)(void *, size_t, SpillReason, cpp_ReservationContext),
+         size_t (*wrapper)(
+             void *,
+             size_t,
+             shared_ptr[cpp_BufferResource],
+             SpillReason,
+             cpp_ReservationContext,
+         ),
          void *py_spill_function
     ) except +ex_handler nogil
 

@@ -93,7 +93,8 @@ void BufferResource::record_spill(
     auto const end_ns = to_ns(end);
     auto const start_ns = std::min(to_ns(start), end_ns);
     std::lock_guard lock(recording_mutex_);
-    if (!recording_) {
+    // A spill that ended before the session started belongs to an earlier session.
+    if (!recording_ || end_ns < recording_->steady_time_anchor_ns) {
         return;
     }
     if (recording_->spill_events.size() >= max_memory_events_) {

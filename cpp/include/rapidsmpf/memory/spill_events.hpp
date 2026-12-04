@@ -114,7 +114,8 @@ class SpillRecorder {
      * @brief Record a completed spill of buffered data.
      *
      * Called once per source memory type released by a successful eviction or
-     * placement. Does nothing if recording is disabled or @p bytes is zero. A full
+     * placement. Does nothing if recording is disabled, @p bytes is zero, or @p end
+     * is before the current recording session started. A full
      * event vector or a failed append is counted as a dropped spill event and never
      * affects the spill itself.
      *
@@ -135,6 +136,11 @@ class SpillRecorder {
         std::chrono::steady_clock::time_point start,
         std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now()
     ) const noexcept;
+
+    /// @return The buffer resource whose session receives the events.
+    [[nodiscard]] constexpr BufferResource& buffer_resource() const noexcept {
+        return *br_;
+    }
 
     /// @return Why the recorded spills happen.
     [[nodiscard]] constexpr SpillReason reason() const noexcept {

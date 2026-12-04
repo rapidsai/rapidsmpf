@@ -291,24 +291,46 @@ cdef class SpillEvent:
 
 cdef class SpillRecorder:
     """
-    The reason and trigger of a spill request, given to spill functions.
+    The cause of a spill request and where its spills are recorded.
 
-    A spill function passes its recorder to the containers it spills from, e.g.
-    ``SpillableMessages.spill()``, which record each completed move with it.
+    Spill functions are given the recorder of the request that called them. They
+    pass it to the containers they spill from, e.g. ``SpillableMessages.spill()``,
+    which record each completed move with it.
 
     Parameters
     ----------
+    br
+        The buffer resource whose memory-event recording session receives the
+        events.
     reason
         Why the recorded spills happen.
     trigger
         Who causes them, or ``None`` if no operator does.
     """
 
-    def __init__(self, SpillReason reason=SpillReason.UNKNOWN, trigger=None):
+    def __init__(
+        self,
+        BufferResource br not None,
+        SpillReason reason=SpillReason.UNKNOWN,
+        trigger=None,
+    ):
+        self._br = br._handle
         self._reason = reason
         self.trigger = (
             ReservationContext.from_cpp(unwrap_reservation_context(trigger))
         )
+
+    @staticmethod
+    cdef SpillRecorder from_cpp(
+        shared_ptr[cpp_BufferResource] br,
+        SpillReason reason,
+        cpp_ReservationContext trigger,
+    ):
+        cdef SpillRecorder ret = SpillRecorder.__new__(SpillRecorder)
+        ret._br = br
+        ret._reason = reason
+        ret.trigger = ReservationContext.from_cpp(trigger)
+        return ret
 
     @property
     def reason(self):

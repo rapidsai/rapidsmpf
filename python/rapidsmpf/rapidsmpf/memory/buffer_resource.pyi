@@ -83,6 +83,7 @@ class SpillEvent:
 class SpillRecorder:
     def __init__(
         self,
+        br: BufferResource,
         reason: SpillReason = ...,
         trigger: ReservationContext | None = None,
     ) -> None: ...
