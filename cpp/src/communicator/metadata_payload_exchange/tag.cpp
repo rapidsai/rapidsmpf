@@ -4,13 +4,19 @@
  */
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
+#include <exception>
+#include <future>
+#include <span>
 #include <utility>
 
 #include <cuda_runtime.h>
 
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
 #include <rapidsmpf/error.hpp>
+#include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -66,6 +72,11 @@ TagMetadataPayloadExchange::TagMetadataPayloadExchange(
       forced_receive_(forced_receive),
       reservation_context_(reservation_context) {
     RAPIDSMPF_EXPECTS(br_ != nullptr, "the buffer resource pointer cannot be NULL");
+    for (auto const mem_type : ADDRESSABLE_MEMORY_TYPES) {
+        if (br_->is_reservable(mem_type)) {
+            spill_mem_types_.push_back(mem_type);
+        }
+    }
     for (Rank peer : peers) {
         RAPIDSMPF_EXPECTS(
             peer >= 0 && peer < nranks_, "peer is not a valid rank", std::out_of_range
@@ -329,8 +340,10 @@ void TagMetadataPayloadExchange::receive_metadata() {
                 // allocate when no earlier message from this peer is still waiting.
                 state.num_awaiting_buffer++;
                 total_awaiting_buffer_++;
-                if (state.num_awaiting_buffer == 1) {
-                    try_attach_receive_buffer(tag_msg, AllocationMode::MAY_FAIL);
+                if (state.num_awaiting_buffer == 1
+                    && !try_attach_receive_buffer(tag_msg, AllocationMode::MAY_FAIL))
+                {
+                    request_spill(tag_msg);
                 }
                 if (tag_msg.is_awaiting_buffer() && !allocation_stall_start_.has_value())
                 {
@@ -374,10 +387,11 @@ TagMetadataPayloadExchange::setup_data_receives() {
 
             if (payload_size > 0) {
                 // Allocate the buffer if this message is still waiting for one. If that
-                // fails, break for this rank and retry on a later call.
+                // fails, ask for room, break for this rank and retry on a later call.
                 if (tag_msg.is_awaiting_buffer()
                     && !try_attach_receive_buffer(tag_msg, AllocationMode::MAY_FAIL))
                 {
+                    request_spill(tag_msg);
                     break;
                 }
 
@@ -484,6 +498,8 @@ bool TagMetadataPayloadExchange::try_attach_receive_buffer(
         return false;
     }
     tag_msg.message->set_data(std::move(buffer));
+    // A spill still running is not waited for. Its future doesn't block on destruction.
+    tag_msg.spill = {};
 
     peers_.at(tag_msg.message->peer_rank()).num_awaiting_buffer--;
     total_awaiting_buffer_--;
@@ -517,13 +533,39 @@ void TagMetadataPayloadExchange::force_allocation_progress_if_stalled() {
     RAPIDSMPF_EXPECTS(oldest != nullptr, "no message is waiting for a buffer");
     // The oldest message may not have been tried since the last allocation succeeded,
     // for example when it waited behind an earlier message from the same peer. Only
-    // force it if a normal allocation fails.
+    // force it if a normal allocation fails. No spill is requested for it, since it is
+    // forced right away.
     if (try_attach_receive_buffer(*oldest, AllocationMode::MAY_FAIL)) {
         return;
     }
     try_attach_receive_buffer(*oldest, AllocationMode::MUST_SUCCEED);
     statistics_->add_stat("metadata-payload-exchange-forced-allocations", 1);
     oldest->forced_allocation = true;
+}
+
+void TagMetadataPayloadExchange::request_spill(TagMessage& tag_msg) {
+    // One request in flight per message. Its result is not read: the next allocation
+    // attempt finds any room it made.
+    if (spill_mem_types_.empty()
+        || (tag_msg.spill.valid()
+            && tag_msg.spill.wait_for(std::chrono::seconds{0})
+                   != std::future_status::ready))
+    {
+        return;
+    }
+    auto const size = safe_cast<std::int64_t>(tag_msg.expected_payload_size);
+    // If a type has room, the next allocation attempt can take it.
+    auto const available = br_->memory_available_for_reservation();
+    if (std::ranges::any_of(spill_mem_types_, [&](MemoryType mem_type) {
+            return available[mem_type] >= size;
+        }))
+    {
+        return;
+    }
+    tag_msg.spill = br_->spill_manager().async_spill_to_make_headroom(
+        size, std::span<MemoryType const>{spill_mem_types_}
+    );
+    statistics_->add_stat("metadata-payload-exchange-spill-requests", 1);
 }
 
 void TagMetadataPayloadExchange::try_move_to_disk(std::unique_ptr<Buffer>& buffer) {

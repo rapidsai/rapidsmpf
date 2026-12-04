@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -16,6 +17,7 @@
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
+#include <rapidsmpf/memory/spill_manager.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -168,6 +170,9 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
         std::uint64_t arrival{0};  ///< Local arrival order, used to pick the oldest.
         /// Whether the receive buffer was allocated by forcing progress.
         bool forced_allocation{false};
+        /// The last spill requested to make room for the receive buffer. Only used to
+        /// keep one request in flight; its result is not read.
+        std::future<SpillManager::TypedHeadroomResult> spill;
 
         TagMessage(
             std::unique_ptr<Message> msg,
@@ -248,6 +253,9 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
     BufferResource* br_;
     ForcedReceive const forced_receive_;
     ReservationContext const reservation_context_;
+    /// The reservable addressable memory types of `br_`, in order of preference, in
+    /// which spills are requested to make room for receive buffers.
+    std::vector<MemoryType> spill_mem_types_;
 
     // The state of each peer.
     std::unordered_map<Rank, PeerState> peers_;
@@ -329,6 +337,24 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
      * exception thrown by the allocator propagates.
      */
     void force_allocation_progress_if_stalled();
+
+    /**
+     * @brief Ask the spill manager for room for a message whose allocation failed.
+     *
+     * Does nothing while an earlier request for @p tag_msg is still running, or if a
+     * reservable addressable memory type already has room. Otherwise requests headroom
+     * for the payload in every reservable addressable memory type, with
+     * `SpillManager::async_spill_to_make_headroom()`, which completes only once a type
+     * has room or a spill freed something, so the pending request is the backoff. The
+     * result is not read: the next allocation attempt finds any room made. If nothing
+     * frees room, the allocation timeout forces the message as before.
+     *
+     * Never blocks: the spill runs on the periodic spill thread. At most one request per
+     * message is in flight.
+     *
+     * @param tag_msg The message, which must be waiting for a buffer.
+     */
+    void request_spill(TagMessage& tag_msg);
 
     /**
      * @brief Move a received payload to disk, if possible.

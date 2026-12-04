@@ -92,6 +92,18 @@ class PausableThreadLoop {
     [[nodiscard]] bool is_running() const noexcept;
 
     /**
+     * @brief Checks if the loop has been asked to stop.
+     *
+     * True from the moment `stop()` (or the destructor) takes effect, before the thread
+     * has finished its current iteration and exited, so it can be used to reject new work
+     * while a stop is still blocked on a running iteration. A loop that failed (see
+     * `error()`) is not stopping until it is stopped.
+     *
+     * @return True if the loop is stopping or stopped, false otherwise.
+     */
+    [[nodiscard]] bool is_stopping() const noexcept;
+
+    /**
      * @brief Pauses the execution of the thread.
      *
      * The thread will stop executing the loop function until `resume()` is called.
