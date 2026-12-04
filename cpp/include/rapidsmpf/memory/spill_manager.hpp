@@ -14,6 +14,7 @@
 #include <optional>
 
 #include <rapidsmpf/memory/memory_type.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/pausable_thread_loop.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -33,9 +34,12 @@ class SpillManager {
     /**
      * @brief Spill function type.
      *
-     * A spill function receives the memory type to free and a requested spill size in
-     * bytes, and returns the actual number of bytes spilled from that memory type. A
-     * spill function that holds no data in the requested memory type returns zero.
+     * A spill function receives a requested spill size in bytes, the memory type to
+     * free, and the recorder of the spill request, and returns the actual number of
+     * bytes spilled from that memory type. A spill function that holds no data in the
+     * requested memory type returns zero. It records every move it completes with
+     * `SpillRecorder::record()`, which attributes it to the reason and trigger given to
+     * `spill()` or `spill_to_make_headroom()`.
      *
      * Spill functions must not capture owning references to the `BufferResource` that
      * owns this `SpillManager`, either directly or indirectly through objects that
@@ -47,8 +51,9 @@ class SpillManager {
      * registering spill functions should additionally call `remove_spill_function()`
      * during destruction before releasing any buffer-owning members.
      */
-    using SpillFunction =
-        std::function<std::size_t(std::size_t amount, MemoryType mem_type)>;
+    using SpillFunction = std::function<std::size_t(
+        std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+    )>;
 
     /**
      * @brief Represents a unique identifier for a registered spill function.
@@ -128,13 +133,21 @@ class SpillManager {
      *
      * @param amount The amount of memory (in bytes) to spill.
      * @param mem_type The memory type to spill from.
+     * @param reason Why the spill happens, recorded with every move it makes.
+     * @param trigger Who causes the spill, or the unattributed context if no operator
+     * does.
      * @return The actual amount of memory spilled (in bytes), which may be more, less
      * or equal to the requested.
      *
      * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
      * into, i.e. `MemoryType::DISK`.
      */
-    std::size_t spill(std::size_t amount, MemoryType mem_type);
+    std::size_t spill(
+        std::size_t amount,
+        MemoryType mem_type,
+        SpillReason reason = SpillReason::UNKNOWN,
+        ReservationContext trigger = {}
+    );
 
     /**
      * @brief Attempts to free up memory by spilling data until the requested headroom is
@@ -153,6 +166,9 @@ class SpillManager {
      * `headroom`.
      * @param mem_type The memory type to make headroom in, `MemoryType::DEVICE` by
      * default.
+     * @param reason Why the spill happens, recorded with every move it makes.
+     * @param trigger Who causes the spill, or the unattributed context if no operator
+     * does.
      * @return The deficit found under the spill lock and what was spilled towards it.
      *
      * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
@@ -161,7 +177,10 @@ class SpillManager {
      * @see BufferResource::memory_available_for_reservation()
      */
     HeadroomResult spill_to_make_headroom(
-        std::int64_t headroom = 0, MemoryType mem_type = MemoryType::DEVICE
+        std::int64_t headroom = 0,
+        MemoryType mem_type = MemoryType::DEVICE,
+        SpillReason reason = SpillReason::UNKNOWN,
+        ReservationContext trigger = {}
     );
 
     /**
@@ -194,9 +213,13 @@ class SpillManager {
      *
      * @param amount The amount of memory (in bytes) to spill.
      * @param mem_type The memory type to spill from.
+     * @param recorder Records each spill performed, stamped with the cause of the
+     * request.
      * @return The actual amount of memory spilled (in bytes).
      */
-    std::size_t spill_unsafe(std::size_t amount, MemoryType mem_type);
+    std::size_t spill_unsafe(
+        std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+    );
 
     mutable std::mutex mutex_;
     BufferResource* br_;

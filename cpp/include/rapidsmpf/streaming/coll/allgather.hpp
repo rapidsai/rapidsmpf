@@ -137,7 +137,7 @@ namespace actor {
  * sequence number. If no, the sequence number of the extracted chunks will have no
  * relation to any input sequence order.
  * @param reservation_context Opaque telemetry attribution token for internal
- * reservations.
+ * reservations and the messages sent to @p ch_out.
  *
  * @return A streaming actor that completes when the allgather is finished and the output
  * channel is drained.

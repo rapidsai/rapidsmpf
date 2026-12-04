@@ -63,7 +63,15 @@ TEST(ReceivedChunks, spill_skips_control_messages) {
         )
     );
 
-    EXPECT_EQ(received.spill(br.get(), /*amount=*/1024), 0UL);
+    EXPECT_EQ(
+        received.spill(
+            br.get(),
+            /*amount=*/1024,
+            rapidsmpf::MemoryType::DEVICE,
+            rapidsmpf::SpillRecorder{*br}
+        ),
+        0UL
+    );
 }
 
 TEST(ReceivedChunks, spill_respects_amount) {
@@ -88,7 +96,15 @@ TEST(ReceivedChunks, spill_respects_amount) {
 
     // Two partitions, one 100-byte chunk each. spill() must stop after the first
     // partition satisfies the request; the outer loop must not continue into partition 1.
-    EXPECT_EQ(received.spill(br.get(), chunk_size), chunk_size);
+    EXPECT_EQ(
+        received.spill(
+            br.get(),
+            chunk_size,
+            rapidsmpf::MemoryType::DEVICE,
+            rapidsmpf::SpillRecorder{*br}
+        ),
+        chunk_size
+    );
 }
 
 TEST(ReceivedChunks, data_size_tracks_memory_types) {
@@ -114,7 +130,15 @@ TEST(ReceivedChunks, data_size_tracks_memory_types) {
     EXPECT_EQ(received.data_size(MemoryType::DEVICE), 2 * chunk_size);
 
     // Spilling one chunk moves its size from DEVICE to the spill target memory type.
-    EXPECT_EQ(received.spill(br.get(), chunk_size), chunk_size);
+    EXPECT_EQ(
+        received.spill(
+            br.get(),
+            chunk_size,
+            rapidsmpf::MemoryType::DEVICE,
+            rapidsmpf::SpillRecorder{*br}
+        ),
+        chunk_size
+    );
     EXPECT_EQ(received.data_size(MemoryType::DEVICE), chunk_size);
     EXPECT_EQ(
         received.data_size(MemoryType::PINNED_HOST)
@@ -164,11 +188,27 @@ TEST(ReceivedChunks, data_size_ignores_control_and_repeated_spill) {
     };
     // The first spill moves the device chunk off the device; the control message is
     // skipped.
-    EXPECT_EQ(received.spill(br.get(), /*amount=*/1024), chunk_size);
+    EXPECT_EQ(
+        received.spill(
+            br.get(),
+            /*amount=*/1024,
+            rapidsmpf::MemoryType::DEVICE,
+            rapidsmpf::SpillRecorder{*br}
+        ),
+        chunk_size
+    );
     check_data_sizes();
 
     // Nothing is left on the device, so a second spill is a no-op.
-    EXPECT_EQ(received.spill(br.get(), /*amount=*/1024), 0UL);
+    EXPECT_EQ(
+        received.spill(
+            br.get(),
+            /*amount=*/1024,
+            rapidsmpf::MemoryType::DEVICE,
+            rapidsmpf::SpillRecorder{*br}
+        ),
+        0UL
+    );
     check_data_sizes();
 }
 
@@ -186,7 +226,15 @@ TEST(ReceivedChunks, spill_to_disk_and_unspill) {
             0, 0, generate_packed_data(n_elements, 0, stream, *br)
         )
     );
-    EXPECT_EQ(received.spill(br.get(), data_size), data_size);
+    EXPECT_EQ(
+        received.spill(
+            br.get(),
+            data_size,
+            rapidsmpf::MemoryType::DEVICE,
+            rapidsmpf::SpillRecorder{*br}
+        ),
+        data_size
+    );
     EXPECT_EQ(received.data_size(MemoryType::DISK), data_size);
 
     auto chunks = received.extract(0);
@@ -226,14 +274,32 @@ TEST(ReceivedChunks, spill_from_host_to_disk) {
     EXPECT_EQ(received.data_size(MemoryType::HOST), 2 * data_size);
 
     // Nothing on the device to spill.
-    EXPECT_EQ(received.spill(br.get(), data_size), 0UL);
+    EXPECT_EQ(
+        received.spill(
+            br.get(),
+            data_size,
+            rapidsmpf::MemoryType::DEVICE,
+            rapidsmpf::SpillRecorder{*br}
+        ),
+        0UL
+    );
 
-    EXPECT_EQ(received.spill(br.get(), data_size, MemoryType::HOST), data_size);
+    EXPECT_EQ(
+        received.spill(
+            br.get(), data_size, MemoryType::HOST, rapidsmpf::SpillRecorder{*br}
+        ),
+        data_size
+    );
     EXPECT_EQ(received.data_size(MemoryType::HOST), data_size);
     EXPECT_EQ(received.data_size(MemoryType::DISK), data_size);
 
     // DISK has no spill target.
-    EXPECT_EQ(received.spill(br.get(), data_size, MemoryType::DISK), 0UL);
+    EXPECT_EQ(
+        received.spill(
+            br.get(), data_size, MemoryType::DISK, rapidsmpf::SpillRecorder{*br}
+        ),
+        0UL
+    );
 }
 
 TEST(ReceivedChunks, spill_to_full_target_is_partial_without_throwing) {
@@ -251,7 +317,14 @@ TEST(ReceivedChunks, spill_to_full_target_is_partial_without_throwing) {
         )
     );
     std::size_t spilled{1};
-    EXPECT_NO_THROW(spilled = received.spill(br.get(), data_size));
+    EXPECT_NO_THROW(
+        spilled = received.spill(
+            br.get(),
+            data_size,
+            rapidsmpf::MemoryType::DEVICE,
+            rapidsmpf::SpillRecorder{*br}
+        )
+    );
     EXPECT_EQ(spilled, 0UL);
     EXPECT_EQ(received.data_size(MemoryType::DEVICE), data_size);
 }
@@ -278,7 +351,12 @@ TEST(ReceivedChunks, spill_from_pinned_host_to_host) {
     );
     EXPECT_EQ(received.data_size(MemoryType::PINNED_HOST), data_size);
 
-    EXPECT_EQ(received.spill(br.get(), data_size, MemoryType::PINNED_HOST), data_size);
+    EXPECT_EQ(
+        received.spill(
+            br.get(), data_size, MemoryType::PINNED_HOST, rapidsmpf::SpillRecorder{*br}
+        ),
+        data_size
+    );
     EXPECT_EQ(received.data_size(MemoryType::PINNED_HOST), 0UL);
     EXPECT_EQ(received.data_size(MemoryType::HOST), data_size);
 }
@@ -301,7 +379,12 @@ TEST(ReceivedChunks, failed_spill_keeps_the_chunk) {
         )
     );
     try {
-        std::ignore = received.spill(br.get(), data_size);
+        std::ignore = received.spill(
+            br.get(),
+            data_size,
+            rapidsmpf::MemoryType::DEVICE,
+            rapidsmpf::SpillRecorder{*br}
+        );
         GTEST_SKIP() << "the capped pinned pool served " << data_size << " bytes";
     } catch (cuda::cuda_error const&) {
     }
@@ -1167,7 +1250,7 @@ TEST(Shuffler, ReservationContextIsRecorded) {
         chunks.emplace(pid, generate_packed_data(n_elements, 0, stream, *br));
     }
 
-    br->start_reservation_event_recording();
+    br->start_memory_event_recording();
     {
         rapidsmpf::shuffler::Shuffler shuffler(
             comm,
@@ -1190,16 +1273,33 @@ TEST(Shuffler, ReservationContextIsRecorded) {
             );
         }
     }
-    auto batch = br->stop_reservation_event_recording();
+    auto batch = br->stop_memory_event_recording();
 
-    ASSERT_FALSE(batch.events.empty());
-    EXPECT_EQ(batch.dropped_event_count, 0);
+    ASSERT_FALSE(batch.reservation_events.empty());
+    EXPECT_EQ(batch.dropped_reservation_event_count, 0);
     std::int64_t delta_sum = 0;
-    for (auto const& event : batch.events) {
+    for (auto const& event : batch.reservation_events) {
         EXPECT_EQ(event.reservation_context, context);
         delta_sum += event.byte_delta;
     }
     EXPECT_EQ(delta_sum, 0);
+
+    // insert() places incoming device chunks outside device memory inside the
+    // shuffler's own call, so it both triggers and owns the spills.
+    std::size_t placements = 0;
+    EXPECT_EQ(batch.dropped_spill_event_count, 0);
+    for (auto const& event : batch.spill_events) {
+        EXPECT_EQ(event.owner, context);
+        EXPECT_EQ(event.trigger, context);
+        EXPECT_EQ(event.source_type, rapidsmpf::MemoryType::DEVICE);
+        EXPECT_TRUE(
+            event.reason == rapidsmpf::SpillReason::SHUFFLE_PLACEMENT
+            || event.reason == rapidsmpf::SpillReason::SHUFFLE_HEADROOM
+        );
+        placements += event.reason == rapidsmpf::SpillReason::SHUFFLE_PLACEMENT;
+    }
+    // Remote chunks may already have left device memory to become sendable.
+    EXPECT_GE(placements, 1);
 }
 
 TEST(FinishCounterTests, zero_local_partitions_immediately_finished) {

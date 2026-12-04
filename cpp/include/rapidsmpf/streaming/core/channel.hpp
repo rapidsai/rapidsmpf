@@ -86,6 +86,10 @@ class Channel {
      * Suspends if the channel is full.
      *
      * @param msg The msg to send.
+     * @param reservation_context Telemetry attribution of the msg while it is held in
+     * the channel. It is passed to the reservations made to spill the msg and reported
+     * as the owner of its spills. When unattributed, the default context of the
+     * channel's `SpillableMessages` is used.
      * @return A coroutine that evaluates to true if the msg was put into the channel, or
      * false if the channel is shut down or draining. On false, the caller should stop
      * sending. A msg whose send evaluates to false may still be received, if the channel
@@ -93,7 +97,9 @@ class Channel {
      *
      * @throws std::logic_error If the message is empty.
      */
-    [[nodiscard]] coro::task<bool> send(Message msg);
+    [[nodiscard]] coro::task<bool> send(
+        Message msg, ReservationContext reservation_context = {}
+    );
 
     /**
      * @brief Asynchronously receive a message from the channel.
@@ -307,6 +313,8 @@ class ThrottlingAdaptor {
          * ticket.
          *
          * @param msg The msg to send.
+         * @param reservation_context Telemetry attribution of the msg while it is held
+         * in the channel, see `Channel::send`.
          *
          * @return A coroutine that evaluates to a pair of the result of `Channel::send`
          * and a release task to be awaited on.
@@ -336,9 +344,11 @@ class ThrottlingAdaptor {
          * where we can swap the thread out for another one by moving this coroutine to
          * the back of the queue.
          */
-        [[nodiscard]] coro::task<std::pair<bool, coro::task<void>>> send(Message msg) {
+        [[nodiscard]] coro::task<std::pair<bool, coro::task<void>>> send(
+            Message msg, ReservationContext reservation_context = {}
+        ) {
             RAPIDSMPF_EXPECTS(ch_, "Ticket has already been used", std::logic_error);
-            auto sent = co_await ch_->send(std::move(msg));
+            auto sent = co_await ch_->send(std::move(msg), reservation_context);
             ch_ = nullptr;
             if (sent) {
                 co_return {sent, semaphore_->release()};
