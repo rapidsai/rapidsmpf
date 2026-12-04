@@ -659,7 +659,9 @@ TEST(SpillManager, AsyncHeadroomRunsOnTheSpillThread) {
 
     auto future = br->spill_manager().async_spill_to_make_headroom(10_KiB);
     ASSERT_EQ(future.wait_for(std::chrono::seconds{5}), std::future_status::ready);
-    EXPECT_EQ(future.get(), (HeadroomResult{.deficit = 10_KiB, .spilled = 10_KiB}));
+    EXPECT_EQ(
+        future.get().result, (HeadroomResult{.deficit = 10_KiB, .spilled = 10_KiB})
+    );
     EXPECT_NE(spilled_on, std::this_thread::get_id());
     EXPECT_EQ(br->memory_available_for_reservation(MemoryType::DEVICE), 10_KiB);
 
@@ -699,7 +701,7 @@ TEST(SpillManager, AsyncHeadroomRequestsQueuedBehindASpillDoNotSpillAgain) {
         std::unique_lock lock(mutex);
         cv.wait(lock, [&] { return entered; });
     }
-    std::vector<std::future<HeadroomResult>> queued;
+    std::vector<std::future<SpillManager::TypedHeadroomResult>> queued;
     for (int i = 0; i < 8; ++i) {
         queued.push_back(manager.async_spill_to_make_headroom(10_KiB));
     }
@@ -709,10 +711,10 @@ TEST(SpillManager, AsyncHeadroomRequestsQueuedBehindASpillDoNotSpillAgain) {
     }
     cv.notify_all();
 
-    EXPECT_EQ(first.get(), (HeadroomResult{.deficit = 10_KiB, .spilled = 10_KiB}));
+    EXPECT_EQ(first.get().result, (HeadroomResult{.deficit = 10_KiB, .spilled = 10_KiB}));
     for (auto& future : queued) {
         ASSERT_EQ(future.wait_for(std::chrono::seconds{5}), std::future_status::ready);
-        EXPECT_EQ(future.get(), (HeadroomResult{.deficit = 0, .spilled = 0}));
+        EXPECT_EQ(future.get().result, (HeadroomResult{.deficit = 0, .spilled = 0}));
     }
     {
         std::lock_guard lock(mutex);
@@ -742,26 +744,154 @@ TEST(SpillManager, AsyncHeadroomWithoutSpillThreadFailsTheFuture) {
     br->spill_manager().remove_spill_function(fid);
 }
 
-TEST(SpillManager, AsyncHeadroomReportsErrors) {
+TEST(SpillManager, AsyncHeadroomRejectsUnspillableMemoryTypes) {
     auto br = br_at_device_limit(std::chrono::seconds{10}).first;
     auto& manager = br->spill_manager();
 
-    // A memory type that can't be spilled is rejected at once.
     EXPECT_THROW(
         std::ignore = manager.async_spill_to_make_headroom(1_KiB, MemoryType::DISK),
         std::invalid_argument
     );
+    std::vector<MemoryType> const none;
+    EXPECT_THROW(
+        std::ignore = manager.async_spill_to_make_headroom(1_KiB, none),
+        std::invalid_argument
+    );
+    std::vector<MemoryType> const with_disk{MemoryType::DEVICE, MemoryType::DISK};
+    EXPECT_THROW(
+        std::ignore = manager.async_spill_to_make_headroom(1_KiB, with_disk),
+        std::invalid_argument
+    );
+    std::vector<MemoryType> const twice{MemoryType::DEVICE, MemoryType::DEVICE};
+    EXPECT_THROW(
+        std::ignore = manager.async_spill_to_make_headroom(1_KiB, twice),
+        std::invalid_argument
+    );
+}
 
-    // A spill function that throws fails the future.
+TEST(SpillManager, AsyncHeadroomStaysQueuedUntilSomethingIsFreed) {
+    enum class Mode {
+        THROW,
+        FREE_NOTHING,
+        FREE
+    };
+    std::mutex mutex;
+    std::condition_variable cv;
+    Mode mode{Mode::THROW};
+    int calls{0};
+
+    // A long period, so only a new request makes the thread retry.
+    auto [br, limit] = br_at_device_limit(std::chrono::seconds{10});
+    auto& manager = br->spill_manager();
     auto const fid = manager.add_spill_function(
-        [](std::size_t, MemoryType) -> std::size_t {
-            throw std::runtime_error("injected spill failure");
+        [&](std::size_t amount, MemoryType) -> std::size_t {
+            std::lock_guard lock(mutex);
+            ++calls;
+            cv.notify_all();
+            switch (mode) {
+            case Mode::THROW:
+                throw std::runtime_error("injected spill failure");
+            case Mode::FREE_NOTHING:
+                return 0;
+            case Mode::FREE:
+                limit += safe_cast<std::int64_t>(amount);
+                br->set_memory_limit(MemoryType::DEVICE, limit);
+                return amount;
+            }
+            return 0;
         },
         /* priority = */ 0
     );
-    auto future = manager.async_spill_to_make_headroom(10_KiB);
+    auto const wait_for_calls = [&](int n) {
+        std::unique_lock lock(mutex);
+        return cv.wait_for(lock, std::chrono::seconds{5}, [&] { return calls >= n; });
+    };
+    auto const set_mode = [&](Mode m) {
+        std::lock_guard lock(mutex);
+        mode = m;
+    };
+
+    // A throwing spill counts as freeing nothing: the request stays queued, and the
+    // thread doesn't retry it until it is woken.
+    auto first = manager.async_spill_to_make_headroom(10_KiB);
+    ASSERT_TRUE(wait_for_calls(1));
+    EXPECT_EQ(
+        first.wait_for(std::chrono::milliseconds{100}), std::future_status::timeout
+    );
+
+    // A new request wakes the thread. The first request in the queue frees nothing, so
+    // the thread stops there and both stay queued.
+    set_mode(Mode::FREE_NOTHING);
+    auto second = manager.async_spill_to_make_headroom(10_KiB);
+    ASSERT_TRUE(wait_for_calls(2));
+    EXPECT_EQ(
+        second.wait_for(std::chrono::milliseconds{100}), std::future_status::timeout
+    );
+    EXPECT_EQ(first.wait_for(std::chrono::seconds{0}), std::future_status::timeout);
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_EQ(calls, 2);
+    }
+
+    // Once a spill frees memory, every request completes, and only one spills.
+    set_mode(Mode::FREE);
+    auto third = manager.async_spill_to_make_headroom(10_KiB);
+    std::size_t spilled{0};
+    for (auto* future : {&first, &second, &third}) {
+        ASSERT_EQ(future->wait_for(std::chrono::seconds{5}), std::future_status::ready);
+        auto const result = future->get();
+        EXPECT_EQ(result.mem_type, MemoryType::DEVICE);
+        spilled += result.result.spilled;
+    }
+    EXPECT_EQ(spilled, 10_KiB);
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_EQ(calls, 3);
+    }
+
+    manager.remove_spill_function(fid);
+}
+
+TEST(SpillManager, AsyncHeadroomTriesTheSmallestDeficitFirst) {
+    auto br = BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(),
+        PinnedMemoryDisabled,
+        {{MemoryType::DEVICE, 0}, {MemoryType::HOST, 4_KiB}},
+        std::chrono::seconds{10}
+    );
+    auto limit = safe_cast<std::int64_t>(br->device_mr_adaptor().current_allocated());
+    br->set_memory_limit(MemoryType::DEVICE, limit);
+    auto& manager = br->spill_manager();
+
+    // HOST frees nothing, DEVICE frees what is asked.
+    std::vector<std::pair<std::size_t, MemoryType>> calls;  // only the spill thread
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
+            calls.emplace_back(amount, mem_type);
+            if (mem_type == MemoryType::HOST) {
+                return 0;
+            }
+            limit += safe_cast<std::int64_t>(amount);
+            br->set_memory_limit(MemoryType::DEVICE, limit);
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    // HOST has the smaller deficit, so it is tried first, despite the preference for
+    // DEVICE. It frees nothing, so DEVICE is tried next.
+    std::vector<MemoryType> const mem_types{MemoryType::DEVICE, MemoryType::HOST};
+    auto future = manager.async_spill_to_make_headroom(10_KiB, mem_types);
     ASSERT_EQ(future.wait_for(std::chrono::seconds{5}), std::future_status::ready);
-    EXPECT_THROW(std::ignore = future.get(), std::runtime_error);
+    auto const result = future.get();
+    EXPECT_EQ(result.mem_type, MemoryType::DEVICE);
+    EXPECT_EQ(result.result, (HeadroomResult{.deficit = 10_KiB, .spilled = 10_KiB}));
+    EXPECT_EQ(
+        calls,
+        (std::vector<std::pair<std::size_t, MemoryType>>{
+            {6_KiB, MemoryType::HOST}, {10_KiB, MemoryType::DEVICE}
+        })
+    );
 
     manager.remove_spill_function(fid);
 }
@@ -772,7 +902,7 @@ TEST(SpillManager, DestroyingFailsPendingAsyncHeadroomRequests) {
     bool entered{false};
     bool queued{false};
     // Only touched by the spill thread until the destructor has joined it.
-    std::vector<std::future<HeadroomResult>> probes;
+    std::vector<std::future<SpillManager::TypedHeadroomResult>> probes;
 
     auto br = br_at_device_limit().first;
     // A separate manager, so the test can destroy it while `br` stays alive.
@@ -822,7 +952,7 @@ TEST(SpillManager, DestroyingFailsPendingAsyncHeadroomRequests) {
     manager.reset();
 
     // The running spill finishes, everything not started is failed, never run.
-    EXPECT_EQ(first.get(), (HeadroomResult{.deficit = 10_KiB, .spilled = 10_KiB}));
+    EXPECT_EQ(first.get().result, (HeadroomResult{.deficit = 10_KiB, .spilled = 10_KiB}));
     ASSERT_EQ(pending.wait_for(std::chrono::seconds{0}), std::future_status::ready);
     EXPECT_THROW(std::ignore = pending.get(), std::future_error);
     for (auto& probe : probes) {

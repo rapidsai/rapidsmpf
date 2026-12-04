@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <future>
 #include <iostream>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -115,26 +117,59 @@ void SpillManager::periodic_spill(MemoryType mem_type, std::size_t& failures) no
     }
 }
 
+bool SpillManager::try_headroom_request(HeadroomRequest& request) noexcept {
+    try {
+        auto const available = br_->memory_available_for_reservation();
+        // Smallest deficit first, i.e. most available first.
+        std::span const mem_types{request.mem_type_storage.data(), request.num_mem_types};
+        std::ranges::sort(mem_types, std::ranges::greater{}, [&](MemoryType t) {
+            return available[t];
+        });
+        for (auto const mem_type : mem_types) {
+            HeadroomResult result;
+            try {
+                result = spill_to_make_headroom(request.headroom, mem_type);
+            } catch (...) {
+                // Counts as freeing nothing. The periodic check reports spill errors.
+                continue;
+            }
+            if (result.deficit == 0 || result.spilled > 0) {
+                request.promise.set_value({.mem_type = mem_type, .result = result});
+                return true;
+            }
+        }
+    } catch (...) {
+        // Reading the availability failed; try again later.
+    }
+    return false;
+}
+
 void SpillManager::run_headroom_requests() noexcept {
     std::deque<HeadroomRequest> requests;
     {
         std::lock_guard const lock(headroom_requests_mutex_);
         requests.swap(headroom_requests_);
     }
-    for (auto& request : requests) {
-        if (periodic_spill_thread_->is_stopping()) {
-            // Destruction has begun, so don't start another spill.
-            request.promise.set_exception(broken_promise());
-            continue;
-        }
-        try {
-            request.promise.set_value(
-                spill_to_make_headroom(request.headroom, request.mem_type)
-            );
-        } catch (...) {
-            request.promise.set_exception(std::current_exception());
+    std::optional<HeadroomRequest> freed_nothing;
+    // Once stopping, don't start another spill; the destructor fails what is left.
+    while (!requests.empty() && !periodic_spill_thread_->is_stopping()) {
+        auto request = std::move(requests.front());
+        requests.pop_front();
+        if (!try_headroom_request(request)) {
+            // Spilling now would most likely free nothing for the rest either. Retry
+            // on the next iteration, the others first.
+            freed_nothing.emplace(std::move(request));
+            break;
         }
     }
+    // Untried first, then those queued meanwhile, then the one that freed nothing. Only
+    // those queued meanwhile, usually few, are moved under the lock.
+    std::lock_guard const lock(headroom_requests_mutex_);
+    std::ranges::move(headroom_requests_, std::back_inserter(requests));
+    if (freed_nothing.has_value()) {
+        requests.push_back(std::move(*freed_nothing));
+    }
+    headroom_requests_.swap(requests);
 }
 
 void SpillManager::fail_headroom_requests() noexcept {
@@ -146,6 +181,37 @@ void SpillManager::fail_headroom_requests() noexcept {
     for (auto& request : requests) {
         request.promise.set_exception(broken_promise());
     }
+}
+
+std::future<SpillManager::TypedHeadroomResult> SpillManager::submit_headroom_request(
+    std::int64_t headroom, std::span<MemoryType const> mem_types
+) {
+    HeadroomRequest request{
+        .headroom = headroom,
+        .mem_type_storage = {},
+        .num_mem_types = safe_cast<std::uint8_t>(mem_types.size())
+    };
+    std::ranges::copy(mem_types, request.mem_type_storage.begin());
+    auto future = request.promise.get_future();
+    std::lock_guard const lock(headroom_requests_mutex_);
+    // Reject a request that no thread will ever run. The loop marks itself failed
+    // before calling its error handler, which fails the queued requests. So a request
+    // queued before the failure is failed by the handler, and one that arrives after it
+    // sees the failure here. Likewise once stopping, which a spill function running
+    // during destruction can see. Either way, no request is left queued for a thread
+    // that will never run it.
+    if (!periodic_spill_thread_.has_value() || periodic_spill_thread_->is_stopping()
+        || periodic_spill_thread_->error() != nullptr)
+    {
+        request.promise.set_exception(broken_promise());
+        return future;
+    }
+    headroom_requests_.push_back(std::move(request));
+    // Resuming under the lock is not needed for correctness: a pause only happens with
+    // an empty queue, so after the thread has taken this request, and the resume below
+    // then costs at most one extra iteration.
+    periodic_spill_thread_->resume();
+    return future;
 }
 
 void SpillManager::pause_spill_thread_if_idle() noexcept {
@@ -277,33 +343,28 @@ SpillManager::HeadroomResult SpillManager::spill_to_make_headroom(
     return {.deficit = deficit, .spilled = spill_unsafe(deficit, mem_type)};
 }
 
-std::future<SpillManager::HeadroomResult> SpillManager::async_spill_to_make_headroom(
+std::future<SpillManager::TypedHeadroomResult> SpillManager::async_spill_to_make_headroom(
     std::int64_t headroom, MemoryType mem_type
 ) {
     expect_spillable(mem_type);
-    std::promise<HeadroomResult> promise;
-    auto future = promise.get_future();
-    std::lock_guard const lock(headroom_requests_mutex_);
-    // Reject a request that no thread will ever run. The loop marks itself failed before
-    // calling its error handler, which fails the queued requests. So a request queued
-    // before the failure is failed by the handler, and one that arrives after it sees
-    // the failure here. Likewise once stopping, which a spill function running during
-    // destruction can see. Either way, no request is left queued for a thread that will
-    // never run it.
-    if (!periodic_spill_thread_.has_value() || periodic_spill_thread_->is_stopping()
-        || periodic_spill_thread_->error() != nullptr)
-    {
-        promise.set_exception(broken_promise());
-        return future;
-    }
-    headroom_requests_.push_back(
-        {.headroom = headroom, .mem_type = mem_type, .promise = std::move(promise)}
+    return submit_headroom_request(headroom, {&mem_type, 1});
+}
+
+std::future<SpillManager::TypedHeadroomResult> SpillManager::async_spill_to_make_headroom(
+    std::int64_t headroom, std::span<MemoryType const> mem_types
+) {
+    RAPIDSMPF_EXPECTS(
+        !mem_types.empty(), "no memory type to make headroom in", std::invalid_argument
     );
-    // Resuming under the lock is not needed for correctness: a pause only happens with an
-    // empty queue, so after the thread has taken this request, and the resume below then
-    // costs at most one extra iteration.
-    periodic_spill_thread_->resume();
-    return future;
+    for (auto const mem_type : mem_types) {
+        expect_spillable(mem_type);
+        RAPIDSMPF_EXPECTS(
+            std::ranges::count(mem_types, mem_type) == 1,
+            "memory type " + std::string{to_string(mem_type)} + " given more than once",
+            std::invalid_argument
+        );
+    }
+    return submit_headroom_request(headroom, mem_types);
 }
 
 }  // namespace rapidsmpf

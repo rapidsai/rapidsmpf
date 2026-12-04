@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <compare>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 
 #include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/pausable_thread_loop.hpp>
@@ -70,6 +72,18 @@ class SpillManager {
         /// @brief Member-wise comparison, `deficit` first.
         /// @return The ordering of the two results.
         auto operator<=>(HeadroomResult const&) const = default;
+    };
+
+    /// @brief What an asynchronous headroom request found and did.
+    struct TypedHeadroomResult {
+        /// The memory type that had room, or in which memory was spilled.
+        MemoryType mem_type;
+        /// What the request found and did in that memory type.
+        HeadroomResult result;
+
+        /// @brief Member-wise comparison, `mem_type` first.
+        /// @return The ordering of the two results.
+        auto operator<=>(TypedHeadroomResult const&) const = default;
     };
 
     /**
@@ -178,20 +192,27 @@ class SpillManager {
     /**
      * @brief Asks the periodic spill thread to make headroom, without waiting for it.
      *
-     * Queues a request to run `spill_to_make_headroom()` with the same arguments and
-     * wakes the periodic spill thread, which runs the queued requests before its periodic
-     * check. Queueing never waits for a running spill. Each request reads its deficit
-     * under the spill lock when it runs, so requests queued behind a spill that already
-     * made the headroom resolve without spilling again.
+     * Queues a request and wakes the periodic spill thread, which runs the queued
+     * requests before its periodic check. Queueing never waits for a running spill. A
+     * request runs `spill_to_make_headroom()` and completes once @p mem_type has room or
+     * the spill freed something. Each request reads its deficit under the spill lock, so
+     * requests queued behind a spill that already made the headroom complete without
+     * spilling again.
      *
-     * The future fails in two ways, which callers can tell apart:
-     * - A `std::future_error` whose code is `std::future_errc::broken_promise` means
-     *   that no request will run, now or later: there is no periodic spill thread
-     *   (`periodic_spill_check` is `std::nullopt`), that thread has failed, or the spill
-     *   manager is being destroyed. The request is never run inline; use
-     *   `spill_to_make_headroom()` to spill on the calling thread.
-     * - Any other exception is the error a spill function threw while running this
-     *   request. A later request may succeed.
+     * If the spill frees nothing, the request stays queued and the thread stops running
+     * requests until its next iteration, after the next spill period or when a new
+     * request wakes it. The request then goes behind the other queued requests, so they
+     * are tried first. A spill function that throws counts as freeing nothing; the
+     * periodic check reports its error. So the future stays pending as long as nothing
+     * in @p mem_type can be spilled, and a request that cannot free memory costs at most
+     * one spill per iteration of the thread. Dropping the future does not cancel the
+     * request: it completes once there is room, without spilling more than its deficit.
+     *
+     * The future fails only with a `std::future_error` whose code is
+     * `std::future_errc::broken_promise`, which means that the request will never run:
+     * there is no periodic spill thread (`periodic_spill_check` is `std::nullopt`), that
+     * thread has failed, or the spill manager is being destroyed. The request is never
+     * run inline; use `spill_to_make_headroom()` to spill on the calling thread.
      *
      * Must not be called concurrently with or after the destruction of the spill
      * manager, see `~SpillManager()`.
@@ -200,14 +221,35 @@ class SpillManager {
      * `spill_to_make_headroom()`.
      * @param mem_type The memory type to make headroom in, `MemoryType::DEVICE` by
      * default.
-     * @return A future holding the result of `spill_to_make_headroom()`, or one of the
-     * exceptions above.
+     * @return A future holding the room found or the memory spilled, or
+     * `broken_promise`.
      *
      * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
      * into, i.e. `MemoryType::DISK`. Thrown at once, not through the future.
      */
-    [[nodiscard]] std::future<HeadroomResult> async_spill_to_make_headroom(
+    [[nodiscard]] std::future<TypedHeadroomResult> async_spill_to_make_headroom(
         std::int64_t headroom = 0, MemoryType mem_type = MemoryType::DEVICE
+    );
+
+    /**
+     * @brief Asks the periodic spill thread to make headroom in any of several memory
+     * types, without waiting for it.
+     *
+     * Like the single-type overload, but each time the request runs, it tries the types
+     * in order of their deficit, smallest first, until one has room or a spill of it
+     * frees something. It stays queued if none does.
+     *
+     * @param headroom The target amount of headroom (in bytes).
+     * @param mem_types The memory types to make headroom in. Must not be empty or hold
+     * a type twice.
+     * @return A future holding the room found or the memory spilled, or
+     * `broken_promise`.
+     *
+     * @throws std::invalid_argument if @p mem_types is empty, holds a type twice, or
+     * holds a memory type that has no lower memory type to spill into. Thrown at once.
+     */
+    [[nodiscard]] std::future<TypedHeadroomResult> async_spill_to_make_headroom(
+        std::int64_t headroom, std::span<MemoryType const> mem_types
     );
 
     /**
@@ -264,15 +306,44 @@ class SpillManager {
     /// @brief A request of `async_spill_to_make_headroom()`.
     struct HeadroomRequest {
         std::int64_t headroom;  ///< The headroom to make.
-        MemoryType mem_type;  ///< The memory type to make it in.
-        std::promise<HeadroomResult> promise;  ///< Receives the result.
+        /// The memory types to make it in, distinct, in the order of the last attempt
+        /// (the caller's order before the first). Only the first `num_mem_types` are
+        /// used.
+        std::array<MemoryType, ADDRESSABLE_MEMORY_TYPES.size()> mem_type_storage;
+        std::uint8_t num_mem_types;  ///< How many of `mem_type_storage` are used.
+        std::promise<TypedHeadroomResult> promise;  ///< Receives the result.
     };
 
     /**
-     * @brief Run the queued headroom requests, fulfilling their promises.
+     * @brief Queue a request and wake the spill thread, or fail the request if no
+     * thread will run it.
      *
-     * Takes the whole queue at once, so requests queued meanwhile wait for the next call.
-     * Runs on the periodic spill thread.
+     * @param headroom The headroom to make.
+     * @param mem_types The memory types to make it in, already validated: distinct and
+     * spillable, so at most `ADDRESSABLE_MEMORY_TYPES.size()`.
+     * @return The future of the request.
+     */
+    [[nodiscard]] std::future<TypedHeadroomResult> submit_headroom_request(
+        std::int64_t headroom, std::span<MemoryType const> mem_types
+    );
+
+    /**
+     * @brief Try to make the headroom of @p request, completing it on success.
+     *
+     * Tries its memory types in order of their deficit, smallest first.
+     *
+     * @param request The request.
+     * @return True if a type had room or a spill of it freed something, in which case
+     * the promise is fulfilled. False if every spill freed nothing or threw.
+     */
+    [[nodiscard]] bool try_headroom_request(HeadroomRequest& request) noexcept;
+
+    /**
+     * @brief Run the queued headroom requests, until one frees nothing.
+     *
+     * Takes the whole queue at once, so requests queued meanwhile wait for the next
+     * call. The request that freed nothing is put back behind all others, the requests
+     * not yet tried in front of it. Runs on the periodic spill thread.
      */
     void run_headroom_requests() noexcept;
 
