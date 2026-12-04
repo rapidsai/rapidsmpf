@@ -161,10 +161,11 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
         /// Spills may be requested in any memory type: none was requested yet, one is
         /// running, or the last one made room or found room already.
         ACTIVE,
-        /// The last spill found a deficit but spilled nothing, so the next request
-        /// skips its memory type.
+        /// The last spill found a deficit but spilled nothing, or a spill function
+        /// failed, so the next request skips its memory type.
         FREED_NOTHING,
-        /// A spill failed (e.g. no periodic spill thread), so no more are requested.
+        /// No spill will ever run (no periodic spill thread, or it has failed or is
+        /// shutting down), so no more are requested.
         FAILED,
     };
 
@@ -355,8 +356,10 @@ class TagMetadataPayloadExchange : public MetadataPayloadExchange {
      * @brief Ask the spill manager for room for a message whose allocation failed.
      *
      * Does nothing while an earlier request for @p tag_msg is still running. Otherwise,
-     * reads the result of that request, if any. If it failed (e.g. there is no periodic
-     * spill thread), no more spills are requested for @p tag_msg. Then, unless a
+     * reads the result of that request, if any. If no request will ever run (it failed
+     * with `broken_promise`, e.g. there is no periodic spill thread), no more spills are
+     * requested for @p tag_msg. A spill function that failed counts as having spilled
+     * nothing. Then, unless a
      * reservable addressable memory type already has room in a snapshot of
      * `BufferResource::memory_available_for_reservation()`, requests headroom for the
      * payload, with `SpillManager::async_spill_to_make_headroom()`, in the type with the

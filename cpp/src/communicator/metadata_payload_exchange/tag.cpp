@@ -336,8 +336,10 @@ void TagMetadataPayloadExchange::receive_metadata() {
                 // allocate when no earlier message from this peer is still waiting.
                 state.num_awaiting_buffer++;
                 total_awaiting_buffer_++;
-                if (state.num_awaiting_buffer == 1) {
-                    try_attach_receive_buffer(tag_msg, AllocationMode::MAY_FAIL);
+                if (state.num_awaiting_buffer == 1
+                    && !try_attach_receive_buffer(tag_msg, AllocationMode::MAY_FAIL))
+                {
+                    request_spill(tag_msg);
                 }
                 if (tag_msg.is_awaiting_buffer() && !allocation_stall_start_.has_value())
                 {
@@ -381,10 +383,11 @@ TagMetadataPayloadExchange::setup_data_receives() {
 
             if (payload_size > 0) {
                 // Allocate the buffer if this message is still waiting for one. If that
-                // fails, break for this rank and retry on a later call.
+                // fails, ask for room, break for this rank and retry on a later call.
                 if (tag_msg.is_awaiting_buffer()
                     && !try_attach_receive_buffer(tag_msg, AllocationMode::MAY_FAIL))
                 {
+                    request_spill(tag_msg);
                     break;
                 }
 
@@ -488,7 +491,6 @@ bool TagMetadataPayloadExchange::try_attach_receive_buffer(
             "receive buffer allocator returned nullptr although it must succeed",
             std::runtime_error
         );
-        request_spill(tag_msg);
         return false;
     }
     tag_msg.message->set_data(std::move(buffer));
@@ -527,7 +529,8 @@ void TagMetadataPayloadExchange::force_allocation_progress_if_stalled() {
     RAPIDSMPF_EXPECTS(oldest != nullptr, "no message is waiting for a buffer");
     // The oldest message may not have been tried since the last allocation succeeded,
     // for example when it waited behind an earlier message from the same peer. Only
-    // force it if a normal allocation fails.
+    // force it if a normal allocation fails. No spill is requested for it, since it is
+    // forced right away.
     if (try_attach_receive_buffer(*oldest, AllocationMode::MAY_FAIL)) {
         return;
     }
@@ -550,10 +553,14 @@ void TagMetadataPayloadExchange::request_spill(TagMessage& tag_msg) {
             if (result.deficit > 0 && result.spilled == 0) {
                 tag_msg.spill_state = SpillState::FREED_NOTHING;
             }
-        } catch (...) {
-            // E.g. no periodic spill thread, or the spill manager is shutting down.
+        } catch (std::future_error const&) {
+            // No request will ever run: no periodic spill thread, or it has failed or
+            // is shutting down.
             tag_msg.spill_state = SpillState::FAILED;
             return;
+        } catch (...) {
+            // A spill function failed. That may pass, so try another type next.
+            tag_msg.spill_state = SpillState::FREED_NOTHING;
         }
     }
     auto const size = safe_cast<std::int64_t>(tag_msg.expected_payload_size);
