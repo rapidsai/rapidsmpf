@@ -39,9 +39,11 @@ RankInfo make_info(
     std::uint64_t node_id,
     FsType fs_type = FsType::LOCAL,
     std::uint64_t mount_id = 0,
-    std::uint64_t mount_ns = 1
+    std::uint64_t mount_ns = 1,
+    std::uint32_t uid = 1000
 ) {
     RankInfo info{};
+    info.uid = uid;
     info.rank = rank;
     info.node_id = node_id;
     info.mount_ns = mount_ns;
@@ -91,6 +93,74 @@ TEST(RankTopologyLocal, SpillVisibilityRule) {
     // files on a network mount of a rank on another node.
     EXPECT_TRUE(visible(make_info(0, 7, FsType::NONE), make_info(1, 7)));
     EXPECT_FALSE(visible(make_info(0, 8, FsType::NONE), nfs_b));
+
+    // Ranks of different users cannot open each other's (mode 0700) files, on a node or
+    // on a network mount.
+    EXPECT_FALSE(visible(make_info(0, 7, FsType::LOCAL, 0, 1, 1001), peer));
+    EXPECT_FALSE(visible(make_info(0, 7, FsType::NETWORK, 42, 1, 1001), nfs_b));
+
+    // An unknown mount namespace (0) never matches, not even another unknown one. The
+    // network mount rule does not use it.
+    EXPECT_FALSE(visible(
+        make_info(0, 7, FsType::LOCAL, 0, 0), make_info(1, 7, FsType::LOCAL, 0, 0)
+    ));
+    EXPECT_TRUE(visible(
+        make_info(0, 7, FsType::NETWORK, 42, 0), make_info(1, 8, FsType::NETWORK, 42, 0)
+    ));
+}
+
+TEST(RankTopologyLocal, SpillVisibilityOfAnyPair) {
+    // Ranks 0 and 1 share a node, rank 2 is on another node. Rank 0 has no disk.
+    RankTopology const topo{
+        2, {make_info(0, 7, FsType::NONE), make_info(1, 7), make_info(2, 8)}
+    };
+    // The one-argument form is shorthand for the calling rank as the owner.
+    for (Rank reader = 0; reader < 3; ++reader) {
+        EXPECT_EQ(
+            topo.can_read_spill_files(reader), topo.can_read_spill_files(2, reader)
+        );
+    }
+    // The receiver can evaluate the predicate for another rank's files.
+    EXPECT_FALSE(topo.can_read_spill_files(1, 2));
+    EXPECT_TRUE(topo.can_read_spill_files(1, 0));
+    EXPECT_FALSE(topo.can_read_spill_files(0, 1));  // Rank 0 has no disk.
+    EXPECT_THROW(std::ignore = topo.can_read_spill_files(3, 0), std::out_of_range);
+    EXPECT_THROW(std::ignore = topo.can_read_spill_files(0, -1), std::out_of_range);
+}
+
+TEST(RankTopologyLocal, SameSpillMount) {
+    auto const same = [](RankInfo a, RankInfo b) {
+        a.rank = 0;
+        b.rank = 1;
+        return RankTopology{0, {a, b}}.same_spill_mount(0, 1);
+    };
+    // Local mounts compare within a node and a mount namespace only.
+    EXPECT_TRUE(
+        same(make_info(0, 7, FsType::LOCAL, 5), make_info(1, 7, FsType::LOCAL, 5))
+    );
+    EXPECT_FALSE(
+        same(make_info(0, 7, FsType::LOCAL, 5), make_info(1, 7, FsType::LOCAL, 6))
+    );
+    EXPECT_FALSE(
+        same(make_info(0, 7, FsType::LOCAL, 5), make_info(1, 8, FsType::LOCAL, 5))
+    );
+    EXPECT_FALSE(
+        same(make_info(0, 7, FsType::LOCAL, 5, 1), make_info(1, 7, FsType::LOCAL, 5, 2))
+    );
+    EXPECT_FALSE(
+        same(make_info(0, 7, FsType::LOCAL, 5, 0), make_info(1, 7, FsType::LOCAL, 5, 0))
+    );
+    // An unknown mount (0) never matches.
+    EXPECT_FALSE(same(make_info(0, 7), make_info(1, 7)));
+    // Network mounts compare across nodes.
+    EXPECT_TRUE(
+        same(make_info(0, 7, FsType::NETWORK, 42), make_info(1, 8, FsType::NETWORK, 42))
+    );
+    // Ranks without a disk, or with different kinds of filesystem.
+    EXPECT_FALSE(same(make_info(0, 7, FsType::NONE), make_info(1, 7, FsType::NONE)));
+    EXPECT_FALSE(
+        same(make_info(0, 7, FsType::LOCAL, 5), make_info(1, 7, FsType::NETWORK, 5))
+    );
 }
 
 TEST(RankTopologyLocal, ConstructorValidatesRanks) {
@@ -139,6 +209,8 @@ TEST(RankTopology, CreateWithoutDisk) {
     EXPECT_NE(local.node_id, 0);
     EXPECT_NE(local.mount_ns, 0);
     EXPECT_GE(local.gpu_device, 0);
+    EXPECT_FALSE(local.gpu_pci_bus_id_view().empty());
+    EXPECT_EQ(local.uid, static_cast<std::uint32_t>(::geteuid()));
     EXPECT_EQ(local.spill_dir.fs_type, FsType::NONE);
     EXPECT_EQ(local.spill_dir.mount_id, 0);
 
@@ -166,18 +238,20 @@ TEST(RankTopology, CreateWithDisk) {
 
     // The test temp dir may itself be on a network filesystem.
     auto const& local = topo->local();
-    if (local.spill_dir.fs_type == FsType::LOCAL) {
-        EXPECT_EQ(local.spill_dir.mount_id, 0);
-    } else {
-        EXPECT_EQ(local.spill_dir.fs_type, FsType::NETWORK);
-        EXPECT_NE(local.spill_dir.mount_id, 0);
-    }
+    EXPECT_TRUE(
+        local.spill_dir.fs_type == FsType::LOCAL
+        || local.spill_dir.fs_type == FsType::NETWORK
+    );
+    // The mount of the directory was found in this host's mount table.
+    EXPECT_NE(local.spill_dir.mount_id, 0);
 
     for (Rank r = 0; r < comm->nranks(); ++r) {
         EXPECT_TRUE(topo->info(r).has_disk());
         // All test ranks run on this machine, so they share the node and, in these tests,
         // the mount namespace.
         EXPECT_TRUE(topo->can_read_spill_files(r));
+        EXPECT_TRUE(topo->can_read_spill_files(r, comm->rank()));
+        EXPECT_TRUE(topo->same_spill_mount(r, comm->rank()));
     }
 }
 
@@ -207,9 +281,10 @@ TEST(RankTopology, CreateSingleRank) {
 TEST(SpillDirClassificationTest, ClassifiesByTheDeepestMount) {
     std::vector<Mount> const mounts{
         {"/", "nfs4", "srv:/root"},  // NFS root (diskless node).
-        {"/tmp", "tmpfs", "tmpfs"},
+        {"/tmp", "tmpfs", "tmpfs", "/", 21, "0:21"},
         {"/home", "nfs4", "srv:/home"},
-        {"/home/scratch", "ext4", "/dev/nvme0n1"},  // Local disk under the NFS home.
+        // Local disk under the NFS home.
+        {"/home/scratch", "ext4", "/dev/nvme0n1", "/", 22, "259:1"},
         {"/home/scratch/remote", "lustre", "mgs@tcp:/fs"},  // Network under local.
     };
     auto const classify = [&](char const* dir) {
@@ -219,7 +294,6 @@ TEST(SpillDirClassificationTest, ClassifiesByTheDeepestMount) {
     EXPECT_EQ(classify("/var/spill").fs_type, FsType::NETWORK);
     EXPECT_EQ(classify("/home/u/spill").fs_type, FsType::NETWORK);
     EXPECT_EQ(classify("/tmp/spill").fs_type, FsType::LOCAL);
-    EXPECT_EQ(classify("/tmp/spill").mount_id, 0u);
     EXPECT_EQ(classify("/home/scratch/spill").fs_type, FsType::LOCAL);
     EXPECT_EQ(classify("/home/scratch/remote/spill").fs_type, FsType::NETWORK);
     // Matching is by path component, not by string prefix.
@@ -228,6 +302,24 @@ TEST(SpillDirClassificationTest, ClassifiesByTheDeepestMount) {
     // Different network mounts have different fingerprints.
     EXPECT_NE(classify("/var/spill").mount_id, classify("/home/u/spill").mount_id);
     EXPECT_NE(classify("/var/spill").mount_id, 0u);
+
+    // Local mounts have a fingerprint as well, which tells them apart.
+    EXPECT_NE(classify("/tmp/spill").mount_id, 0u);
+    EXPECT_NE(classify("/tmp/spill").mount_id, classify("/home/scratch/spill").mount_id);
+    EXPECT_EQ(classify("/tmp/a").mount_id, classify("/tmp/b/c").mount_id);
+}
+
+TEST(SpillDirClassificationTest, BindMountsOfOneFilesystemAreDifferentLocalMounts) {
+    // Two bind mounts of one filesystem have the same device but different mount IDs,
+    // and `rename(2)` fails between them.
+    std::vector<Mount> const mounts{
+        {"/a", "ext4", "/dev/sdb", "/", 40, "8:16"},
+        {"/b", "ext4", "/dev/sdb", "/data", 41, "8:16"},
+    };
+    EXPECT_NE(
+        detail::classify_spill_dir("/a/x", mounts).mount_id,
+        detail::classify_spill_dir("/b/x", mounts).mount_id
+    );
 }
 
 TEST(SpillDirClassificationTest, BindMountsOfDifferentRootsHaveDifferentFingerprints) {
@@ -253,5 +345,7 @@ TEST(SpillDirClassificationTest, LaterMountWinsOnTheSameMountPoint) {
 }
 
 TEST(SpillDirClassificationTest, NoMountsIsLocal) {
-    EXPECT_EQ(detail::classify_spill_dir("/data/x", {}).fs_type, FsType::LOCAL);
+    auto const info = detail::classify_spill_dir("/data/x", {});
+    EXPECT_EQ(info.fs_type, FsType::LOCAL);
+    EXPECT_EQ(info.mount_id, 0u);  // The mount is unknown.
 }

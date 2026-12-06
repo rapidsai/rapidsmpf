@@ -26,13 +26,17 @@ class BufferResource;
  * share its node, and whether another rank can read the spill files it writes. The latter
  * is the basis for handing disk buffers over by path instead of sending their bytes.
  *
- * Spill-file visibility is decided by a rule, not by testing files. The calling rank is
- * the owner of the files and must have a `DiskResource`. Another rank, the `reader`, can
- * read them if either
- *  - the reader is on the same node and in the same mount namespace as the owner (the
- *    reader needs no `DiskResource` of its own), or
- *  - the spill directories of both ranks are on the same network mount (same filesystem
+ * Spill-file visibility is decided by a rule, not by testing files. The owner of the
+ * files must have a `DiskResource`. Another rank, the `reader`, can read them if it runs
+ * as the same user (spill directories are only accessible to their owner) and either
+ *  - is on the same node and in the same mount namespace as the owner (the reader needs
+ *    no `DiskResource` of its own), or
+ *  - has its spill directory on the same network mount as the owner (same filesystem
  *    type, source, mount root and mount point), so the reader needs a `DiskResource` too.
+ *
+ * Whether a file can be moved between two spill directories with `rename(2)` is a
+ * different question, which `same_spill_mount()` answers: `rename` fails across mounts,
+ * even two bind mounts of one filesystem.
  *
  * The spill directory is classified by its canonical path (symlinks resolved), because
  * that is where the files are. A node-local symlink into a network mount is therefore
@@ -67,12 +71,19 @@ class RankTopology {
      * @brief Filesystem kind and mount fingerprint of a rank's spill directory.
      */
     struct SpillDirInfo {
-        /// Fingerprint of the network mount holding the spill directory: a hash of the
-        /// filesystem type, the mount source, the mount root (which tells bind mounts of
-        /// different subdirectories of one export apart) and the mount point. Two ranks
-        /// with the same non-zero value see the same files at the same canonical absolute
-        /// paths (symlinks resolved, see `RankTopology`). Zero unless
-        /// `fs_type == FsType::NETWORK`.
+        /// Fingerprint of the mount holding the spill directory, or zero if there is no
+        /// spill directory or its mount could not be determined.
+        ///
+        /// For a network mount it is a hash of the filesystem type, the mount source,
+        /// the mount root (which tells bind mounts of different subdirectories of one
+        /// export apart) and the mount point. Two ranks with the same value see the same
+        /// files at the same canonical absolute paths (symlinks resolved, see
+        /// `RankTopology`), on any node.
+        ///
+        /// For a local mount it is a hash of the filesystem type, the mount ID and the
+        /// device number. Mount IDs are only unique within a mount namespace, so the
+        /// value is only comparable between ranks on the same node and in the same mount
+        /// namespace.
         std::uint64_t mount_id;
 
         /// Kind of filesystem holding the spill directory.
@@ -88,12 +99,16 @@ class RankTopology {
     struct RankInfo {
         /// Identifies the node: a hash of the kernel boot id, so ranks in different
         /// containers on the same machine share a node. Falls back to a hash of the
-        /// hostname if the boot id cannot be read.
+        /// hostname if the boot id cannot be read. It means "same kernel" only: it does
+        /// not imply that two ranks can use node-local IPC such as Unix sockets, pids or
+        /// file descriptor passing, which also needs the same network and PID namespaces
+        /// and the same user.
         std::uint64_t node_id;
 
-        /// Mount-namespace id (inode of `/proc/self/ns/mnt`). Processes on the same node
-        /// but in different containers usually have different mount namespaces, and may
-        /// see different files at the same path.
+        /// Mount-namespace id (inode of `/proc/self/ns/mnt`), or zero if it could not be
+        /// read, in which case the namespace is unknown. Processes on the same node but
+        /// in different containers usually have different mount namespaces, and may see
+        /// different files at the same path.
         std::uint64_t mount_ns;
 
         /// Filesystem kind and mount fingerprint of the spill directory.
@@ -107,8 +122,18 @@ class RankTopology {
         Rank rank;
 
         /// CUDA device ordinal of the rank (`cudaGetDevice()`), or -1 if it has none. The
-        /// ordinal is relative to the rank's `CUDA_VISIBLE_DEVICES`.
+        /// ordinal is relative to the rank's `CUDA_VISIBLE_DEVICES`, so it does not
+        /// identify a GPU across ranks. Use `gpu_pci_bus_id` for that.
         std::int32_t gpu_device;
+
+        /// PCI bus id of the rank's GPU (e.g. "0000:01:00.0"), NUL-terminated, or empty
+        /// if the rank has no GPU. Unlike the ordinal, it identifies a GPU across ranks
+        /// on a node.
+        std::array<char, 16> gpu_pci_bus_id;
+
+        /// Effective user id of the rank. Spill directories are only accessible to their
+        /// owner, so ranks can only read each other's spill files if their uids match.
+        std::uint32_t uid;
 
         /**
          * @brief Get the hostname.
@@ -116,6 +141,13 @@ class RankTopology {
          * @return A view of the NUL-terminated hostname.
          */
         [[nodiscard]] std::string_view hostname_view() const noexcept;
+
+        /**
+         * @brief Get the PCI bus id of the GPU.
+         *
+         * @return A view of the NUL-terminated PCI bus id, empty if the rank has no GPU.
+         */
+        [[nodiscard]] std::string_view gpu_pci_bus_id_view() const noexcept;
 
         /**
          * @brief Whether the rank has a `DiskResource`.
@@ -237,17 +269,51 @@ class RankTopology {
     }
 
     /**
-     * @brief Whether a rank can read the spill files written by the calling rank.
+     * @brief Whether a rank can read the spill files written by another rank.
      *
-     * The calling rank is the owner of the files. Without a `DiskResource` it has no
-     * files, so the result is false for every reader. Otherwise @p reader can read them
-     * if it is on the same node and in the same mount namespace (a reader without a
-     * `DiskResource` qualifies), or if both ranks have their spill directory on the same
-     * network mount (the reader must have a `DiskResource` too).
+     * Without a `DiskResource` the owner has no files, so the result is false for every
+     * reader. Otherwise @p reader can read them if it runs as the same user as the owner
+     * and either
+     *  - it is on the same node and in the same mount namespace (a reader without a
+     *    `DiskResource` qualifies). A mount namespace that could not be read counts as
+     *    unknown, so it never matches, or
+     *  - both ranks have their spill directory on the same network mount (the reader
+     *    must have a `DiskResource` too).
      *
      * The answer holds for the canonical path of a file (symlinks resolved), not for the
      * spelling of `DiskResource::directory()`, which may go through a node-local symlink
-     * that the reader does not have.
+     * that the reader does not have. It is also only about the path being visible. On NFS
+     * another client is only guaranteed to see the data of a file once the writer has
+     * closed it, so whoever hands a file over must close it (and, where needed, sync it)
+     * before sending the path.
+     *
+     * Every rank holds the information of all ranks, so both sides of a pair can
+     * evaluate this for either direction.
+     *
+     * @param owner The rank that wrote the files.
+     * @param reader The rank that would open the file.
+     * @return True if @p reader is expected to see the files of @p owner at the same
+     * canonical absolute paths.
+     *
+     * @throws std::out_of_range If either rank is not valid.
+     */
+    [[nodiscard]] bool can_read_spill_files(Rank owner, Rank reader) const {
+        auto const& o = info(owner);
+        auto const& r = info(reader);
+        if (!o.has_disk() || r.uid != o.uid) {
+            return false;
+        }
+        bool const same_fs_view =
+            (r.node_id == o.node_id) && (o.mount_ns != 0) && (r.mount_ns == o.mount_ns);
+        bool const same_network_mount = r.spill_is_network_fs() && o.spill_is_network_fs()
+                                        && r.spill_dir.mount_id == o.spill_dir.mount_id;
+        return same_fs_view || same_network_mount;
+    }
+
+    /**
+     * @brief Whether a rank can read the spill files written by the calling rank.
+     *
+     * Shorthand for `can_read_spill_files(local().rank, reader)`.
      *
      * @param reader The rank that would open the file.
      * @return True if @p reader is expected to see the files of the calling rank at the
@@ -256,15 +322,37 @@ class RankTopology {
      * @throws std::out_of_range If @p reader is not a valid rank.
      */
     [[nodiscard]] bool can_read_spill_files(Rank reader) const {
-        auto const& o = local();
-        if (!o.has_disk()) {
+        return can_read_spill_files(rank_, reader);
+    }
+
+    /**
+     * @brief Whether the spill directories of two ranks are on the same mount.
+     *
+     * A file can only be moved between two directories with `rename(2)` if they are on
+     * the same mount; across mounts, even two bind mounts of one filesystem, it fails
+     * with `EXDEV`. This is a necessary condition only: the ranks must also be able to
+     * access each other's directory, see `can_read_spill_files()`.
+     *
+     * Both ranks need a `DiskResource` whose mount could be determined. A local mount is
+     * only comparable within a mount namespace, so two ranks with local spill
+     * directories must be on the same node and in the same, known, mount namespace.
+     *
+     * @param a A rank.
+     * @param b A rank.
+     * @return True if the spill directories of @p a and @p b are on the same mount.
+     *
+     * @throws std::out_of_range If either rank is not valid.
+     */
+    [[nodiscard]] bool same_spill_mount(Rank a, Rank b) const {
+        auto const& x = info(a);
+        auto const& y = info(b);
+        if (!x.has_disk() || !y.has_disk() || x.spill_dir.fs_type != y.spill_dir.fs_type
+            || x.spill_dir.mount_id == 0 || x.spill_dir.mount_id != y.spill_dir.mount_id)
+        {
             return false;
         }
-        auto const& r = info(reader);
-        bool const same_fs_view = (r.node_id == o.node_id) && (r.mount_ns == o.mount_ns);
-        bool const same_network_mount = r.spill_is_network_fs() && o.spill_is_network_fs()
-                                        && r.spill_dir.mount_id == o.spill_dir.mount_id;
-        return same_fs_view || same_network_mount;
+        return x.spill_is_network_fs()
+               || (x.node_id == y.node_id && x.mount_ns != 0 && x.mount_ns == y.mount_ns);
     }
 
     /**

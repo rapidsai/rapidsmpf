@@ -50,6 +50,12 @@ std::string_view RankTopology::RankInfo::hostname_view() const noexcept {
     return {hostname.data(), ::strnlen(hostname.data(), hostname.size())};
 }
 
+std::string_view RankTopology::RankInfo::gpu_pci_bus_id_view() const noexcept {
+    return {
+        gpu_pci_bus_id.data(), ::strnlen(gpu_pci_bus_id.data(), gpu_pci_bus_id.size())
+    };
+}
+
 namespace {
 
 using FsType = RankTopology::FsType;
@@ -82,8 +88,17 @@ RankTopology::SpillDirInfo detail::classify_spill_dir(
             best_len = len;
         }
     }
-    if (best == nullptr || !is_network_fs(best->fs_type)) {
+    if (best == nullptr) {
+        // No mount table: the mount is unknown, so no fingerprint.
         return {.mount_id = 0, .fs_type = FsType::LOCAL};
+    }
+    if (!is_network_fs(best->fs_type)) {
+        // The mount ID is only unique within a mount namespace, which is also where a
+        // local mount can be compared.
+        return {
+            .mount_id = fnv1a({best->fs_type, std::to_string(best->id), best->device}),
+            .fs_type = FsType::LOCAL
+        };
     }
     return {
         .mount_id = fnv1a({best->fs_type, best->source, best->root, best->mount_point}),
@@ -135,6 +150,19 @@ RankInfo local_rank_info(Rank rank, std::filesystem::path const* spill_dir) {
         std::ignore = cudaGetLastError();  // Do not leave the error for later calls.
     }
     info.gpu_device = static_cast<std::int32_t>(device);
+    if (device >= 0) {
+        std::array<char, 16> bus_id{};  // "0000:01:00.0" plus the NUL.
+        if (cudaDeviceGetPCIBusId(bus_id.data(), static_cast<int>(bus_id.size()), device)
+            == cudaSuccess)
+        {
+            bus_id.back() = '\0';
+            info.gpu_pci_bus_id = bus_id;
+        } else {
+            std::ignore = cudaGetLastError();
+        }
+    }
+
+    info.uid = static_cast<std::uint32_t>(::geteuid());
 
     struct stat ns_stat{};
     if (::stat("/proc/self/ns/mnt", &ns_stat) == 0) {

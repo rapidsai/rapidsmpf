@@ -340,11 +340,18 @@ std::vector<Mount> detail::parse_mounts(std::istream& mounts) {
         if (fields.end() - separator < 3) {
             continue;
         }
+        std::uint32_t id = 0;
+        auto const* const id_end = fields[0].data() + fields[0].size();
+        if (std::from_chars(fields[0].data(), id_end, id).ptr != id_end) {
+            continue;  // The mount ID is not a number.
+        }
         ret.push_back(
             {.mount_point = unescape(fields[4]),
              .fs_type = std::move(separator[1]),
              .source = unescape(separator[2]),
-             .root = unescape(fields[3])}
+             .root = unescape(fields[3]),
+             .id = id,
+             .device = std::move(fields[2])}
         );
     }
     return ret;

@@ -363,11 +363,17 @@ TEST(MountsTest, ParsesAllMountsAndSkipsMalformedRows) {
         "garbage\n"
         "35 26 0:44 / /nosep rw - nfs\n"
         "36 26 0:45 / /noseparator rw nfs srv:/x rw\n"
+        // A mount ID that is not a number.
+        "x 26 0:46 / /badid rw - nfs srv:/x rw\n"
     );
 
     ASSERT_EQ(mounts.size(), 7u);
     EXPECT_EQ(mounts[0].mount_point, "/");
     EXPECT_EQ(mounts[0].root, "/");
+    EXPECT_EQ(mounts[0].id, 26u);
+    EXPECT_EQ(mounts[0].device, "8:1");
+    EXPECT_EQ(mounts[4].id, 32u);
+    EXPECT_EQ(mounts[4].device, "0:40");
     EXPECT_EQ(mounts[0].fs_type, "ext4");
     EXPECT_EQ(mounts[0].source, "/dev/root");
     EXPECT_EQ(mounts[1].fs_type, "proc");

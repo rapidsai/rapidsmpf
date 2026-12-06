@@ -133,6 +133,11 @@ struct Mount {
     /// Path inside the filesystem that this mount exposes. It is "/" unless the mount is
     /// a bind mount of a subdirectory, e.g. "/a" for `mount --bind /nfs/a /scratch`.
     std::string root = "/";
+    /// Mount ID from the mount table. Unique within a mount namespace only.
+    std::uint32_t id = 0;
+    /// Device number of the filesystem, "major:minor". Several mounts of one filesystem
+    /// (e.g. bind mounts) have the same device but different mount IDs.
+    std::string device;
 };
 
 /**
