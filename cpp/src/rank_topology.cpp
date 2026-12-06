@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -16,6 +17,7 @@
 #include <string>
 #include <system_error>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -108,6 +110,71 @@ RankTopology::SpillDirInfo detail::classify_spill_dir(
 
 namespace {
 
+/// The fixed-size part of the wire encoding of a `RankInfo`: flat and trivially copyable.
+struct WireRankInfo {
+    std::uint64_t node_id;
+    std::uint64_t mount_ns;
+    std::uint64_t mount_id;
+    std::array<char, 65> hostname;
+    Rank rank;
+    std::int32_t gpu_device;
+    std::array<char, 16> gpu_pci_bus_id;
+    std::uint32_t uid;
+    FsType fs_type;
+};
+
+static_assert(std::is_trivially_copyable_v<WireRankInfo>);
+
+}  // namespace
+
+std::vector<std::uint8_t> RankTopology::RankInfo::encode() const {
+    auto const& info = *this;
+    WireRankInfo wire{};  // Zero every byte, including padding, before filling.
+    wire.node_id = info.node_id;
+    wire.mount_ns = info.mount_ns;
+    wire.mount_id = info.spill_dir.mount_id;
+    wire.hostname = info.hostname;
+    wire.rank = info.rank;
+    wire.gpu_device = info.gpu_device;
+    wire.gpu_pci_bus_id = info.gpu_pci_bus_id;
+    wire.uid = info.uid;
+    wire.fs_type = info.spill_dir.fs_type;
+
+    auto const& path = info.spill_dir.path.native();
+    std::vector<std::uint8_t> bytes(sizeof(WireRankInfo) + path.size());
+    std::memcpy(bytes.data(), &wire, sizeof(WireRankInfo));
+    std::memcpy(bytes.data() + sizeof(WireRankInfo), path.data(), path.size());
+    return bytes;
+}
+
+RankTopology::RankInfo RankTopology::RankInfo::decode(
+    std::span<std::uint8_t const> bytes
+) {
+    RAPIDSMPF_EXPECTS(
+        bytes.size() >= sizeof(WireRankInfo),
+        "RankInfo::decode: payload too small; all ranks must run the same build",
+        std::runtime_error
+    );
+    WireRankInfo wire;
+    std::memcpy(&wire, bytes.data(), sizeof(WireRankInfo));
+    auto const tail = bytes.subspan(sizeof(WireRankInfo));
+
+    RankTopology::RankInfo info{};
+    info.node_id = wire.node_id;
+    info.mount_ns = wire.mount_ns;
+    info.spill_dir.mount_id = wire.mount_id;
+    info.spill_dir.fs_type = wire.fs_type;
+    info.spill_dir.path = std::filesystem::path{std::string{tail.begin(), tail.end()}};
+    info.hostname = wire.hostname;
+    info.rank = wire.rank;
+    info.gpu_device = wire.gpu_device;
+    info.gpu_pci_bus_id = wire.gpu_pci_bus_id;
+    info.uid = wire.uid;
+    return info;
+}
+
+namespace {
+
 /// First line of a file, or "" if unreadable.
 std::string read_first_line(char const* path) {
     std::ifstream file{path};
@@ -116,23 +183,22 @@ std::string read_first_line(char const* path) {
     return line;
 }
 
-/// Classify @p spill_dir (nullptr if no `DiskResource`) against the current mounts. The
-/// canonical path is classified, since that is where the files are.
-SpillDirInfo classify_spill_dir(std::filesystem::path const* spill_dir) {
-    if (spill_dir == nullptr) {
-        return {.mount_id = 0, .fs_type = FsType::NONE};
-    }
+/// Canonical form of @p spill_dir, which is where the files are. The directory exists
+/// (`DiskResource` creates it); if it was removed since, fall back to a normalized
+/// absolute path.
+std::filesystem::path canonical_spill_dir(std::filesystem::path const& spill_dir) {
     std::error_code ec;
-    auto dir = std::filesystem::weakly_canonical(*spill_dir, ec);
+    auto dir = std::filesystem::canonical(spill_dir, ec);
     if (ec) {
-        dir = std::filesystem::absolute(*spill_dir).lexically_normal();
+        dir = std::filesystem::absolute(spill_dir).lexically_normal();
     }
-    return detail::classify_spill_dir(dir, get_mounts());
+    return dir;
 }
 
-/// Collect the `RankInfo` of the calling process.
-RankInfo local_rank_info(Rank rank, std::filesystem::path const* spill_dir) {
-    RankInfo info{};  // Zero every byte, including padding, before filling.
+/// Collect the `RankInfo` of the calling process. @p spill_dir is the canonical spill
+/// directory, empty if the rank has no `DiskResource`.
+RankInfo local_rank_info(Rank rank, std::filesystem::path const& spill_dir) {
+    RankInfo info{};
     info.rank = rank;
 
     if (::gethostname(info.hostname.data(), info.hostname.size()) != 0) {
@@ -169,11 +235,12 @@ RankInfo local_rank_info(Rank rank, std::filesystem::path const* spill_dir) {
         info.mount_ns = static_cast<std::uint64_t>(ns_stat.st_ino);
     }
 
-    // Assign member-wise: copying a whole `SpillDirInfo` would also copy the
-    // indeterminate padding of the temporary over the zeroed padding of `info`.
-    auto const spill = classify_spill_dir(spill_dir);
-    info.spill_dir.mount_id = spill.mount_id;
-    info.spill_dir.fs_type = spill.fs_type;
+    if (!spill_dir.empty()) {
+        info.spill_dir = detail::classify_spill_dir(spill_dir, get_mounts());
+        info.spill_dir.path = spill_dir;
+    } else {
+        info.spill_dir.fs_type = FsType::NONE;
+    }
     return info;
 }
 
@@ -184,8 +251,7 @@ std::vector<RankInfo> allgather_rankinfo(
     BufferResource* br,
     RankInfo const& local
 ) {
-    auto metadata = std::make_unique<std::vector<std::uint8_t>>(sizeof(RankInfo));
-    std::memcpy(metadata->data(), &local, sizeof(RankInfo));
+    auto metadata = std::make_unique<std::vector<std::uint8_t>>(local.encode());
     auto res = br->reserve_or_fail(0, MemoryType::HOST);
     auto data = br->make_buffer(br->stream_pool()->get_stream(), std::move(res));
 
@@ -201,16 +267,10 @@ std::vector<RankInfo> allgather_rankinfo(
         std::runtime_error
     );
 
-    std::vector<RankInfo> ret(gathered.size());
-    for (std::size_t r = 0; r < gathered.size(); ++r) {
-        auto const& bytes = *gathered[r].metadata;
-        RAPIDSMPF_EXPECTS(
-            bytes.size() == sizeof(RankInfo),
-            "allgather_rankinfo: RankInfo size mismatch; all ranks must run the same "
-            "build",
-            std::runtime_error
-        );
-        std::memcpy(&ret[r], bytes.data(), sizeof(RankInfo));
+    std::vector<RankInfo> ret;
+    ret.reserve(gathered.size());
+    for (auto const& packed : gathered) {
+        ret.push_back(RankInfo::decode(*packed.metadata));
     }
     return ret;
 }
@@ -226,8 +286,10 @@ std::shared_ptr<RankTopology> RankTopology::create(
     RAPIDSMPF_EXPECTS(br != nullptr, "br cannot be null", std::invalid_argument);
 
     auto const& disk = br->disk_resource();
-    RankInfo const local =
-        local_rank_info(comm->rank(), disk != nullptr ? &disk->directory() : nullptr);
+    std::filesystem::path const spill_dir = disk != nullptr
+                                                ? canonical_spill_dir(disk->directory())
+                                                : std::filesystem::path{};
+    RankInfo const local = local_rank_info(comm->rank(), spill_dir);
 
     // A single rank has nothing to gather. Skip setting up an AllGather, which would
     // reserve a zero-size buffer.
@@ -274,7 +336,7 @@ std::string RankTopology::str() const {
         auto const& r = ranks_[i];
         ss << (i == 0 ? "" : ", ") << "{rank=" << r.rank << ", host=" << r.hostname_view()
            << ", gpu=" << r.gpu_device << ", spill=" << to_string(r.spill_dir.fs_type)
-           << "}";
+           << ", spill_dir=" << r.spill_dir.path << "}";
     }
     ss << "])";
     return ss.str();

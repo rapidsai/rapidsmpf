@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <string>
@@ -68,7 +69,7 @@ class RankTopology {
     [[nodiscard]] static std::string_view to_string(FsType type) noexcept;
 
     /**
-     * @brief Filesystem kind and mount fingerprint of a rank's spill directory.
+     * @brief Location, filesystem kind and mount fingerprint of a rank's spill directory.
      */
     struct SpillDirInfo {
         /// Fingerprint of the mount holding the spill directory, or zero if there is no
@@ -88,13 +89,22 @@ class RankTopology {
 
         /// Kind of filesystem holding the spill directory.
         FsType fs_type;
+
+        /// Canonical spill directory (symlinks resolved) as seen from the owning rank,
+        /// empty if there is none. It is only meaningful to another rank if
+        /// `can_read_spill_files()` holds, and a rank can `rename` files into it only if
+        /// `same_spill_mount()` also holds.
+        std::filesystem::path path;
+
+        friend bool operator==(SpillDirInfo const&, SpillDirInfo const&) = default;
     };
 
     /**
      * @brief Per-rank information exchanged when building a `RankTopology`.
      *
-     * The struct is flat and trivially copyable so that it can be exchanged as raw bytes.
-     * All ranks must therefore run the same build on the same ABI.
+     * It is exchanged in a flat binary encoding  that
+     * appends the spill directory path to the raw fixed-size fields (see `encode()`). All
+     * ranks must therefore run the same build on the same ABI.
      */
     struct RankInfo {
         /// Identifies the node: a hash of the kernel boot id, so ranks in different
@@ -166,10 +176,31 @@ class RankTopology {
         [[nodiscard]] constexpr bool spill_is_network_fs() const noexcept {
             return spill_dir.fs_type == FsType::NETWORK;
         }
-    };
 
-    static_assert(std::is_trivially_copyable_v<RankInfo>);
-    static_assert(std::is_standard_layout_v<RankInfo>);
+        /**
+         * @brief Encode the information for the allgather.
+         *
+         * The layout is a flat struct with the fixed-size fields, followed by the bytes
+         * of `spill_dir.path` (no terminator). The path length is implied by the total
+         * size, so the payload is variable sized.
+         *
+         * @return The encoded bytes.
+         */
+        [[nodiscard]] std::vector<std::uint8_t> encode() const;
+
+        /**
+         * @brief Decode the output of `encode()`.
+         *
+         * @param bytes Encoded bytes.
+         * @return The decoded information.
+         *
+         * @throws std::runtime_error If @p bytes is shorter than the fixed-size part,
+         * which means the ranks run different builds.
+         */
+        [[nodiscard]] static RankInfo decode(std::span<std::uint8_t const> bytes);
+
+        friend bool operator==(RankInfo const&, RankInfo const&) = default;
+    };
 
     /**
      * @brief Build the topology of a communicator.

@@ -163,6 +163,41 @@ TEST(RankTopologyLocal, SameSpillMount) {
     );
 }
 
+TEST(RankTopologyLocal, EncodeDecodeRankInfo) {
+    auto info = make_info(3, 7, FsType::LOCAL, 5, 2, 1001);
+    info.gpu_device = 2;
+    std::ranges::copy(std::string_view{"0000:01:00.0"}, info.gpu_pci_bus_id.begin());
+    std::ranges::copy(std::string_view{"host"}, info.hostname.begin());
+    for (std::filesystem::path const& dir :
+         {std::filesystem::path{},
+          std::filesystem::path{"/mnt/spill"},
+          std::filesystem::path{std::string(4096, 'x')}})
+    {
+        info.spill_dir.path = dir;
+        auto const bytes = info.encode();
+        EXPECT_EQ(bytes.size() - dir.native().size(), make_info(0, 0).encode().size());
+        EXPECT_EQ(RankInfo::decode(bytes), info);
+    }
+}
+
+TEST(RankTopologyLocal, DecodeRejectsShortPayload) {
+    auto bytes = make_info(0, 7).encode();
+    bytes.pop_back();
+    EXPECT_THROW(std::ignore = RankInfo::decode(bytes), std::runtime_error);
+    EXPECT_THROW(std::ignore = RankInfo::decode({}), std::runtime_error);
+}
+
+TEST(RankTopologyLocal, SpillDirPath) {
+    auto a = make_info(0, 7);
+    a.spill_dir.path = "/a/spill";
+    auto b = make_info(1, 7);
+    b.spill_dir.path = "/b/spill";
+    RankTopology const topo{1, {a, b}};
+    EXPECT_EQ(topo.info(0).spill_dir.path, "/a/spill");
+    EXPECT_EQ(topo.local().spill_dir.path, "/b/spill");
+    EXPECT_NE(topo.str().find("spill_dir=\"/b/spill\""), std::string::npos);
+}
+
 TEST(RankTopologyLocal, ConstructorValidatesRanks) {
     EXPECT_THROW(RankTopology(0, {make_info(1, 7)}), std::invalid_argument);
     EXPECT_THROW(RankTopology(1, {make_info(0, 7)}), std::out_of_range);
@@ -197,9 +232,7 @@ TEST(RankTopology, CreateWithoutDisk) {
 
     ASSERT_EQ(topo->ranks().size(), static_cast<std::size_t>(comm->nranks()));
     EXPECT_EQ(topo->local().rank, comm->rank());
-    EXPECT_EQ(
-        std::memcmp(&topo->info(comm->rank()), &topo->local(), sizeof(RankInfo)), 0
-    );
+    EXPECT_EQ(topo->info(comm->rank()), topo->local());
 
     // Information collected about the calling process.
     auto const& local = topo->local();
@@ -217,6 +250,7 @@ TEST(RankTopology, CreateWithoutDisk) {
     for (Rank r = 0; r < comm->nranks(); ++r) {
         EXPECT_EQ(topo->info(r).rank, r);
         EXPECT_FALSE(topo->info(r).has_disk());
+        EXPECT_TRUE(topo->info(r).spill_dir.path.empty());
         for (Rank o = 0; o < comm->nranks(); ++o) {
             EXPECT_EQ(topo->same_node(r, o), topo->same_node(o, r));
         }
@@ -242,11 +276,22 @@ TEST(RankTopology, CreateWithDisk) {
         local.spill_dir.fs_type == FsType::LOCAL
         || local.spill_dir.fs_type == FsType::NETWORK
     );
+    EXPECT_EQ(
+        topo->local().spill_dir.path.parent_path(),
+        std::filesystem::weakly_canonical(dir.path())
+    );
+    EXPECT_EQ(
+        topo->local().spill_dir.path,
+        std::filesystem::weakly_canonical(br->disk_resource()->directory())
+    );
     // The mount of the directory was found in this host's mount table.
     EXPECT_NE(local.spill_dir.mount_id, 0);
 
     for (Rank r = 0; r < comm->nranks(); ++r) {
         EXPECT_TRUE(topo->info(r).has_disk());
+        // Every rank sees every other rank's canonical spill directory. Each rank has
+        // its own temp dir, so only the local one can be checked against `dir`.
+        EXPECT_TRUE(topo->info(r).spill_dir.path.is_absolute());
         // All test ranks run on this machine, so they share the node and, in these tests,
         // the mount namespace.
         EXPECT_TRUE(topo->can_read_spill_files(r));
