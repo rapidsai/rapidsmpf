@@ -57,10 +57,10 @@ SpillManager::SpillManager(
                     }
                 }
                 // `request_headroom()` resumes the thread also when no spill function
-                // is registered. Pause it again, since there is nothing to spill.
+                // is registered. Pause it again unless a headroom request is pending.
                 std::lock_guard const lock(mutex_);
                 if (spill_functions_.empty()) {
-                    periodic_spill_thread_->pause_nb();
+                    pause_unless_requested_unsafe();
                 }
             },
             *periodic_spill_check,
@@ -171,6 +171,18 @@ void SpillManager::remove_spill_function(SpillFunctionID fid) {
 
     // Asynchronously pause the spill thread if no spill functions are left.
     if (periodic_spill_thread_.has_value() && spill_functions_.empty()) {
+        pause_unless_requested_unsafe();
+    }
+}
+
+void SpillManager::pause_unless_requested_unsafe() {
+    // Checking and pausing under `headroom_requests_mutex_` means that a request
+    // recorded after the check resumes the thread after the pause.
+    std::lock_guard const lock(headroom_requests_mutex_);
+    if (std::ranges::all_of(ADDRESSABLE_MEMORY_TYPES, [this](MemoryType mem_type) {
+            return headroom_requests_[mem_type].target <= 0;
+        }))
+    {
         periodic_spill_thread_->pause_nb();
     }
 }

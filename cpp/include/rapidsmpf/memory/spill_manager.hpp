@@ -173,9 +173,8 @@ class SpillManager {
      * thread. Its next check of @p mem_type calls `spill_to_make_headroom()` with the
      * largest target recorded since its previous check, instead of zero, and clears it.
      * Such a check is a round of headroom requests, see `headroom_requests()`.
-     * Never waits for a running spill and never spills on the calling thread.
-     *
-     * A target recorded while no spill function is registered may be dropped.
+     * Never waits for a running spill and never spills on the calling thread. The
+     * round is handled also when no spill function is registered.
      *
      * @param headroom The target amount of headroom (in bytes).
      * @param mem_type The memory type to make headroom in.
@@ -266,6 +265,12 @@ class SpillManager {
      * @return The actual amount of memory spilled (in bytes).
      */
     std::size_t spill_unsafe(std::size_t amount, MemoryType mem_type);
+
+    /**
+     * @brief Pause the periodic spill thread unless a headroom request is pending. The
+     * caller must hold `mutex_`.
+     */
+    void pause_unless_requested_unsafe();
 
     mutable std::mutex mutex_;
     BufferResource* br_;
