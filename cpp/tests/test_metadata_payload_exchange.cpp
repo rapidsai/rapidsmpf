@@ -12,6 +12,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -24,11 +25,14 @@
 #include <rmm/resource_ref.hpp>
 
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/disk_handoff.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
+#include <rapidsmpf/disk/disk_resource.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
 #include <rapidsmpf/memory/reservation_events.hpp>
+#include <rapidsmpf/rank_topology.hpp>
 #include <rapidsmpf/statistics.hpp>
 
 #include "environment.hpp"
@@ -320,6 +324,77 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
         );
     }
 
+    /// The receive buffer allocator used by `SetUp()`.
+    AllocateBufferFn default_allocate() {
+        return [this](BufferResource*, std::size_t size, AllocationMode) {
+            return allocate_receive_buffer(size);
+        };
+    }
+
+    /// Attach a rank topology to @p disk_br and use it for a new exchange that hands
+    /// over DISK payloads. Collective.
+    void use_disk_handoff(
+        BufferResource& disk_br,
+        std::optional<std::vector<Rank>> peers = std::nullopt,
+        OpID op_id = OpID{42}
+    ) {
+        create_and_attach_rank_topology(
+            GlobalEnvironment->comm_, disk_br.shared_from_this()
+        );
+        reset_exchange(
+            default_allocate(), std::chrono::hours{1}, op_id, &disk_br, std::move(peers)
+        );
+        comm_interface = with_disk_handoff(std::move(comm_interface), &disk_br);
+        GlobalEnvironment->barrier();
+    }
+
+    /// Create a message whose payload of @p data_size test bytes is on disk.
+    std::unique_ptr<MetadataPayloadExchange::Message> make_disk_message(
+        BufferResource& disk_br,
+        Rank peer_rank,
+        std::vector<std::uint8_t> metadata,
+        std::size_t data_size,
+        MetadataPayloadExchange::AfterSend after_send =
+            MetadataPayloadExchange::AfterSend::DISCARD
+    ) {
+        auto msg = create_test_message(peer_rank, std::move(metadata), data_size);
+        auto reservation = disk_br.reserve_or_fail(data_size, MemoryType::DISK);
+        auto on_disk = disk_br.move(msg->release_data(), reservation);
+        on_disk->stream().sync();
+        return std::make_unique<MetadataPayloadExchange::Message>(
+            peer_rank, msg->release_metadata(), std::move(on_disk), after_send
+        );
+    }
+
+    /// A message with an empty DISK payload.
+    std::unique_ptr<MetadataPayloadExchange::Message> make_empty_disk_message(
+        BufferResource& disk_br,
+        Rank peer_rank,
+        std::vector<std::uint8_t> metadata,
+        MetadataPayloadExchange::AfterSend after_send =
+            MetadataPayloadExchange::AfterSend::DISCARD
+    ) {
+        auto reservation = disk_br.reserve_or_fail(0, MemoryType::DISK);
+        return std::make_unique<MetadataPayloadExchange::Message>(
+            peer_rank,
+            std::move(metadata),
+            disk_br.make_buffer(0, stream, reservation),
+            after_send
+        );
+    }
+
+    /// Check that @p buffer is on disk and holds the test bytes.
+    void verify_disk_content(
+        BufferResource& disk_br, std::unique_ptr<Buffer> buffer, std::size_t size
+    ) {
+        ASSERT_NE(buffer, nullptr);
+        ASSERT_EQ(buffer->mem_type(), MemoryType::DISK);
+        auto reservation = disk_br.reserve_or_fail(size, MemoryType::HOST);
+        auto in_memory = disk_br.move(std::move(buffer), reservation);
+        in_memory->stream().sync();
+        verify_data_content(in_memory.get(), size);
+    }
+
     std::unique_ptr<Buffer> allocate_receive_buffer(std::size_t size) {
         return br->make_buffer(stream, br->reserve_or_fail(size, MemoryType::DEVICE));
     }
@@ -352,7 +427,7 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
     std::shared_ptr<BufferResource> br;
     /// @brief The communicator of the exchange under test.
     std::shared_ptr<Communicator> exchange_comm;
-    std::unique_ptr<TagMetadataPayloadExchange> comm_interface;
+    std::unique_ptr<MetadataPayloadExchange> comm_interface;
 };
 
 TEST_F(MetadataPayloadExchangeTest, InitialState) {
@@ -1426,6 +1501,363 @@ TEST_F(MetadataPayloadExchangeTest, SendableMemoryTypes) {
             )
         );
     }
+}
+
+TEST_F(MetadataPayloadExchangeTest, SendableMemoryTypesWithTopology) {
+    // All ranks of the test run on one node, so they can read each other's spill files.
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+    use_disk_handoff(*disk_br);
+    for (Rank rank : all_remote_ranks(*comm)) {
+        EXPECT_TRUE(
+            std::ranges::equal(comm_interface->sendable_memory_types(rank), MEMORY_TYPES)
+        );
+    }
+    finish_and_wait();
+
+    // Without a disk resource, nobody can read this rank's spill files.
+    auto no_disk_br = BufferResource::create(*mr);
+    use_disk_handoff(*no_disk_br);
+    for (Rank rank : all_remote_ranks(*comm)) {
+        EXPECT_TRUE(
+            std::ranges::equal(
+                comm_interface->sendable_memory_types(rank), ADDRESSABLE_MEMORY_TYPES
+            )
+        );
+    }
+    finish_and_wait();
+    // Only rank 0 has a disk resource: the exchange is wrapped on every rank, but rank 0
+    // cannot send DISK to ranks that have nowhere to adopt the file into.
+    auto mixed_br =
+        comm->rank() == 0 ? make_disk_br(temp_dir) : BufferResource::create(*mr);
+    use_disk_handoff(*mixed_br);
+    EXPECT_NE(dynamic_cast<DiskHandoffExchange*>(comm_interface.get()), nullptr);
+    for (Rank rank : all_remote_ranks(*comm)) {
+        EXPECT_TRUE(
+            std::ranges::equal(
+                comm_interface->sendable_memory_types(rank), ADDRESSABLE_MEMORY_TYPES
+            )
+        );
+        // Even an empty DISK payload is not sendable there.
+        if (comm->rank() == 0) {
+            EXPECT_THROW(
+                comm_interface->send(make_empty_disk_message(*mixed_br, rank, {0})),
+                std::invalid_argument
+            );
+        }
+    }
+    finish_and_wait();
+}
+
+TEST_F(MetadataPayloadExchangeTest, SendsDiskPayloadByPath) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr std::size_t data_size = 4096;
+
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+    use_disk_handoff(*disk_br);
+
+    auto msg = make_disk_message(*disk_br, next_rank, {0x07}, data_size);
+    auto const sent_path = msg->data()->get_storage<Buffer::DiskBufferT>()->path();
+    comm_interface->send(std::move(msg));
+
+    auto received = receive(1);
+    ASSERT_EQ(received.size(), 1);
+    EXPECT_EQ(received[0]->metadata(), std::vector<std::uint8_t>{0x07});
+    ASSERT_NE(received[0]->data(), nullptr);
+    EXPECT_EQ(received[0]->data()->mem_type(), MemoryType::DISK);
+    verify_disk_content(*disk_br, received[0]->release_data(), data_size);
+
+    // Once every rank has received, the sent file has been taken over by its receiver.
+    GlobalEnvironment->barrier();
+    EXPECT_FALSE(std::filesystem::exists(sent_path));
+    finish_and_wait();
+}
+
+TEST_F(MetadataPayloadExchangeTest, SendsEmptyDiskPayload) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+    use_disk_handoff(*disk_br);
+
+    std::vector<std::unique_ptr<MetadataPayloadExchange::Message>> messages;
+    messages.push_back(make_empty_disk_message(*disk_br, next_rank, {0}));
+    messages.push_back(make_empty_disk_message(
+        *disk_br, next_rank, {1}, MetadataPayloadExchange::AfterSend::RETAIN
+    ));
+    comm_interface->send(std::move(messages));
+
+    // Both arrive with an empty DISK payload, in order.
+    auto received = receive(2);
+    ASSERT_EQ(received.size(), 2);
+    for (std::uint8_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(received[i]->metadata(), std::vector{i});
+        ASSERT_NE(received[i]->data(), nullptr);
+        EXPECT_EQ(received[i]->data()->mem_type(), MemoryType::DISK);
+        EXPECT_EQ(received[i]->data()->size, 0);
+    }
+
+    // The retained message is returned with its empty DISK payload.
+    auto released = release_sent(1);
+    ASSERT_EQ(released.size(), 1);
+    EXPECT_EQ(released[0]->metadata(), std::vector<std::uint8_t>{1});
+    ASSERT_NE(released[0]->data(), nullptr);
+    EXPECT_EQ(released[0]->data()->mem_type(), MemoryType::DISK);
+    EXPECT_EQ(released[0]->data()->size, 0);
+    finish_and_wait();
+}
+
+TEST_F(MetadataPayloadExchangeTest, SenderKeepsNothingAfterSend) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr std::size_t data_size = 4096;
+
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+    use_disk_handoff(*disk_br);
+    auto const disk_dir = disk_br->disk_resource()->directory();
+    auto const own_prefix = disk_dir.filename().string();
+
+    auto msg = make_disk_message(*disk_br, next_rank, {0x07}, data_size);
+    auto const sent_path = msg->data()->get_storage<Buffer::DiskBufferT>()->path();
+    comm_interface->send(std::move(msg));
+
+    // The file left this rank's directory when `send()` returned: it is in the
+    // receiver's directory, under a name that starts with this rank's directory name.
+    EXPECT_FALSE(std::filesystem::exists(sent_path));
+    for (auto const& entry : std::filesystem::directory_iterator{disk_dir}) {
+        EXPECT_FALSE(entry.path().filename().string().starts_with(own_prefix + "-"))
+            << entry.path();
+    }
+
+    auto received = receive(1);
+    ASSERT_EQ(received.size(), 1);
+    verify_disk_content(*disk_br, received[0]->release_data(), data_size);
+
+    // Without any barrier: destroying the disk resource does not wait for anyone, and
+    // removes the directory, since every file in it was adopted and released.
+    finish_and_wait();
+    comm_interface.reset();
+    received.clear();
+    disk_br.reset();
+    EXPECT_FALSE(std::filesystem::exists(disk_dir));
+}
+
+TEST_F(MetadataPayloadExchangeTest, RetainsDiskPayload) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr std::size_t data_size = 4096;
+
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+    use_disk_handoff(*disk_br);
+
+    auto msg = make_disk_message(
+        *disk_br, next_rank, {0x07}, data_size, MetadataPayloadExchange::AfterSend::RETAIN
+    );
+    auto const sent_path = msg->data()->get_storage<Buffer::DiskBufferT>()->path();
+    comm_interface->send(std::move(msg));
+
+    auto received = receive(1);
+    auto sent = release_sent(1);
+    ASSERT_EQ(received.size(), 1);
+    ASSERT_EQ(sent.size(), 1);
+
+    // The retained message keeps its own file, and the receiver got another one.
+    ASSERT_NE(sent[0]->data(), nullptr);
+    EXPECT_EQ(sent[0]->data()->get_storage<Buffer::DiskBufferT>()->path(), sent_path);
+    ASSERT_NE(received[0]->data(), nullptr);
+    EXPECT_NE(received[0]->data()->get_storage<Buffer::DiskBufferT>()->path(), sent_path);
+    verify_disk_content(*disk_br, received[0]->release_data(), data_size);
+    GlobalEnvironment->barrier();
+    EXPECT_TRUE(std::filesystem::exists(sent_path));
+    verify_disk_content(*disk_br, sent[0]->release_data(), data_size);
+    finish_and_wait();
+}
+
+TEST_F(MetadataPayloadExchangeTest, KeepsOrderWithDiskPayloads) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr std::size_t data_size = 1024;
+
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+    use_disk_handoff(*disk_br);
+
+    // DISK, DEVICE, metadata only, DISK.
+    std::vector<std::unique_ptr<MetadataPayloadExchange::Message>> messages;
+    messages.push_back(make_disk_message(*disk_br, next_rank, {0}, data_size));
+    messages.push_back(create_test_message(next_rank, {1}, 2 * data_size));
+    messages.push_back(create_test_message(next_rank, {2}));
+    messages.push_back(make_disk_message(*disk_br, next_rank, {3}, 3 * data_size));
+    comm_interface->send(std::move(messages));
+
+    auto received = receive(4);
+    ASSERT_EQ(received.size(), 4);
+    for (std::uint8_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(received[i]->metadata(), std::vector{i});
+    }
+    verify_disk_content(*disk_br, received[0]->release_data(), data_size);
+    EXPECT_EQ(received[1]->data()->mem_type(), MemoryType::DEVICE);
+    verify_data_content(received[1]->data(), 2 * data_size);
+    EXPECT_EQ(received[2]->data(), nullptr);
+    verify_disk_content(*disk_br, received[3]->release_data(), 3 * data_size);
+    finish_and_wait();
+}
+
+TEST_F(MetadataPayloadExchangeTest, RejectsForeignDiskPayload) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+    auto other_br = make_disk_br(temp_dir);
+    use_disk_handoff(*disk_br);
+
+    EXPECT_THROW(
+        comm_interface->send(make_disk_message(*other_br, next_rank, {0x01}, 64)),
+        std::invalid_argument
+    );
+    EXPECT_TRUE(comm_interface->is_idle());
+    finish_and_wait();
+}
+
+TEST_F(MetadataPayloadExchangeTest, OnlyTheAdapterSendsDiskPayloads) {
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+
+    // Without a topology, the exchange is not wrapped.
+    auto plain = std::make_unique<TagMetadataPayloadExchange>(
+        exchange_comm,
+        OpID{44},
+        std::vector<Rank>{},
+        ReceiveBufferPolicy{default_allocate()},
+        std::chrono::hours{1},
+        disk_br.get()
+    );
+    auto const* plain_ptr = plain.get();
+    auto wrapped = with_disk_handoff(std::move(plain), disk_br.get());
+    EXPECT_EQ(wrapped.get(), plain_ptr);
+
+    // The tag exchange itself never sends DISK payloads, even with a topology attached.
+    create_and_attach_rank_topology(GlobalEnvironment->comm_, disk_br);
+    for (Rank rank : all_remote_ranks(*comm)) {
+        EXPECT_TRUE(
+            std::ranges::equal(
+                wrapped->sendable_memory_types(rank), ADDRESSABLE_MEMORY_TYPES
+            )
+        );
+    }
+    EXPECT_THROW(
+        std::ignore = DiskHandoffExchange(nullptr, disk_br.get()), std::invalid_argument
+    );
+    wrapped->finish();
+    EXPECT_TRUE(wrapped->is_idle());
+}
+
+TEST_F(MetadataPayloadExchangeTest, FailedAdoptionRemovesHandedOverFiles) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr std::size_t data_size = 1024;
+
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+    use_disk_handoff(*disk_br);
+    auto const& dir = disk_br->disk_resource()->directory();
+    auto handed_over = [&] {
+        std::vector<std::filesystem::path> ret;
+        for (auto const& entry : std::filesystem::directory_iterator(dir)) {
+            if (entry.path().native().ends_with(".handoff")) {
+                ret.push_back(entry.path());
+            }
+        }
+        std::ranges::sort(ret);
+        return ret;
+    };
+
+    std::vector<std::unique_ptr<MetadataPayloadExchange::Message>> messages;
+    messages.push_back(make_disk_message(*disk_br, next_rank, {0}, data_size));
+    messages.push_back(make_disk_message(*disk_br, next_rank, {1}, data_size));
+    comm_interface->send(std::move(messages));
+    // `send()` moved the files before it returned, so after the barrier the files sent
+    // to this rank are in its directory.
+    GlobalEnvironment->barrier();
+
+    // Hide one of them, so that this rank fails to adopt it.
+    auto const marked = handed_over();
+    ASSERT_EQ(marked.size(), 2);
+    auto const hidden = dir / "hidden";
+    std::filesystem::rename(marked[0], hidden);
+
+    // Receive until idle. The failing `recv()` drops its batch.
+    comm_interface->finish();
+    bool failed = false;
+    auto const deadline = Clock::now() + std::chrono::seconds{30};
+    while (!comm_interface->is_idle() && Clock::now() < deadline) {
+        comm_interface->progress();
+        try {
+            std::ignore = comm_interface->recv();
+        } catch (std::invalid_argument const&) {
+            failed = true;
+        }
+        std::ignore = comm_interface->release_sent();
+    }
+    EXPECT_TRUE(failed);
+    EXPECT_TRUE(comm_interface->is_idle());
+
+    // The other file was removed with the failed batch or adopted by a later one.
+    EXPECT_TRUE(handed_over().empty());
+    std::filesystem::remove(hidden);
+}
+
+TEST_F(MetadataPayloadExchangeTest, RejectedSendLeavesNoHandedOverFiles) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr std::size_t data_size = 1024;
+
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+    // Without peers, the wrapped exchange rejects every send, after the adapter handed
+    // over the files.
+    use_disk_handoff(*disk_br, std::vector<Rank>{}, OpID{44});
+
+    std::vector<std::unique_ptr<MetadataPayloadExchange::Message>> messages;
+    messages.push_back(make_disk_message(*disk_br, next_rank, {0}, data_size));
+    messages.push_back(make_disk_message(
+        *disk_br, next_rank, {1}, data_size, MetadataPayloadExchange::AfterSend::RETAIN
+    ));
+    messages.push_back(create_test_message(next_rank, {2}, data_size));
+    EXPECT_THROW(comm_interface->send(std::move(messages)), std::invalid_argument);
+    // Every rank has moved its files back from its destination's directory.
+    GlobalEnvironment->barrier();
+
+    // No file is left handed over, so dropping the messages removes every file.
+    auto const& dir = disk_br->disk_resource()->directory();
+    for (auto const& entry : std::filesystem::directory_iterator(dir)) {
+        EXPECT_FALSE(entry.path().native().ends_with(".handoff")) << entry.path();
+    }
+    messages.clear();
+    EXPECT_TRUE(std::filesystem::is_empty(dir));
+    EXPECT_TRUE(comm_interface->is_idle());
 }
 
 TEST_F(MetadataPayloadExchangeTest, RejectsDiskBackedSend) {

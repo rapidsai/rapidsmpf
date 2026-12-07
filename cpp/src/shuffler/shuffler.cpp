@@ -17,6 +17,7 @@
 
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/disk_handoff.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
 #include <rapidsmpf/detail/progress_error.hpp>
 #include <rapidsmpf/error.hpp>
@@ -242,16 +243,20 @@ Shuffler::Shuffler(
           RAPIDSMPF_EXPECTS(comm != nullptr, "the communicator pointer cannot be NULL");
           return std::move(comm);
       }()},
-      mpe_{std::make_unique<communicator::TagMetadataPayloadExchange>(
-          comm_,
-          op_id,
-          all_remote_ranks(*comm_),
-          communicator::MetadataPayloadExchange::ReceiveBufferPolicy{
-              .allocate = communicator::HeadroomRequestingAllocator{reservation_context},
-              .on_forced_receive =
-                  communicator::MoveForcedReceiveToDisk{reservation_context}
-          },
-          br->memory_reserve_timeout(),
+      mpe_{communicator::with_disk_handoff(
+          std::make_unique<communicator::TagMetadataPayloadExchange>(
+              comm_,
+              op_id,
+              all_remote_ranks(*comm_),
+              communicator::MetadataPayloadExchange::ReceiveBufferPolicy{
+                  .allocate =
+                      communicator::HeadroomRequestingAllocator{reservation_context},
+                  .on_forced_receive =
+                      communicator::MoveForcedReceiveToDisk{reservation_context}
+              },
+              br->memory_reserve_timeout(),
+              br
+          ),
           br
       )},
       local_partitions_{local_partitions(comm_, total_num_partitions, partition_owner)},
