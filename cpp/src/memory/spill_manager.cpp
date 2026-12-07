@@ -54,7 +54,6 @@ SpillManager::SpillManager(
                         auto& requests = headroom_requests_[mem_type];
                         requests.rounds_handled = *round;
                         requests.last_result = result;
-                        requests.last_handled_at = std::chrono::steady_clock::now();
                     }
                 }
                 // `request_headroom()` resumes the thread also when no spill function
@@ -328,21 +327,49 @@ std::optional<MemoryType> SpillManager::HeadroomRequester::request(
     {
         return std::nullopt;
     }
+    Duration const first_wait =
+        std::max<Duration>(2 * *interval, std::chrono::milliseconds{1});
+    Duration const max_wait =
+        std::max<Duration>(first_wait, br->memory_reserve_timeout() / 4);
+    auto const now = std::chrono::steady_clock::now();
+    // Whether a request of `mem_type` has been made and handled.
+    auto const handled = [&](MemoryType mem_type) {
+        auto const& state = state_[mem_type];
+        return state.round > 0
+               && spill_manager.headroom_requests(mem_type).rounds_handled >= state.round;
+    };
     // Ask the most preferred type that may still free memory. A type's request is
     // pending until the spill thread has handled its round. If that round found
-    // nothing to spill, move on to the next type until a periodic spill check interval
-    // has passed, otherwise ask the type again. Data can become spillable without an
+    // nothing to spill, move on to the next type, otherwise ask the type again. A type
+    // with nothing to spill is asked again once the next type's request has been
+    // handled and its wait has passed, since data can become spillable without an
     // allocation succeeding, e.g. a received message that reaches its consumer.
-    for (auto const mem_type : types) {
-        auto& last_round = rounds_[mem_type];
-        if (last_round.has_value()) {
-            auto const requests = spill_manager.headroom_requests(mem_type);
-            if (requests.rounds_handled < *last_round) {
+    for (std::size_t i = 0; i < types.size(); ++i) {
+        auto const mem_type = types[i];
+        auto& state = state_[mem_type];
+        if (state.round > 0) {
+            if (!handled(mem_type)) {
                 return std::nullopt;  // Still pending.
             }
-            if (requests.last_result.deficit > 0 && requests.last_result.spilled == 0
-                && std::chrono::steady_clock::now() - requests.last_handled_at
-                       < *interval)
+            if (!state.nothing_to_spill) {
+                auto const result = spill_manager.headroom_requests(mem_type).last_result;
+                if (result.deficit > 0 && result.spilled == 0) {
+                    state.nothing_to_spill = true;
+                    state.retry_wait = state.retry_wait == Duration{0}
+                                           ? first_wait
+                                           : std::min(2 * state.retry_wait, max_wait);
+                    state.retry_at =
+                        now
+                        + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            state.retry_wait
+                        );
+                } else {
+                    state.retry_wait = Duration{0};
+                }
+            }
+            if (state.nothing_to_spill
+                && (now < state.retry_at
+                    || (i + 1 < types.size() && !handled(types[i + 1]))))
             {
                 continue;  // Nothing to spill.
             }
@@ -351,14 +378,15 @@ std::optional<MemoryType> SpillManager::HeadroomRequester::request(
         if (!round.has_value()) {
             return std::nullopt;  // No working periodic spill thread.
         }
-        last_round = round;
+        state.round = *round;
+        state.nothing_to_spill = false;
         return mem_type;
     }
     return std::nullopt;
 }
 
 void SpillManager::HeadroomRequester::reset() noexcept {
-    rounds_ = {};
+    state_ = {};
 }
 
 }  // namespace rapidsmpf

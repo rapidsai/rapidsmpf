@@ -211,8 +211,6 @@ class SpillManager {
         /// If a spill function threw, `deficit` is the requested headroom and
         /// `spilled` is zero.
         HeadroomResult last_result{};
-        /// When the latest round was handled.
-        std::chrono::steady_clock::time_point last_handled_at{};
     };
 
     /**
@@ -236,11 +234,14 @@ class SpillManager {
      * - Nothing is asked if one of the memory types has room for the headroom.
      * - A request is pending until the spill thread has handled it (see
      *   `headroom_requests()`). Nothing else is asked meanwhile.
-     * - If the spill thread found a deficit and spilled nothing, the next type is
-     *   asked. Otherwise the same type is asked again.
-     * - A type that had nothing to spill is asked again once `periodic_spill_check()`
-     *   has passed since its round was handled. If nothing can be spilled, each type is
-     *   asked about once per interval.
+     * - If the spill thread found a deficit and spilled nothing, the type has nothing
+     *   to spill and the next type is asked. Otherwise the same type is asked again.
+     * - A type that had nothing to spill is asked again once the next type's request
+     *   has been handled, if there is a next type, and a wait has passed. The wait
+     *   starts at twice
+     *   `periodic_spill_check()`, but at least 1 ms, doubles each time the type has
+     *   nothing to spill again, and is capped at a quarter of
+     *   `BufferResource::memory_reserve_timeout()`.
      * - Without a periodic spill thread, nothing is asked.
      *
      * Never blocks and never spills on the calling thread. Not thread-safe.
@@ -271,10 +272,23 @@ class SpillManager {
         void reset() noexcept;
 
       private:
+        /// @brief The state of this caller's requests for one memory type.
+        struct MemoryTypeState {
+            /// The round of the last request, see `request_headroom()`. Zero if the
+            /// type has not been asked.
+            std::uint64_t round{0};
+            /// The last round found a deficit and spilled nothing.
+            bool nothing_to_spill{false};
+            /// When a type with nothing to spill may be asked again.
+            std::chrono::steady_clock::time_point retry_at{};
+            /// The wait before asking a type with nothing to spill again, zero before
+            /// the first.
+            Duration retry_wait{0};
+        };
+
         /// The spill manager of the first call.
         SpillManager const* spill_manager_{nullptr};
-        /// The round of the last request per memory type, see `request_headroom()`.
-        PerMemoryType<std::optional<std::uint64_t>> rounds_{};
+        PerMemoryType<MemoryTypeState> state_{};
     };
 
     /**

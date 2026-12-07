@@ -806,6 +806,124 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomAgainOnceDataIsSpillable) {
     recv_br->spill_manager().remove_spill_function(fid);
 }
 
+TEST_F(
+    MetadataPayloadExchangeTest, RequestsHeadroomInTheNextMemoryTypeWithoutAnInterval
+) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    constexpr std::size_t data_size = 1024;
+
+    // No pause between periodic spill checks: a type with nothing to spill must still
+    // let the next type be asked before it is asked again.
+    auto recv_br = br_at_limits(*mr, Statistics::disabled(), Duration{0});
+    // Device has nothing to spill, host frees memory by raising its limit.
+    std::atomic<int> host_spills{0};
+    auto const fid = recv_br->spill_manager().add_spill_function(
+        [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
+            if (mem_type == MemoryType::DEVICE) {
+                return 0;
+            }
+            ++host_spills;
+            recv_br->set_memory_limit(
+                mem_type,
+                recv_br->memory_limit(mem_type) + safe_cast<std::int64_t>(amount)
+            );
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    // The timeout is an hour, so the message only arrives if host is asked.
+    communicator::HeadroomRequestingAllocator allocator;
+    std::atomic<int> num_forced{0};
+    reset_exchange(
+        [&](BufferResource* resource, std::size_t size, AllocationMode mode) {
+            if (mode == AllocationMode::MUST_SUCCEED) {
+                ++num_forced;
+            }
+            return allocator(resource, size, mode);
+        },
+        std::chrono::hours{1},
+        OpID{42},
+        recv_br.get()
+    );
+    GlobalEnvironment->barrier();
+
+    auto received = send_and_receive(1, data_size);
+    if (received.empty()) {
+        ADD_FAILURE() << "the message did not arrive at the limits";
+        // Without the limit, the stuck receive fits and the exchange can finish.
+        recv_br->set_memory_limit(MemoryType::DEVICE, 1LL << 40);
+        received = receive(1);
+    }
+    ASSERT_EQ(received.size(), 1);
+    EXPECT_EQ(received[0]->data()->mem_type(), MemoryType::HOST);
+    verify_data_content(received[0]->data(), data_size);
+    EXPECT_EQ(num_forced, 0);
+    EXPECT_GE(host_spills, 1);
+    received.clear();
+    finish_and_wait();
+    comm_interface.reset();
+    recv_br->spill_manager().remove_spill_function(fid);
+}
+
+TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomRarelyWhenNothingFrees) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    constexpr std::size_t data_size = 1024;
+
+    // A short interval, so that a type with nothing to spill is asked again during the
+    // stall, but with a wait that doubles up to a quarter of the 100 ms
+    // `memory_reserve_timeout`.
+    auto recv_br =
+        br_at_limits(*mr, Statistics::disabled(), std::chrono::milliseconds{1});
+    // Finds nothing to spill.
+    std::atomic<int> device_spills{0};
+    std::atomic<int> host_spills{0};
+    auto const fid = recv_br->spill_manager().add_spill_function(
+        [&](std::size_t, MemoryType mem_type) -> std::size_t {
+            ++(mem_type == MemoryType::DEVICE ? device_spills : host_spills);
+            return 0;
+        },
+        /* priority = */ 0
+    );
+
+    // Forced buffers come from the unlimited `br`, see
+    // `RequestsHeadroomOncePerStallWhenNothingFrees`.
+    communicator::HeadroomRequestingAllocator allocator;
+    reset_exchange(
+        [&](BufferResource* resource, std::size_t size, AllocationMode mode) {
+            if (mode == AllocationMode::MUST_SUCCEED) {
+                return allocator(br.get(), size, mode);
+            }
+            return allocator(resource, size, mode);
+        },
+        std::chrono::milliseconds{200},
+        OpID{42},
+        recv_br.get()
+    );
+    GlobalEnvironment->barrier();
+
+    auto const start = std::chrono::steady_clock::now();
+    auto received = send_and_receive(1, data_size);
+    auto const stall = std::chrono::steady_clock::now() - start;
+    ASSERT_EQ(received.size(), 1);
+    verify_data_content(received[0]->data(), data_size);
+    // The waits are 2, 4, 8 and 16 ms and then 25 ms each, so a type is asked at most
+    // five times in the first 30 ms and once per 25 ms after that. Re-asking every
+    // interval would ask about once per millisecond.
+    auto const max_rounds = 6 + static_cast<int>(stall / std::chrono::milliseconds{25});
+    EXPECT_GE(device_spills, 1);
+    EXPECT_LE(device_spills, max_rounds);
+    EXPECT_LE(host_spills, max_rounds);
+    received.clear();
+    finish_and_wait();
+    comm_interface.reset();
+    recv_br->spill_manager().remove_spill_function(fid);
+}
+
 TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomOncePerStallWhenNothingFrees) {
     if (comm->nranks() < 2) {
         GTEST_SKIP() << "Test requires at least 2 ranks";
@@ -855,7 +973,7 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomOncePerStallWhenNothingFrees
     }
     EXPECT_EQ(num_forced, num_messages);
     // A round that has nothing to spill closes the memory type until the next
-    // allocation succeeds or the periodic spill check interval (an hour here) passes:
+    // allocation succeeds or its retry wait (twice the hour-long interval here) passes:
     // at most one request per type and stall, however often `progress()` retries the
     // allocation in between.
     EXPECT_LE(device_spills, num_messages);
