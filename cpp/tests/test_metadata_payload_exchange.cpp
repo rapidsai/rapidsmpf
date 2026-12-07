@@ -891,12 +891,13 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomRarelyWhenNothingFrees) {
     );
 
     // Forced buffers come from the unlimited `br`, see
-    // `RequestsHeadroomOncePerStallWhenNothingFrees`.
+    // `RequestsHeadroomOnceWhenNothingFrees`.
     communicator::HeadroomRequestingAllocator allocator;
+    communicator::HeadroomRequestingAllocator forced_allocator;
     reset_exchange(
         [&](BufferResource* resource, std::size_t size, AllocationMode mode) {
             if (mode == AllocationMode::MUST_SUCCEED) {
-                return allocator(br.get(), size, mode);
+                return forced_allocator(br.get(), size, mode);
             }
             return allocator(resource, size, mode);
         },
@@ -924,7 +925,7 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomRarelyWhenNothingFrees) {
     recv_br->spill_manager().remove_spill_function(fid);
 }
 
-TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomOncePerStallWhenNothingFrees) {
+TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomOnceWhenNothingFrees) {
     if (comm->nranks() < 2) {
         GTEST_SKIP() << "Test requires at least 2 ranks";
     }
@@ -944,18 +945,18 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomOncePerStallWhenNothingFrees
         /* priority = */ 0
     );
 
-    // Forced buffers come from the unlimited `br`, so `recv_br` stays at its limits and
-    // its periodic checks never call the spill function. Every call is then a spill
-    // for a headroom request of the allocator.
+    // Forced buffers come from the unlimited `br`, through a second allocator since an
+    // allocator allocates from one buffer resource. `recv_br` then stays at its limits
+    // and its periodic checks never call the spill function. Every call is then a
+    // spill for a headroom request of the allocator.
     communicator::HeadroomRequestingAllocator allocator;
+    communicator::HeadroomRequestingAllocator forced_allocator;
     std::atomic<int> num_forced{0};
     reset_exchange(
         [&](BufferResource* resource, std::size_t size, AllocationMode mode) {
             if (mode == AllocationMode::MUST_SUCCEED) {
                 ++num_forced;
-                // From the unlimited `br`, through the allocator, which then sees the
-                // allocation succeed.
-                return allocator(br.get(), size, mode);
+                return forced_allocator(br.get(), size, mode);
             }
             return allocator(resource, size, mode);
         },
@@ -972,18 +973,18 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomOncePerStallWhenNothingFrees
         verify_data_content(received[i]->data(), data_size);
     }
     EXPECT_EQ(num_forced, num_messages);
-    // A round that has nothing to spill closes the memory type until the next
-    // allocation succeeds or its retry wait (twice the hour-long interval here) passes:
-    // at most one request per type and stall, however often `progress()` retries the
-    // allocation in between.
-    EXPECT_LE(device_spills, num_messages);
-    EXPECT_LE(host_spills, num_messages);
+    // A round that has nothing to spill closes the memory type until an allocation of
+    // `allocator` succeeds, which none does here, or its retry wait (twice the
+    // hour-long interval) passes: each type is asked at most once, however often
+    // `progress()` retries the allocation.
+    EXPECT_LE(device_spills, 1);
+    EXPECT_LE(host_spills, 1);
     // The requests themselves are made in `progress()`, so they are counted by now:
-    // device is asked when the first allocation fails, host only once the device spill
-    // has completed, and each type at most once per message.
+    // device is asked when the first allocation fails, and host only once the device
+    // spill has completed.
     auto const requests = statistics->get_stat("receive-headroom-requests").count();
     EXPECT_GE(requests, 1U);
-    EXPECT_LE(requests, safe_cast<std::size_t>(2 * num_messages));
+    EXPECT_LE(requests, 2U);
     received.clear();
     finish_and_wait();
     comm_interface.reset();
