@@ -596,8 +596,7 @@ namespace {
 ///
 /// No receive buffer fits until something is spilled. The periodic spill thread finds
 /// no deficit at the limits, so only headroom requests spill. Its period, by default an
-/// hour, is also how long the allocator waits before asking a memory type that had
-/// nothing to spill again.
+/// hour, also sets the allocator's first wait before a new sweep, twice the period.
 std::shared_ptr<BufferResource> br_at_limits(
     rmm::mr::cuda_memory_resource& mr,
     std::shared_ptr<Statistics> statistics = Statistics::disabled(),
