@@ -286,6 +286,184 @@ TEST_F(DiskResourceTest, AdoptAcrossFilesystems) {
     ASSERT_TRUE(std::filesystem::remove(adopted));
 }
 
+TEST_F(DiskResourceTest, CloneIsIndependentCopy) {
+    auto const src_path = disk_->create_unique_path();
+    auto const src = make_pattern(64 * 1024);
+    EXPECT_EQ(disk_->write(src_path, src.data(), src.size(), stream_), src.size());
+
+    auto const cloned = disk_->clone(src_path, stream_);
+    EXPECT_NE(cloned, src_path);
+    EXPECT_EQ(cloned.parent_path(), disk_->directory());
+    EXPECT_EQ(std::filesystem::file_size(cloned), src.size());
+    check_file_contents(cloned, 0, src);
+
+    // Writing to either file leaves the other unchanged.
+    auto const patch = make_pattern(1024);
+    EXPECT_EQ(disk_->write(cloned, patch.data(), patch.size(), stream_), patch.size());
+    check_file_contents(src_path, 0, src);
+    EXPECT_EQ(
+        disk_->write(src_path, patch.data(), patch.size(), stream_, 4096), patch.size()
+    );
+    std::vector<std::byte> const unchanged(src.begin() + 4096, src.begin() + 5120);
+    check_file_contents(cloned, 4096, unchanged);
+
+    // Deleting the original keeps the clone.
+    ASSERT_TRUE(std::filesystem::remove(src_path));
+    check_file_contents(cloned, 0, patch);
+    ASSERT_TRUE(std::filesystem::remove(cloned));
+}
+
+TEST_F(DiskResourceTest, CloneFromOtherFilesystem) {
+    // A source on tmpfs can't be reflinked into the spill directory, so this runs the
+    // copy fallback (or, if the spill directory is also on /dev/shm, a plain clone).
+    if (::access("/dev/shm", W_OK) != 0) {
+        GTEST_SKIP() << "/dev/shm is not writable";
+    }
+    TempDir src_dir{"/dev/shm"};
+    auto const src_path = src_dir.path() / "src";
+    auto const src = make_pattern(8 * 1024);
+    EXPECT_EQ(disk_->write(src_path, src.data(), src.size(), stream_), src.size());
+
+    auto const cloned = disk_->clone(src_path, stream_);
+    EXPECT_TRUE(std::filesystem::exists(src_path));
+    EXPECT_EQ(cloned.parent_path(), disk_->directory());
+    check_file_contents(cloned, 0, src);
+    ASSERT_TRUE(std::filesystem::remove(cloned));
+}
+
+TEST_F(DiskResourceTest, CloneRejectsMissingSource) {
+    EXPECT_THROW(
+        std::ignore = disk_->clone(disk_->directory() / "missing", stream_),
+        std::invalid_argument
+    );
+    // Nothing is left behind.
+    EXPECT_TRUE(std::filesystem::is_empty(disk_->directory()));
+}
+
+TEST_F(DiskResourceTest, HandOverMovesFileIntoOtherDirectory) {
+    auto other_br = make_other_br();
+    auto const& other = *other_br->disk_resource();
+    auto const path = disk_->create_unique_path();
+    auto const pattern = make_pattern(4096);
+    EXPECT_EQ(
+        disk_->write(path, pattern.data(), pattern.size(), stream_), pattern.size()
+    );
+
+    auto const name = disk_->hand_over(path, other.directory());
+    EXPECT_TRUE(name.ends_with(DiskResource::handoff_suffix));
+    EXPECT_EQ(std::filesystem::path{name}.filename(), std::filesystem::path{name});
+    EXPECT_FALSE(std::filesystem::exists(path));
+    check_file_contents(other.directory() / name, 0, pattern);
+
+    // The receiver drops the suffix when it adopts the file.
+    auto const adopted = other.adopt_handed_over(name);
+    EXPECT_EQ(adopted.parent_path(), other.directory());
+    EXPECT_FALSE(adopted.native().ends_with(DiskResource::handoff_suffix));
+    EXPECT_FALSE(std::filesystem::exists(other.directory() / name));
+    check_file_contents(adopted, 0, pattern);
+    EXPECT_THROW(std::ignore = other.adopt_handed_over(name), std::invalid_argument);
+    ASSERT_TRUE(std::filesystem::remove(adopted));
+}
+
+TEST_F(DiskResourceTest, HandOverRejectsFilesItDoesNotOwn) {
+    auto other_br = make_other_br();
+    auto const& other = *other_br->disk_resource();
+    auto const pattern = make_pattern(64);
+
+    // A file of another resource.
+    auto const foreign = other.create_unique_path();
+    EXPECT_THROW(
+        std::ignore = disk_->hand_over(foreign, other.directory()), std::invalid_argument
+    );
+    EXPECT_TRUE(std::filesystem::exists(foreign));
+    ASSERT_TRUE(std::filesystem::remove(foreign));
+
+    // A missing file, and a file already handed over.
+    EXPECT_THROW(
+        std::ignore = disk_->hand_over(disk_->directory() / "missing", other.directory()),
+        std::invalid_argument
+    );
+    auto const path = disk_->create_unique_path();
+    auto const marked = path.native() + std::string{DiskResource::handoff_suffix};
+    std::filesystem::rename(path, marked);
+    EXPECT_THROW(
+        std::ignore = disk_->hand_over(marked, other.directory()), std::invalid_argument
+    );
+    ASSERT_TRUE(std::filesystem::remove(marked));
+}
+
+TEST_F(DiskResourceTest, HandOverNeverReplacesAFile) {
+    auto other_br = make_other_br();
+    auto const& other = *other_br->disk_resource();
+    auto const path = disk_->create_unique_path();
+    auto const pattern = make_pattern(64);
+    EXPECT_EQ(
+        disk_->write(path, pattern.data(), pattern.size(), stream_), pattern.size()
+    );
+
+    // Hand the file over and back under the same name, then try again while the name is
+    // taken in the destination.
+    auto const name = disk_->hand_over(path, other.directory());
+    std::filesystem::rename(other.directory() / name, path);
+    std::ofstream{other.directory() / name} << "taken";
+    EXPECT_THROW(
+        std::ignore = disk_->hand_over(path, other.directory()), std::runtime_error
+    );
+    check_file_contents(path, 0, pattern);
+    ASSERT_TRUE(std::filesystem::remove(other.directory() / name));
+
+    // A destination that does not exist.
+    EXPECT_THROW(
+        std::ignore = disk_->hand_over(path, other.directory() / "missing"),
+        std::runtime_error
+    );
+    check_file_contents(path, 0, pattern);
+    ASSERT_TRUE(std::filesystem::remove(path));
+}
+
+TEST_F(DiskResourceTest, AdoptHandedOverRejectsMalformedNames) {
+    auto const outside = disk_->directory().parent_path()
+                         / ("outside" + std::string{DiskResource::handoff_suffix});
+    std::ofstream{outside} << "x";
+    for (std::string_view name :
+         {"",
+          ".handoff",
+          "plain",
+          "..",
+          "../outside.handoff",
+          "sub/x.handoff",
+          "/tmp/x.handoff"})
+    {
+        EXPECT_FALSE(DiskResource::is_handoff_name(name)) << name;
+        EXPECT_THROW(std::ignore = disk_->adopt_handed_over(name), std::invalid_argument)
+            << name;
+    }
+    EXPECT_TRUE(DiskResource::is_handoff_name("x.handoff"));
+    // A well-formed name that is not a regular file in the directory.
+    std::filesystem::create_directory(disk_->directory() / "dir.handoff");
+    EXPECT_THROW(
+        std::ignore = disk_->adopt_handed_over("dir.handoff"), std::invalid_argument
+    );
+    EXPECT_THROW(
+        std::ignore = disk_->adopt_handed_over("missing.handoff"), std::invalid_argument
+    );
+    std::filesystem::remove(disk_->directory() / "dir.handoff");
+    EXPECT_TRUE(std::filesystem::exists(outside));
+    std::filesystem::remove(outside);
+}
+
+TEST_F(DiskResourceTest, DestructorRemovesUnadoptedHandOvers) {
+    auto other_br = make_other_br();
+    auto const other_dir = other_br->disk_resource()->directory();
+    auto const path = disk_->create_unique_path();
+    auto const name = disk_->hand_over(path, other_dir);
+    ASSERT_TRUE(std::filesystem::exists(other_dir / name));
+
+    // The file belongs to the other resource, which removes it with its directory.
+    other_br.reset();
+    EXPECT_FALSE(std::filesystem::exists(other_dir));
+}
+
 TEST_F(DiskResourceTest, FlushDoesNotThrow) {
     auto const path = test_path("flush");
     auto const pattern = make_pattern(4096);
