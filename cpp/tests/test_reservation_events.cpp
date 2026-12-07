@@ -108,7 +108,7 @@ TEST(ReservationEvents, ZeroByteOperationsEmitNothing) {
     EXPECT_EQ(batch.dropped_reservation_event_count, 0);
 }
 
-std::shared_ptr<BufferResource> make_capped_resource(std::size_t max_memory_events) {
+std::shared_ptr<BufferResource> make_capped_resource(std::size_t max_reservation_events) {
     return BufferResource::create(
         rmm::mr::get_current_device_resource_ref(),
         PinnedMemoryDisabled,
@@ -119,13 +119,14 @@ std::shared_ptr<BufferResource> make_capped_resource(std::size_t max_memory_even
         std::nullopt,
         std::chrono::milliseconds{100},
         AllowOverbooking::YES,
-        max_memory_events
+        max_reservation_events
     );
 }
 
 TEST(ReservationEvents, MaxEventsDropsAndCountsExcess) {
     auto br = make_capped_resource(2);
-    EXPECT_EQ(br->max_memory_events(), 2);
+    EXPECT_EQ(br->max_reservation_events(), 2);
+    EXPECT_EQ(br->max_spill_events(), 1'000'000);
     br->start_memory_event_recording();
     auto reservation = br->reserve_or_fail(100, MemoryType::DEVICE);
     br->release(reservation, 25);
@@ -167,12 +168,22 @@ TEST(ReservationEvents, DroppedReservationAlsoSkipsItsRelease) {
 }
 
 TEST(ReservationEvents, MaxEventsFromOptions) {
-    EXPECT_EQ(max_memory_events_from_options(config::Options{}), 1'000'000);
+    EXPECT_EQ(max_reservation_events_from_options(config::Options{}), 1'000'000);
+    EXPECT_EQ(max_spill_events_from_options(config::Options{}), 1'000'000);
     using Map = std::unordered_map<std::string, std::string>;
-    config::Options options{Map{{"max_memory_events", "7"}}};
-    EXPECT_EQ(max_memory_events_from_options(options), 7);
+    config::Options options{
+        Map{{"max_reservation_events", "7"}, {"max_spill_events", "3"}}
+    };
+    EXPECT_EQ(max_reservation_events_from_options(options), 7);
+    EXPECT_EQ(max_spill_events_from_options(options), 3);
     EXPECT_THROW(
-        max_memory_events_from_options(config::Options{Map{{"max_memory_events", "-1"}}}),
+        max_reservation_events_from_options(
+            config::Options{Map{{"max_reservation_events", "-1"}}}
+        ),
+        std::invalid_argument
+    );
+    EXPECT_THROW(
+        max_spill_events_from_options(config::Options{Map{{"max_spill_events", "-1"}}}),
         std::invalid_argument
     );
 }

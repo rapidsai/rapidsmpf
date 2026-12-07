@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING
 import pytest
 
 from rapidsmpf.memory.buffer import MemoryType
-from rapidsmpf.memory.buffer_resource import BufferResource, SpillReason
+from rapidsmpf.memory.buffer_resource import (
+    BufferResource,
+    SpillReason,
+    SpillRecorder,
+)
 from rapidsmpf.memory.reservation_events import ReservationContextCreator
 from rapidsmpf.memory.spill import spill_partitions, unspill_partitions
 from rapidsmpf.testing import generate_packed_data, validate_packed_data
@@ -15,8 +19,6 @@ from rapidsmpf.testing import generate_packed_data, validate_packed_data
 if TYPE_CHECKING:
     import rmm.mr
     from rmm.pylibrmm.stream import Stream
-
-    from rapidsmpf.memory.buffer_resource import SpillRecorder
 
 
 @pytest.mark.parametrize("num_elements", [0, 1, 10])
@@ -128,3 +130,25 @@ def test_python_spill_function_receives_recorder(
     assert reserve.trigger == requester
     assert direct.reason == SpillReason.UNKNOWN
     assert not direct.trigger.is_attributed
+
+
+def test_spill_partitions_uses_recorder(
+    device_mr: rmm.mr.CudaMemoryResource,
+    stream: Stream,
+) -> None:
+    br = BufferResource(device_mr, periodic_spill_check=None)
+    requester = ReservationContextCreator().create()
+    holder = ReservationContextCreator().create()
+    recorder = SpillRecorder(br, SpillReason.DEVICE_RESERVATION, requester)
+
+    br.start_memory_event_recording()
+    spill_partitions(
+        [generate_packed_data(10, 0, stream, br)],
+        br=br,
+        reservation_context=holder,
+        recorder=recorder,
+    )
+    (event,) = br.stop_memory_event_recording().spill_events
+    assert event.reason == SpillReason.DEVICE_RESERVATION
+    assert event.trigger == requester
+    assert event.owner == holder

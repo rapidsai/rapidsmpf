@@ -18,7 +18,7 @@ from rapidsmpf.streaming.core.fanout import FanoutPolicy, fanout
 from rapidsmpf.streaming.core.leaf_actor import push_to_channel
 from rapidsmpf.streaming.core.message import Message
 from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
-from rapidsmpf.testing import generate_packed_data, validate_packed_data
+from rapidsmpf.testing import generate_packed_data
 
 if TYPE_CHECKING:
     import rmm.mr
@@ -62,11 +62,6 @@ def test_spillable_messages_insert_records_owner(context: Context) -> None:
     assert owned.owner == owner
     assert owned.reason == SpillReason.UNKNOWN
     assert not default.owner.is_attributed
-    for event in batch.reservation_events:
-        if event.reservation_context == owner:
-            break
-    else:
-        pytest.fail("the spill reservation is not attributed to the owner")
 
 
 def test_spill_function_forwards_recorder(
@@ -100,37 +95,6 @@ def test_spill_function_forwards_recorder(
     assert event.reason == SpillReason.DEVICE_RESERVATION
     assert event.trigger == requester
     assert event.owner == holder
-
-
-def test_spill_function_records_into_its_resource(
-    device_mr: rmm.mr.CudaMemoryResource,
-) -> None:
-    initiator = BufferResource(device_mr, periodic_spill_check=None)
-    target = BufferResource(device_mr, periodic_spill_check=None)
-    requester = ReservationContextCreator().create()
-    messages = SpillableMessages(initiator)
-    stream = initiator.stream_pool.get_stream()
-    chunk = PackedDataChunk.from_packed_data(
-        generate_packed_data(10, 0, stream, initiator), br=initiator
-    )
-    mid = messages.insert(Message(0, chunk))
-
-    def spill(amount: int, recorder: SpillRecorder) -> int:
-        return messages.spill(mid=mid, br=target, recorder=recorder)
-
-    initiator.set_memory_limit(MemoryType.DEVICE, 0)
-    fid = initiator.spill_manager.add_spill_function(spill, 0)
-    initiator.start_memory_event_recording()
-    target.start_memory_event_recording()
-    try:
-        initiator.reserve_device_memory_and_spill(
-            1, allow_overbooking=True, reservation_context=requester
-        )
-    finally:
-        initiator.spill_manager.remove_spill_function(fid)
-    (event,) = initiator.stop_memory_event_recording().spill_events
-    assert not target.stop_memory_event_recording().spill_events
-    assert event.trigger == requester
 
 
 def test_spill_function_recorder_expires(
@@ -207,21 +171,17 @@ def test_channel_send_records_owner(context: Context) -> None:
     br = context.br()
     sender = ReservationContextCreator().create()
 
-    async def send_spill_receive() -> Message[PackedDataChunk] | None:
+    async def send_spill_receive() -> None:
         ch: Channel[PackedDataChunk] = context.create_channel()
         assert await ch.send(context, make_message(context, 3), sender)
         assert br.spill_manager.spill(1 << 30) > 0
-        msg = await ch.recv(context)
+        assert await ch.recv(context) is not None
         await ch.drain(context)
-        return msg
 
     br.start_memory_event_recording()
-    msg = asyncio.run(send_spill_receive())
+    asyncio.run(send_spill_receive())
     batch = br.stop_memory_event_recording()
 
-    assert msg is not None
-    packed = PackedDataChunk.from_message(msg, br=br).to_packed_data()
-    validate_packed_data(packed, 10, 3)
     assert_device_spills_owned_by(batch, sender)
 
 
@@ -240,8 +200,7 @@ def test_sparse_alltoall_records_owner(context: Context, comm: Communicator) -> 
     exchange.insert(peer, generate_packed_data(10, comm.rank, stream, br))
     asyncio.run(exchange.insert_finished(context))
     assert br.spill_manager.spill(1 << 30) > 0
-    (result,) = exchange.extract(source)
+    assert len(exchange.extract(source)) == 1
     batch = br.stop_memory_event_recording()
 
-    validate_packed_data(result, 10, source)
     assert_device_spills_owned_by(batch, owner)

@@ -185,6 +185,20 @@ TEST_F(StreamingSpillableMessages, SpillRecordsOwnerAndTrigger) {
     EXPECT_EQ(event.bytes, sizeof(int));
 }
 
+TEST_F(StreamingSpillableMessages, SpillRecordsIntoTheRecorderResource) {
+    SpillableMessages msgs;
+    auto mid = msgs.insert(
+        create_int_msg(1, 2, MemoryType::DEVICE, ContentDescription::Spillable::YES)
+    );
+    auto initiator = BufferResource::create(rmm::mr::get_current_device_resource_ref());
+
+    br->start_memory_event_recording();
+    initiator->start_memory_event_recording();
+    EXPECT_EQ(msgs.spill(mid, br.get(), SpillRecorder{*initiator}), sizeof(int));
+    EXPECT_EQ(initiator->stop_memory_event_recording().spill_events.size(), 1);
+    EXPECT_TRUE(br->stop_memory_event_recording().spill_events.empty());
+}
+
 TEST_F(StreamingSpillableMessages, SpillRecordsOneEventPerSourceType) {
     SpillableMessages msgs;
     auto const owner = ReservationContextCreator{}.create();

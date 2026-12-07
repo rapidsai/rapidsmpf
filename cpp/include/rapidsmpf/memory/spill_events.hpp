@@ -54,7 +54,11 @@ constexpr char const* to_string(SpillReason reason) noexcept {
 }
 
 /**
- * @brief A completed move of buffered data from one memory type to another.
+ * @brief A committed move of buffered data from one memory type to another.
+ *
+ * Committed means that the data's new location is recorded and its source memory is
+ * released from the host's point of view. A stream-ordered copy, e.g. from device to
+ * host, may still be in flight on its CUDA stream.
  *
  * One event is recorded per source memory type released by a successful eviction or
  * placement. A move that releases several source types, e.g. a message whose device
@@ -111,7 +115,7 @@ class SpillRecorder {
         : br_{&br}, reason_{reason}, trigger_{trigger} {}
 
     /**
-     * @brief Record a completed spill of buffered data.
+     * @brief Record a committed spill of buffered data.
      *
      * Called once per source memory type released by a successful eviction or
      * placement. Does nothing if recording is disabled, @p bytes is zero, or @p end

@@ -49,16 +49,17 @@ namespace detail {
  *   whose creation event was dropped (cap reached or append failed) remembers no
  *   session, so its release is skipped too. A release is never recorded without
  *   a corresponding reservation, but a reservation might be recorded without a release.
- * - Producers append one `SpillEvent` per source memory type of a completed spill.
+ * - Producers append one `SpillEvent` per source memory type of a committed spill.
  * - `drain_memory_events()` swaps both event vectors out and zeroes both dropped
  *   counts, keeping the session (and its `id`) active. Draining is how callers free
- *   space under the `max_memory_events` cap.
+ *   space under the `max_reservation_events` and `max_spill_events` caps.
  * - `stop_memory_event_recording()` takes the remaining events and destroys the
  *   session. After it returns, nothing can append to it.
  *
  * @par Memory bound
- * `reservation_events` and `spill_events` each hold at most
- * `BufferResource::max_memory_events()` entries. Further events are dropped and counted
+ * `reservation_events` holds at most `BufferResource::max_reservation_events()` entries
+ * and `spill_events` at most `BufferResource::max_spill_events()`. Further events are
+ * dropped and counted
  * in the matching dropped count until the next drain, so callers that need a complete
  * record should drain more often than the cap fills. `dropped_reservation_event_count`
  * counts dropped events, not the release events skipped as a result (see Lifecycle),

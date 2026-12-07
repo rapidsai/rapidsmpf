@@ -202,7 +202,11 @@ cdef class ReservationEvent:
 
 cdef class SpillEvent:
     """
-    A completed move of buffered data recorded by a ``BufferResource``.
+    A committed move of buffered data recorded by a ``BufferResource``.
+
+    Committed means that the data's new location is recorded and its source
+    memory is released from the host's point of view. A stream-ordered copy,
+    e.g. from device to host, may still be in flight on its CUDA stream.
 
     One event is recorded per source memory type released by a spill.
 
@@ -481,11 +485,16 @@ cdef class BufferResource:
     allow_overbooking_by_default
         Whether reservation requests that don't specify an overbooking policy may
         overbook memory. See the ``allow_overbooking_by_default`` configuration option.
-    max_memory_events
-        Maximum number of reservation events, and separately of spill events,
-        retained between drains while recording. Further events are dropped and
-        counted in ``MemoryEventBatch``. See the ``max_memory_events``
-        configuration option.
+    max_reservation_events
+        Maximum number of reservation events retained between drains while
+        recording. Further events are dropped and counted in
+        ``MemoryEventBatch.dropped_reservation_event_count``. See the
+        ``max_reservation_events`` configuration option.
+    max_spill_events
+        Maximum number of spill events retained between drains while recording.
+        Further events are dropped and counted in
+        ``MemoryEventBatch.dropped_spill_event_count``. See the
+        ``max_spill_events`` configuration option.
 
     Notes
     -----
@@ -512,10 +521,13 @@ cdef class BufferResource:
         spill_directory = None,
         memory_reserve_timeout = 0.1,
         allow_overbooking_by_default = True,
-        max_memory_events = 1_000_000,
+        max_reservation_events = 1_000_000,
+        max_spill_events = 1_000_000,
     ):
-        if max_memory_events < 0:
-            raise ValueError("max_memory_events must not be negative")
+        if max_reservation_events < 0:
+            raise ValueError("max_reservation_events must not be negative")
+        if max_spill_events < 0:
+            raise ValueError("max_spill_events must not be negative")
         cdef unordered_map[MemoryType, int64_t] _mem_limits
         if memory_limits is not None:
             for mem_type, limit in memory_limits.items():
@@ -570,7 +582,8 @@ cdef class BufferResource:
         cdef AllowOverbooking cpp_allow_overbooking = (
             AllowOverbooking.YES if allow_overbooking_by_default else AllowOverbooking.NO
         )
-        cdef size_t cpp_max_memory_events = <size_t>max_memory_events
+        cdef size_t cpp_max_reservation_events = <size_t>max_reservation_events
+        cdef size_t cpp_max_spill_events = <size_t>max_spill_events
         cdef optional[cpp_path] cpp_spill_directory
         if spill_directory is not None:
             cpp_spill_directory = cpp_path(<string>os.fsencode(spill_directory))
@@ -587,7 +600,8 @@ cdef class BufferResource:
                 cpp_spill_directory,
                 cpp_memory_reserve_timeout,
                 cpp_allow_overbooking,
-                cpp_max_memory_events,
+                cpp_max_reservation_events,
+                cpp_max_spill_events,
             )
         self.spill_manager = SpillManager._create(self)
 
@@ -647,7 +661,8 @@ cdef class BufferResource:
             allow_overbooking_by_default=allow_overbooking_by_default_from_options(
                 options
             ),
-            max_memory_events=max_memory_events_from_options(options),
+            max_reservation_events=max_reservation_events_from_options(options),
+            max_spill_events=max_spill_events_from_options(options),
         )
 
     def __dealloc__(self):
@@ -797,17 +812,26 @@ cdef class BufferResource:
         )
 
     @property
-    def max_memory_events(self):
+    def max_reservation_events(self):
         """
-        Maximum number of events of each kind retained between drains.
-
-        Applies to reservation events and spill events separately.
+        Maximum number of reservation events retained between drains.
 
         Returns
         -------
-        The maximum number of retained events of each kind.
+        The maximum number of retained reservation events.
         """
-        return deref(self._handle).max_memory_events()
+        return deref(self._handle).max_reservation_events()
+
+    @property
+    def max_spill_events(self):
+        """
+        Maximum number of spill events retained between drains.
+
+        Returns
+        -------
+        The maximum number of retained spill events.
+        """
+        return deref(self._handle).max_spill_events()
 
     def memory_available_for_reservation(self, MemoryType mem_type):
         """
@@ -897,7 +921,8 @@ cdef class BufferResource:
 
         Records reservation events and spill events. Recording serializes event
         appends on this buffer resource. Events are retained until recording is
-        drained or stopped, at most ``max_memory_events`` of each kind.
+        drained or stopped, at most ``max_reservation_events`` reservation events
+        and ``max_spill_events`` spill events.
         """
         with nogil:
             deref(self._handle).start_memory_event_recording()
@@ -1177,8 +1202,13 @@ cdef extern from "<rapidsmpf/memory/buffer_resource.hpp>" nogil:
             cpp_Options options
         ) except +ex_handler
 
-    cdef size_t cpp_max_memory_events_from_options \
-        "rapidsmpf::max_memory_events_from_options"(
+    cdef size_t cpp_max_reservation_events_from_options \
+        "rapidsmpf::max_reservation_events_from_options"(
+            cpp_Options options
+        ) except +ex_handler
+
+    cdef size_t cpp_max_spill_events_from_options \
+        "rapidsmpf::max_spill_events_from_options"(
             cpp_Options options
         ) except +ex_handler
 
@@ -1304,9 +1334,9 @@ def allow_overbooking_by_default_from_options(Options options not None):
     return ret == AllowOverbooking.YES
 
 
-def max_memory_events_from_options(Options options not None):
+def max_reservation_events_from_options(Options options not None):
     """
-    Get the ``max_memory_events`` parameter from configuration options.
+    Get the ``max_reservation_events`` parameter from configuration options.
 
     Parameters
     ----------
@@ -1315,7 +1345,7 @@ def max_memory_events_from_options(Options options not None):
 
     Returns
     -------
-    The maximum number of events of each kind retained between drains.
+    The maximum number of reservation events retained between drains.
 
     Raises
     ------
@@ -1324,7 +1354,31 @@ def max_memory_events_from_options(Options options not None):
     """
     cdef size_t ret
     with nogil:
-        ret = cpp_max_memory_events_from_options(options._handle)
+        ret = cpp_max_reservation_events_from_options(options._handle)
+    return ret
+
+
+def max_spill_events_from_options(Options options not None):
+    """
+    Get the ``max_spill_events`` parameter from configuration options.
+
+    Parameters
+    ----------
+    options
+        Configuration options.
+
+    Returns
+    -------
+    The maximum number of spill events retained between drains.
+
+    Raises
+    ------
+    ValueError
+        If the value is negative or cannot be parsed.
+    """
+    cdef size_t ret
+    with nogil:
+        ret = cpp_max_spill_events_from_options(options._handle)
     return ret
 
 

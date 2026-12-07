@@ -5,10 +5,12 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 
 namespace rapidsmpf {
 
@@ -25,9 +27,11 @@ namespace rapidsmpf {
  *
  * @param partitions The partitions to spill.
  * @param br Buffer resource used to reserve host memory and perform the move.
- * @param reservation_context Opaque telemetry attribution token for the spill. The
- * spills are recorded with `SpillReason::UNKNOWN`, and with this context as both
- * their trigger and their owner.
+ * @param reservation_context Opaque telemetry attribution token for the spill
+ * reservation, and the owner of the recorded spills.
+ * @param recorder The recorder of the spill request this spill belongs to, e.g. the one
+ * given to a spill function. If not given, the spills are recorded in the session of
+ * @p br with `SpillReason::UNKNOWN` and @p reservation_context as their trigger.
  *
  * @return A vector of `PackedData`, where each buffer resides in host memory.
  *
@@ -36,7 +40,8 @@ namespace rapidsmpf {
 std::vector<PackedData> spill_partitions(
     std::vector<PackedData>&& partitions,
     BufferResource* br,
-    ReservationContext reservation_context = {}
+    ReservationContext reservation_context = {},
+    std::optional<SpillRecorder> recorder = std::nullopt
 );
 
 /**

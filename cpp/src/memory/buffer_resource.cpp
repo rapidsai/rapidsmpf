@@ -40,7 +40,8 @@ BufferResource::BufferResource(
     std::shared_ptr<DiskResource> disk_resource,
     Duration memory_reserve_timeout,
     AllowOverbooking allow_overbooking_by_default,
-    std::size_t max_memory_events
+    std::size_t max_reservation_events,
+    std::size_t max_spill_events
 )
     : owning_mr_{std::move(device_mr)},
       pinned_mr_{std::move(pinned_mr)},
@@ -51,7 +52,8 @@ BufferResource::BufferResource(
       statistics_{std::move(statistics)},
       memory_reserve_timeout_{memory_reserve_timeout},
       allow_overbooking_by_default_{allow_overbooking_by_default},
-      max_memory_events_{max_memory_events} {
+      max_reservation_events_{max_reservation_events},
+      max_spill_events_{max_spill_events} {
     // Default every limit to unlimited, then apply caller overrides.
     for (auto& limit : memory_limits_) {
         limit.store(std::numeric_limits<std::int64_t>::max(), std::memory_order_relaxed);
@@ -75,7 +77,8 @@ std::shared_ptr<BufferResource> BufferResource::create(
     std::optional<std::filesystem::path> spill_directory,
     Duration memory_reserve_timeout,
     AllowOverbooking allow_overbooking_by_default,
-    std::size_t max_memory_events
+    std::size_t max_reservation_events,
+    std::size_t max_spill_events
 ) {
     std::optional<PinnedMemoryResource> pinned_mr;
     if (pinned_pool_properties.has_value()) {
@@ -111,7 +114,8 @@ std::shared_ptr<BufferResource> BufferResource::create(
         std::move(disk_res),
         memory_reserve_timeout,
         allow_overbooking_by_default,
-        max_memory_events
+        max_reservation_events,
+        max_spill_events
     }};
 
     // Install the back-reference on the owned resources *after* construction so
@@ -149,7 +153,8 @@ std::shared_ptr<BufferResource> BufferResource::from_options(
         spill_dir_from_options(options),
         memory_reserve_timeout_from_options(options),
         allow_overbooking_by_default_from_options(options),
-        max_memory_events_from_options(options)
+        max_reservation_events_from_options(options),
+        max_spill_events_from_options(options)
     );
 }
 
@@ -641,18 +646,28 @@ AllowOverbooking allow_overbooking_by_default_from_options(config::Options optio
                : AllowOverbooking::NO;
 }
 
-std::size_t max_memory_events_from_options(config::Options options) {
-    return options.get<std::size_t>("max_memory_events", [](auto const& s) {
+namespace {
+std::size_t non_negative_option(config::Options& options, std::string const& key) {
+    return options.get<std::size_t>(key, [key](auto const& s) {
         // Parse as signed so that a negative value is rejected instead of wrapping
         // around to an effectively unlimited cap.
         auto const value = parse_string<std::int64_t>(s);
         RAPIDSMPF_EXPECTS(
             value >= 0,
-            "The `max_memory_events` option must not be negative",
+            "The `" + key + "` option must not be negative",
             std::invalid_argument
         );
         return static_cast<std::size_t>(value);
     });
+}
+}  // namespace
+
+std::size_t max_reservation_events_from_options(config::Options options) {
+    return non_negative_option(options, "max_reservation_events");
+}
+
+std::size_t max_spill_events_from_options(config::Options options) {
+    return non_negative_option(options, "max_spill_events");
 }
 
 }  // namespace rapidsmpf

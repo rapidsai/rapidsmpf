@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import os
 import pathlib
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -24,7 +25,8 @@ from rapidsmpf.memory.buffer_resource import (
     SpillEvent,
     SpillReason,
     allow_overbooking_by_default_from_options,
-    max_memory_events_from_options,
+    max_reservation_events_from_options,
+    max_spill_events_from_options,
     memory_reserve_timeout_from_options,
     spill_dir_from_options,
 )
@@ -37,6 +39,9 @@ from rapidsmpf.memory.spill import spill_partitions
 from rapidsmpf.statistics import Statistics
 from rapidsmpf.testing import generate_packed_data
 from rapidsmpf.utils.memory import _MAX_RESERVATION_BYTES
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def KiB(x: int) -> int:
@@ -498,32 +503,53 @@ def test_reservation_policy_from_options() -> None:
     assert br.allow_overbooking_by_default is False
 
 
-def test_max_memory_events_defaults() -> None:
+def test_max_events_defaults() -> None:
     br = BufferResource(rmm.mr.CudaMemoryResource())
-    assert br.max_memory_events == 1_000_000
+    assert br.max_reservation_events == 1_000_000
+    assert br.max_spill_events == 1_000_000
     options = Options()
-    assert max_memory_events_from_options(options) == 1_000_000
+    assert max_reservation_events_from_options(options) == 1_000_000
+    assert max_spill_events_from_options(options) == 1_000_000
     br = BufferResource.from_options(rmm.mr.CudaMemoryResource(), options)
-    assert br.max_memory_events == 1_000_000
+    assert br.max_reservation_events == 1_000_000
+    assert br.max_spill_events == 1_000_000
 
 
-def test_max_memory_events_from_options() -> None:
-    options = Options({"max_memory_events": "5"})
-    assert max_memory_events_from_options(options) == 5
+def test_max_events_from_options() -> None:
+    options = Options({"max_reservation_events": "5", "max_spill_events": "7"})
+    assert max_reservation_events_from_options(options) == 5
+    assert max_spill_events_from_options(options) == 7
     br = BufferResource.from_options(rmm.mr.CudaMemoryResource(), options)
-    assert br.max_memory_events == 5
+    assert br.max_reservation_events == 5
+    assert br.max_spill_events == 7
 
+
+@pytest.mark.parametrize(
+    "option,from_options",
+    [
+        ("max_reservation_events", max_reservation_events_from_options),
+        ("max_spill_events", max_spill_events_from_options),
+    ],
+)
+def test_max_events_must_not_be_negative(
+    option: str, from_options: Callable[[Options], int]
+) -> None:
     with pytest.raises(ValueError, match="must not be negative"):
-        max_memory_events_from_options(Options({"max_memory_events": "-1"}))
+        from_options(Options({option: "-1"}))
+    caps = {"max_reservation_events": 1, "max_spill_events": 1, option: -1}
     with pytest.raises(ValueError, match="must not be negative"):
-        BufferResource(rmm.mr.CudaMemoryResource(), max_memory_events=-1)
+        BufferResource(
+            rmm.mr.CudaMemoryResource(),
+            max_reservation_events=caps["max_reservation_events"],
+            max_spill_events=caps["max_spill_events"],
+        )
 
 
-def test_max_memory_events_drops_excess() -> None:
+def test_max_reservation_events_drops_excess() -> None:
     br = BufferResource(
         rmm.mr.CudaMemoryResource(),
         memory_limits={MemoryType.DEVICE: KiB(1)},
-        max_memory_events=2,
+        max_reservation_events=2,
     )
     br.start_memory_event_recording()
     reservation, _ = br.reserve(MemoryType.DEVICE, 100, allow_overbooking=False)
@@ -543,8 +569,10 @@ def test_max_memory_events_drops_excess() -> None:
     del reservation
 
 
-def test_max_memory_events_applies_per_event_kind(stream: Stream) -> None:
-    br = BufferResource(rmm.mr.CudaMemoryResource(), max_memory_events=1)
+def test_max_events_are_independent(stream: Stream) -> None:
+    br = BufferResource(
+        rmm.mr.CudaMemoryResource(), max_reservation_events=1, max_spill_events=2
+    )
     partitions = [generate_packed_data(10, 0, stream, br) for _ in range(3)]
     br.start_memory_event_recording()
     spill_partitions(partitions, br=br)
@@ -552,15 +580,17 @@ def test_max_memory_events_applies_per_event_kind(stream: Stream) -> None:
     # One reservation for all partitions, released by three moves.
     assert len(drained.reservation_events) == 1
     assert drained.dropped_reservation_event_count == 3
-    assert len(drained.spill_events) == 1
-    assert drained.dropped_spill_event_count == 2
+    assert len(drained.spill_events) == 2
+    assert drained.dropped_spill_event_count == 1
     assert_empty_batch(br.stop_memory_event_recording())
 
 
-def test_max_memory_events_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RAPIDSMPF_MAX_MEMORY_EVENTS", "3")
+def test_max_events_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "3")
+    monkeypatch.setenv("RAPIDSMPF_MAX_SPILL_EVENTS", "4")
     options = Options(get_environment_variables())
-    assert max_memory_events_from_options(options) == 3
+    assert max_reservation_events_from_options(options) == 3
+    assert max_spill_events_from_options(options) == 4
 
 
 def test_memory_event_types() -> None:

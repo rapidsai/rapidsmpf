@@ -25,7 +25,7 @@ using namespace rapidsmpf;
 namespace {
 
 std::shared_ptr<BufferResource> make_resource(
-    std::size_t max_memory_events = 1000000,
+    std::size_t max_spill_events = 1000000,
     std::optional<Duration> periodic_spill_check = std::nullopt
 ) {
     return BufferResource::create(
@@ -38,7 +38,8 @@ std::shared_ptr<BufferResource> make_resource(
         std::nullopt,
         std::chrono::milliseconds{100},
         AllowOverbooking::YES,
-        max_memory_events
+        1000000,
+        max_spill_events
     );
 }
 
@@ -190,8 +191,9 @@ TEST(SpillEvents, SpillFromPriorSessionIsNotRecorded) {
     EXPECT_EQ(next.dropped_spill_event_count, 0);
 }
 
-TEST(SpillEvents, CapAppliesPerEventKind) {
+TEST(SpillEvents, SpillEventCapIsIndependent) {
     auto br = make_resource(2);
+    EXPECT_EQ(br->max_spill_events(), 2);
     br->start_memory_event_recording();
     auto reservation = br->reserve_or_fail(100, MemoryType::DEVICE);
     for (int i = 0; i < 3; ++i) {
@@ -306,6 +308,29 @@ TEST(SpillEvents, SpillPartitionsRecordsOwner) {
     EXPECT_EQ(event.source_type, MemoryType::DEVICE);
     EXPECT_EQ(event.destination_type, MemoryType::HOST);
     EXPECT_EQ(event.bytes, device_bytes);
+}
+
+TEST(SpillEvents, SpillPartitionsUsesRecorder) {
+    auto br = make_resource();
+    auto const owner = ReservationContextCreator{}.create();
+    auto const trigger = ReservationContextCreator{}.create();
+    auto stream = br->stream_pool()->get_stream();
+    std::vector<PackedData> partitions;
+    partitions.push_back(generate_packed_data(10, 0, stream, *br));
+
+    br->start_memory_event_recording();
+    partitions = spill_partitions(
+        std::move(partitions),
+        br.get(),
+        owner,
+        SpillRecorder{*br, SpillReason::DEVICE_RESERVATION, trigger}
+    );
+    auto batch = br->stop_memory_event_recording();
+
+    ASSERT_EQ(batch.spill_events.size(), 1);
+    EXPECT_EQ(batch.spill_events[0].reason, SpillReason::DEVICE_RESERVATION);
+    EXPECT_EQ(batch.spill_events[0].trigger, trigger);
+    EXPECT_EQ(batch.spill_events[0].owner, owner);
 }
 
 TEST(SpillEvents, ReasonNames) {

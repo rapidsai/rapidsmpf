@@ -4,6 +4,7 @@
  */
 
 #include <chrono>
+#include <optional>
 #include <utility>
 
 #include <rapidsmpf/memory/buffer.hpp>
@@ -17,7 +18,8 @@ namespace rapidsmpf {
 std::vector<PackedData> spill_partitions(
     std::vector<PackedData>&& partitions,
     BufferResource* br,
-    ReservationContext reservation_context
+    ReservationContext reservation_context,
+    std::optional<SpillRecorder> recorder
 ) {
     // Sum the total size of all packed data in device memory.
     std::size_t device_size{0};
@@ -30,13 +32,15 @@ std::vector<PackedData> spill_partitions(
     auto reservation = br->reserve_or_fail(
         device_size, preference_lt(MemoryType::DEVICE, MEMORY_TYPES), reservation_context
     );
-    SpillRecorder const recorder{*br, SpillReason::UNKNOWN, reservation_context};
+    if (!recorder) {
+        recorder.emplace(*br, SpillReason::UNKNOWN, reservation_context);
+    }
     for (auto& [_, data] : partitions) {
         if (data->mem_type() == MemoryType::DEVICE) {
             auto const nbytes = data->size;
             auto const start = std::chrono::steady_clock::now();
             data = br->move(std::move(data), reservation);
-            recorder.record(
+            recorder->record(
                 reservation_context,
                 MemoryType::DEVICE,
                 reservation.mem_type(),

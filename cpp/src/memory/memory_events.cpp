@@ -41,7 +41,7 @@ std::uint64_t BufferResource::record_reservation_event(
     // Returning zero for a dropped event tells the caller the session did not observe
     // it. A reservation stores this as `observed_session_`, and `release()` only
     // records a release event for reservations whose creation was observed.
-    if (recording_->reservation_events.size() >= max_memory_events_) {
+    if (recording_->reservation_events.size() >= max_reservation_events_) {
         ++recording_->dropped_reservation_event_count;
         return 0;
     }
@@ -97,7 +97,7 @@ void BufferResource::record_spill(
     if (!recording_ || end_ns < recording_->steady_time_anchor_ns) {
         return;
     }
-    if (recording_->spill_events.size() >= max_memory_events_) {
+    if (recording_->spill_events.size() >= max_spill_events_) {
         ++recording_->dropped_spill_event_count;
         return;
     }

@@ -8,8 +8,10 @@ from libcpp.vector cimport vector
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
 from rapidsmpf.memory.buffer_resource cimport (AllowOverbooking,
-                                               BufferResource,
-                                               cpp_BufferResource)
+                                               BufferResource, SpillReason,
+                                               SpillRecorder,
+                                               cpp_BufferResource,
+                                               cpp_SpillRecorder)
 from rapidsmpf.memory.packed_data cimport (PackedData, cpp_PackedData,
                                            packed_data_vector_to_list)
 from rapidsmpf.memory.reservation_events cimport (ReservationContext,
@@ -34,6 +36,14 @@ cdef extern from "<rapidsmpf/memory/spill.hpp>" nogil:
             cpp_ReservationContext reservation_context,
         ) except +ex_handler
 
+    cdef vector[cpp_PackedData] cpp_spill_partitions_recorded \
+        "rapidsmpf::spill_partitions"(
+            vector[cpp_PackedData] partitions,
+            cpp_BufferResource* br,
+            cpp_ReservationContext reservation_context,
+            cpp_SpillRecorder recorder,
+        ) except +ex_handler
+
     cdef vector[cpp_PackedData] cpp_unspill_partitions \
         "rapidsmpf::unspill_partitions"(
             vector[cpp_PackedData] partitions,
@@ -48,6 +58,7 @@ def spill_partitions(
     BufferResource br,
     *,
     ReservationContext reservation_context=None,
+    SpillRecorder recorder=None,
 ):
     """
     Spill partitions from device memory to host memory.
@@ -69,7 +80,13 @@ def spill_partitions(
     br
         Buffer resource used to reserve host memory and perform the move.
     reservation_context
-        Optional telemetry reservation context for the spill reservation.
+        Optional telemetry reservation context for the spill reservation, and the
+        owner of the recorded spills.
+    recorder
+        The recorder of the spill request this spill belongs to, as given to a
+        spill function. If ``None``, the spills are recorded in the session of
+        ``br`` with ``SpillReason.UNKNOWN`` and ``reservation_context`` as their
+        trigger.
 
     Returns
     -------
@@ -86,12 +103,27 @@ def spill_partitions(
     cdef cpp_ReservationContext c_reservation_context = (
         unwrap_reservation_context(reservation_context)
     )
-    with nogil:
-        _ret = cpp_spill_partitions(
-            move(_partitions),
-            _br,
-            c_reservation_context,
-        )
+    cdef cpp_BufferResource* recorder_br
+    cdef SpillReason reason
+    cdef cpp_ReservationContext trigger
+    if recorder is None:
+        with nogil:
+            _ret = cpp_spill_partitions(
+                move(_partitions),
+                _br,
+                c_reservation_context,
+            )
+    else:
+        recorder_br = recorder.buffer_resource()
+        reason = recorder._reason
+        trigger = recorder.trigger.c_obj
+        with nogil:
+            _ret = cpp_spill_partitions_recorded(
+                move(_partitions),
+                _br,
+                c_reservation_context,
+                cpp_SpillRecorder(deref(recorder_br), reason, trigger),
+            )
     return packed_data_vector_to_list(move(_ret), br)
 
 
