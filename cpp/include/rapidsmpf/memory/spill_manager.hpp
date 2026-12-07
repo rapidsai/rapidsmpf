@@ -237,11 +237,10 @@ class SpillManager {
      * - If the spill thread found a deficit and spilled nothing, the type has nothing
      *   to spill and the next type is asked. Otherwise the same type is asked again.
      * - A type that had nothing to spill is asked again once the next type's request
-     *   has been handled, if there is a next type, and a wait has passed. The wait
-     *   starts at twice
-     *   `periodic_spill_check()`, but at least 1 ms, doubles each time the type has
-     *   nothing to spill again, and is capped at a quarter of
-     *   `BufferResource::memory_reserve_timeout()`.
+     *   has been handled, if there is a next type, no later type's request is pending,
+     *   and a wait has passed. The wait starts at twice `periodic_spill_check()`, but at
+     *   least 1 ms, doubles each time the type has nothing to spill again, and is
+     *   capped at a quarter of `BufferResource::memory_reserve_timeout()`.
      * - Without a periodic spill thread, nothing is asked.
      *
      * Never blocks and never spills on the calling thread. Not thread-safe.

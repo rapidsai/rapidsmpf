@@ -338,12 +338,17 @@ std::optional<MemoryType> SpillManager::HeadroomRequester::request(
         return state.round > 0
                && spill_manager.headroom_requests(mem_type).rounds_handled >= state.round;
     };
+    // Whether a request of `mem_type` has been made and not handled yet.
+    auto const pending = [&](MemoryType mem_type) {
+        return state_[mem_type].round > 0 && !handled(mem_type);
+    };
     // Ask the most preferred type that may still free memory. A type's request is
     // pending until the spill thread has handled its round. If that round found
     // nothing to spill, move on to the next type, otherwise ask the type again. A type
     // with nothing to spill is asked again once the next type's request has been
-    // handled and its wait has passed, since data can become spillable without an
-    // allocation succeeding, e.g. a received message that reaches its consumer.
+    // handled, no later type's request is pending, and its wait has passed, since data
+    // can become spillable without an allocation succeeding, e.g. a received message
+    // that reaches its consumer.
     for (std::size_t i = 0; i < types.size(); ++i) {
         auto const mem_type = types[i];
         auto& state = state_[mem_type];
@@ -367,9 +372,10 @@ std::optional<MemoryType> SpillManager::HeadroomRequester::request(
                     state.retry_wait = Duration{0};
                 }
             }
+            auto const later = types.subspan(i + 1);
             if (state.nothing_to_spill
-                && (now < state.retry_at
-                    || (i + 1 < types.size() && !handled(types[i + 1]))))
+                && (now < state.retry_at || (!later.empty() && !handled(later.front()))
+                    || std::ranges::any_of(later, pending)))
             {
                 continue;  // Nothing to spill.
             }

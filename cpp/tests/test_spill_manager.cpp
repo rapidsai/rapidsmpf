@@ -27,6 +27,7 @@
 #include <rapidsmpf/communicator/mpi.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
+#include <rapidsmpf/memory/pinned_memory_resource.hpp>
 #include <rapidsmpf/shuffler/shuffler.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -840,4 +841,77 @@ TEST(SpillManager, HeadroomRequesterAsksOneSpillManager) {
         std::ignore = requester.request(other->spill_manager(), 1_KiB, device),
         std::invalid_argument
     );
+}
+
+TEST(SpillManager, HeadroomRequesterWaitsForEveryLaterType) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory is not supported";
+    }
+    // Device, pinned host and host at their limits, with a short interval so that a
+    // type's retry wait passes during the test.
+    auto br = BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(),
+        PinnedPoolProperties{},
+        {{MemoryType::DEVICE, 0}, {MemoryType::PINNED_HOST, 0}, {MemoryType::HOST, 0}},
+        std::chrono::milliseconds{1}
+    );
+    for (auto const mem_type : ADDRESSABLE_MEMORY_TYPES) {
+        br->set_memory_limit(
+            mem_type, br->memory_limit(mem_type) - br->memory_available(mem_type)
+        );
+    }
+    auto& manager = br->spill_manager();
+    // Device and pinned host have nothing to spill. Host's spill blocks until
+    // released, so its request stays pending.
+    std::atomic<int> device_spills{0};
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool host_entered{false};
+    bool host_released{false};
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t, MemoryType mem_type) -> std::size_t {
+            if (mem_type == MemoryType::DEVICE) {
+                ++device_spills;
+            } else if (mem_type == MemoryType::HOST) {
+                std::unique_lock lock(mutex);
+                host_entered = true;
+                cv.notify_all();
+                cv.wait(lock, [&] { return host_released; });
+            }
+            return 0;
+        },
+        /* priority = */ 0
+    );
+
+    // Each type is asked once the previous one had nothing to spill, until host is.
+    SpillManager::HeadroomRequester requester;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    std::optional<MemoryType> asked;
+    while (asked != MemoryType::HOST && std::chrono::steady_clock::now() < deadline) {
+        asked = requester.request(manager, 1_KiB, ADDRESSABLE_MEMORY_TYPES);
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(asked, MemoryType::HOST);
+    {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return host_entered; });
+    }
+    EXPECT_EQ(device_spills, 1);
+
+    // Device's retry wait (2 ms) passes and pinned host's request has been handled,
+    // but device is not asked again while host's request is pending.
+    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_FALSE(
+            requester.request(manager, 1_KiB, ADDRESSABLE_MEMORY_TYPES).has_value()
+        );
+    }
+    EXPECT_EQ(device_spills, 1);
+
+    {
+        std::lock_guard lock(mutex);
+        host_released = true;
+    }
+    cv.notify_all();
+    manager.remove_spill_function(fid);
 }
