@@ -175,6 +175,16 @@ void SpillManager::remove_spill_function(SpillFunctionID fid) {
     }
 }
 
+bool SpillManager::headroom_round_handled(
+    MemoryType mem_type, std::uint64_t round
+) const {
+    if (periodic_spill_thread_.has_value() && periodic_spill_thread_->error() != nullptr)
+    {
+        return true;
+    }
+    return headroom_requests(mem_type).rounds_handled >= round;
+}
+
 void SpillManager::pause_unless_requested_unsafe() {
     // Checking and pausing under `headroom_requests_mutex_` means that a request
     // recorded after the check resumes the thread after the pause.
@@ -336,7 +346,7 @@ std::optional<MemoryType> SpillManager::HeadroomRequester::request(
     auto const handled = [&](MemoryType mem_type) {
         auto const& state = state_[mem_type];
         return state.round > 0
-               && spill_manager.headroom_requests(mem_type).rounds_handled >= state.round;
+               && spill_manager.headroom_round_handled(mem_type, state.round);
     };
     // Whether a request of `mem_type` has been made and not handled yet.
     auto const is_type_pending = [&](MemoryType mem_type) {
@@ -398,8 +408,7 @@ bool SpillManager::HeadroomRequester::is_pending() const {
     return std::ranges::any_of(ADDRESSABLE_MEMORY_TYPES, [this](MemoryType mem_type) {
         auto const& state = state_[mem_type];
         return state.round > 0
-               && spill_manager_->headroom_requests(mem_type).rounds_handled
-                      < state.round;
+               && !spill_manager_->headroom_round_handled(mem_type, state.round);
     });
 }
 

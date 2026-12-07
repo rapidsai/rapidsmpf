@@ -214,7 +214,8 @@ class SpillManager {
          * @brief Whether the last request is pending.
          *
          * A request is pending from `request()` until the periodic spill thread has
-         * handled it, also if it found no deficit or spilled nothing. The result is a
+         * handled it, also if it found no deficit or spilled nothing, or until the
+         * thread has failed. The result is a
          * snapshot: a pending request may be handled right after the call. A request
          * only becomes pending again through `request()`.
          *
@@ -351,6 +352,18 @@ class SpillManager {
      */
     void pause_unless_requested_unsafe();
 
+    /**
+     * @brief Whether round @p round of headroom requests for @p mem_type has been
+     * handled. Every round counts as handled once the periodic spill thread has failed.
+     *
+     * @param mem_type The memory type.
+     * @param round The round, see `request_headroom()`.
+     * @return True if the round has been handled.
+     */
+    [[nodiscard]] bool headroom_round_handled(
+        MemoryType mem_type, std::uint64_t round
+    ) const;
+
     mutable std::mutex mutex_;
     BufferResource* br_;
     std::size_t spill_function_id_counter_{0};
@@ -387,7 +400,8 @@ class SpillManager {
     std::optional<detail::PausableThreadLoop> periodic_spill_thread_;
     PerMemoryType<std::atomic<int>> spills_in_flight_{};
     PerMemoryType<std::atomic<std::uint64_t>> spill_generation_{};
-    /// Guards `headroom_requests_`. Never held during a spill.
+    /// Guards `headroom_requests_`. Never held during a spill. Taken after `mutex_`
+    /// when both are held.
     mutable std::mutex headroom_requests_mutex_;
     PerMemoryType<HeadroomRequests> headroom_requests_{};
 };
