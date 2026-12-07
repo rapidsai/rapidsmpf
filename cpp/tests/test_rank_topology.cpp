@@ -196,6 +196,11 @@ TEST(RankTopologyLocal, SpillDirPath) {
     EXPECT_EQ(topo.info(0).spill_dir.path, "/a/spill");
     EXPECT_EQ(topo.local().spill_dir.path, "/b/spill");
     EXPECT_NE(topo.str().find("spill_dir=\"/b/spill\""), std::string::npos);
+    // The fields that decide visibility are logged.
+    auto const str = topo.str();
+    for (std::string_view field : {"uid=1000", "mount_ns=1", "spill_mount_id=", "gpu="}) {
+        EXPECT_NE(str.find(field), std::string::npos) << field;
+    }
 }
 
 TEST(RankTopologyLocal, ConstructorValidatesRanks) {

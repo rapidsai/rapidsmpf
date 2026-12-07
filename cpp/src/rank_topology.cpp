@@ -335,7 +335,10 @@ std::string RankTopology::str() const {
     for (std::size_t i = 0; i < ranks_.size(); ++i) {
         auto const& r = ranks_[i];
         ss << (i == 0 ? "" : ", ") << "{rank=" << r.rank << ", host=" << r.hostname_view()
-           << ", gpu=" << r.gpu_device << ", spill=" << to_string(r.spill_dir.fs_type)
+           << ", uid=" << r.uid << ", gpu=" << r.gpu_device << " ("
+           << r.gpu_pci_bus_id_view() << "), mount_ns=" << r.mount_ns
+           << ", spill=" << to_string(r.spill_dir.fs_type)
+           << ", spill_mount_id=" << r.spill_dir.mount_id
            << ", spill_dir=" << r.spill_dir.path << "}";
     }
     ss << "])";

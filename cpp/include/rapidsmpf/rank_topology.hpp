@@ -48,6 +48,16 @@ class BufferResource;
  *
  * The rule can be wrong, for example when two mount namespaces bind-mount the same
  * directory. Users of the result must be able to fall back to sending the data.
+ *
+ * Visibility is a feasibility check, not a cost estimate: reading a file can still be
+ * slower than sending the bytes (e.g. an NVMe on another PCIe root complex through GDS),
+ * or faster, since a buffer on disk was spilled under memory pressure and may not be
+ * cheap to unspill. A user that hands files over decides whether it pays off.
+ *
+ * Ownership: the topology should not live in `BufferResource` (often created per test or
+ * use) or the communicator (long-running). The intended owner is a runtime object next to
+ * the options and the logger. How consumers such as the exchange factory reach it is to
+ * be decided together with that object.
  */
 class RankTopology {
   public:
@@ -77,9 +87,10 @@ class RankTopology {
         ///
         /// For a network mount it is a hash of the filesystem type, the mount source,
         /// the mount root (which tells bind mounts of different subdirectories of one
-        /// export apart) and the mount point. Two ranks with the same value see the same
-        /// files at the same canonical absolute paths (symlinks resolved, see
-        /// `RankTopology`), on any node.
+        /// export apart) and the mount point. Two ranks with the same value are expected
+        /// to see the same files at the same canonical absolute paths (symlinks
+        /// resolved), on any node. That is not a guarantee, see the fallback note on
+        /// `RankTopology`.
         ///
         /// For a local mount it is a hash of the filesystem type, the mount ID and the
         /// device number. Mount IDs are only unique within a mount namespace, so the
@@ -96,15 +107,17 @@ class RankTopology {
         /// `same_spill_mount()` also holds.
         std::filesystem::path path;
 
+        /// @brief Member-wise equality.
+        /// @return True if all members compare equal.
         friend bool operator==(SpillDirInfo const&, SpillDirInfo const&) = default;
     };
 
     /**
      * @brief Per-rank information exchanged when building a `RankTopology`.
      *
-     * It is exchanged in a flat binary encoding  that
-     * appends the spill directory path to the raw fixed-size fields (see `encode()`). All
-     * ranks must therefore run the same build on the same ABI.
+     * It is exchanged in a flat binary encoding that appends the spill directory path to
+     * the raw fixed-size fields (see `encode()`). All ranks must therefore run the same
+     * build on the same ABI.
      */
     struct RankInfo {
         /// Identifies the node: a hash of the kernel boot id, so ranks in different
@@ -199,6 +212,11 @@ class RankTopology {
          */
         [[nodiscard]] static RankInfo decode(std::span<std::uint8_t const> bytes);
 
+        /**
+         * @brief Member-wise equality.
+         *
+         * @return True if all members compare equal.
+         */
         friend bool operator==(RankInfo const&, RankInfo const&) = default;
     };
 
@@ -210,6 +228,11 @@ class RankTopology {
      * `create()` runs. It can be reused as soon as `create()` returns. A single-rank
      * communicator skips the allgather and builds the topology from the local information
      * only.
+     *
+     * The allgather must not depend on a topology: building a topology cannot require
+     * one. In particular, an exchange factory that reads the topology must fall back to a
+     * plain tag exchange when there is none, so that nothing added to the exchange later
+     * can make `create()` hang or recurse.
      *
      * @param comm The communicator.
      * @param br Buffer resource. Its `DiskResource`, if any, describes this rank's
@@ -317,6 +340,11 @@ class RankTopology {
      * another client is only guaranteed to see the data of a file once the writer has
      * closed it, so whoever hands a file over must close it (and, where needed, sync it)
      * before sending the path.
+     *
+     * This is a feasibility check, not a cost estimate: it says the files can be read,
+     * not that reading them is cheaper than sending the bytes (for example, an NVMe on
+     * another PCIe root complex can be slower to read through GDS than an NVLink
+     * transfer). The caller still decides whether a path handoff pays off.
      *
      * Every rank holds the information of all ranks, so both sides of a pair can
      * evaluate this for either direction.
