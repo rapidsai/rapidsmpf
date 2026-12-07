@@ -8,16 +8,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
-#include <tuple>
 #include <utility>
-#include <vector>
 
 #include <fcntl.h>
-#include <linux/fs.h>
-#include <sys/ioctl.h>
+#include <sys/sendfile.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -34,67 +32,153 @@ namespace rapidsmpf {
 
 namespace {
 
-/// Remove @p path if it exists, ignoring any error. Used to clean up after a failure.
+/// Remove @p path if it exists, ignoring any error.
 void remove_ignoring_errors(std::filesystem::path const& path) noexcept {
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
 
-/// Whether @p path is the name of a handed-over file, not just ends with the suffix.
-bool is_handed_over(std::filesystem::path const& path) noexcept {
-    auto const name = path.filename().native();
-    return name.size() > DiskResource::handoff_suffix.size()
-           && name.ends_with(DiskResource::handoff_suffix);
-}
-
-/// Remove the handed-over files directly under @p dir, ignoring any error.
-void remove_handed_over(std::filesystem::path const& dir) noexcept {
-    try {
-        std::vector<std::filesystem::path> paths;
-        std::error_code ec;
-        for (std::filesystem::directory_iterator it{dir, ec}, end; !ec && it != end;
-             it.increment(ec))
-        {
-            if (is_handed_over(it->path())) {
-                paths.push_back(it->path());
-            }
-        }
-        for (auto const& path : paths) {
-            remove_ignoring_errors(path);
-        }
-    } catch (...) {  // NOLINT(bugprone-empty-catch)
-        // Best effort: the directory is then left in place, as for any other file.
-    }
-}
-
-/**
- * @brief Rename @p src to @p dst, failing instead of replacing an existing @p dst.
- *
- * Uses `renameat2(RENAME_NOREPLACE)`, or `link(2)` and `unlink(2)` on filesystems
- * without it, such as NFS.
- *
- * @return The error, if any. On error, @p src is left in place.
- */
-std::error_code rename_no_replace(
-    std::filesystem::path const& src, std::filesystem::path const& dst
+/// Whether @p path is directly under @p dir, comparing directories by device and inode.
+/// False on error.
+bool is_directly_under(
+    std::filesystem::path const& path, std::filesystem::path const& dir
 ) noexcept {
-    if (::renameat2(AT_FDCWD, src.c_str(), AT_FDCWD, dst.c_str(), RENAME_NOREPLACE) == 0)
-    {
-        return {};
+    std::error_code ec;
+    auto const parent = std::filesystem::absolute(path, ec).parent_path();
+    return !ec && std::filesystem::equivalent(parent, dir, ec);
+}
+
+/// RAII file descriptor.
+class ScopedFd {
+  public:
+    ScopedFd(std::filesystem::path const& path, int flags)
+        : fd_{::open(path.c_str(), flags, 0644)} {
+        RAPIDSMPF_EXPECTS(
+            fd_ >= 0,
+            "failed to open " + path.string() + ": " + std::string{std::strerror(errno)},
+            std::runtime_error
+        );
     }
-    auto err = errno;
-    if (err != EINVAL && err != ENOSYS) {
-        return {err, std::generic_category()};
+
+    ~ScopedFd() noexcept {
+        ::close(fd_);
     }
-    if (::link(src.c_str(), dst.c_str()) != 0) {
-        return {errno, std::generic_category()};
+
+    ScopedFd(ScopedFd const&) = delete;
+    ScopedFd& operator=(ScopedFd const&) = delete;
+
+    [[nodiscard]] int get() const noexcept {
+        return fd_;
     }
-    if (::unlink(src.c_str()) != 0) {
-        err = errno;
-        ::unlink(dst.c_str());
-        return {err, std::generic_category()};
+
+  private:
+    int fd_;
+};
+
+/// Removes a file when it goes out of scope, unless released.
+class FileGuard {
+  public:
+    /// @param path The file to remove unless released.
+    explicit FileGuard(std::filesystem::path path) noexcept : path_{std::move(path)} {}
+
+    ~FileGuard() noexcept {
+        if (!path_.empty()) {
+            remove_ignoring_errors(path_);
+        }
     }
-    return {};
+
+    FileGuard(FileGuard const&) = delete;
+    FileGuard& operator=(FileGuard const&) = delete;
+
+    /// @return The guarded path.
+    [[nodiscard]] std::filesystem::path const& path() const noexcept {
+        return path_;
+    }
+
+    /// Keep the file. @return Its path.
+    [[nodiscard]] std::filesystem::path release() noexcept {
+        return std::exchange(path_, {});
+    }
+
+  private:
+    std::filesystem::path path_;
+};
+
+/// Copy @p size bytes between files with `copy_file_range(2)`, falling back to
+/// `sendfile(2)` where it cannot copy between them (e.g. across filesystem types).
+/// Returns the bytes copied, fewer than @p size only at the end of the source.
+std::size_t copy_bytes(
+    std::filesystem::path const& src_path,
+    std::filesystem::path const& dst_path,
+    std::size_t size,
+    off_t src_offset,
+    off_t dst_offset
+) {
+    ScopedFd src{src_path, O_RDONLY};
+    ScopedFd dst{dst_path, O_WRONLY | O_CREAT};
+    // Calls `step` until `size` bytes are copied or the source ends. Returns nothing,
+    // with `errno` set, if the first call cannot copy between the two files.
+    auto const copy_loop = [size](auto step) -> std::optional<std::size_t> {
+        std::size_t copied = 0;
+        while (copied < size) {
+            auto const n = step(size - copied);
+            if (n < 0) {
+                auto const err = errno;
+                if (err == EINTR) {
+                    continue;
+                }
+                if (copied == 0
+                    && (err == EXDEV || err == EOPNOTSUPP || err == ENOSYS
+                        || err == EINVAL))
+                {
+                    return std::nullopt;
+                }
+                RAPIDSMPF_FAIL(
+                    "file copy failed: " + std::string{std::strerror(err)},
+                    std::runtime_error
+                );
+            }
+            if (n == 0) {
+                break;  // EOF on the source.
+            }
+            copied += static_cast<std::size_t>(n);
+        }
+        return copied;
+    };
+
+    auto const copied_from_file_range = copy_loop([&](std::size_t len) {
+        return ::copy_file_range(src.get(), &src_offset, dst.get(), &dst_offset, len, 0);
+    });
+    if (copied_from_file_range.has_value()) {
+        return *copied_from_file_range;
+    }
+    // `sendfile(2)` writes at the file position of `dst`.
+    RAPIDSMPF_EXPECTS(
+        ::lseek(dst.get(), dst_offset, SEEK_SET) == dst_offset,
+        "lseek failed: " + std::string{std::strerror(errno)},
+        std::runtime_error
+    );
+    auto const copied_from_sendfile = copy_loop([&](std::size_t len) {
+        return ::sendfile(dst.get(), src.get(), &src_offset, len);
+    });
+    RAPIDSMPF_EXPECTS(
+        copied_from_sendfile.has_value(),
+        "sendfile failed: " + std::string{std::strerror(errno)},
+        std::runtime_error
+    );
+    return *copied_from_sendfile;
+}
+
+/// Copy all of @p src into the empty file @p dst. Throws on a short copy.
+void copy_whole_file(std::filesystem::path const& src, std::filesystem::path const& dst) {
+    auto const size = std::filesystem::file_size(src);
+    auto const copied = copy_bytes(src, dst, size, 0, 0);
+    RAPIDSMPF_EXPECTS(
+        copied == size,
+        "copied " + format_nbytes(copied) + " of " + format_nbytes(size) + " from "
+            + src.string() + " to " + dst.string(),
+        std::runtime_error
+    );
 }
 
 }  // namespace
@@ -124,13 +208,15 @@ DiskResource::DiskResource(std::filesystem::path dir_prefix) {
 }
 
 DiskResource::~DiskResource() noexcept {
-    // Files handed over to this resource but never adopted belong to it, and nothing
-    // else removes them.
-    remove_handed_over(dir_);
+    // Buffers remove their own files, so anything left is leaked.
     std::error_code ec;
-    std::filesystem::remove(dir_, ec);
+    if (!std::filesystem::is_empty(dir_, ec) && !ec) {
+        std::cerr << "DiskResource directory '" << dir_.string()
+                  << "' is not empty, removing the files left in it\n";
+    }
+    std::filesystem::remove_all(dir_, ec);
     if (ec) {
-        std::cerr << "Error removing DiskResource directory '" << dir_
+        std::cerr << "Error removing DiskResource directory '" << dir_.string()
                   << "': " << ec.message() << '\n';
     }
 }
@@ -205,37 +291,6 @@ std::size_t DiskResource::read(
         .get();
 }
 
-namespace {
-
-/// RAII file descriptor.
-class ScopedFd {
-  public:
-    ScopedFd(std::filesystem::path const& path, int flags)
-        : fd_{::open(path.c_str(), flags, 0644)} {
-        RAPIDSMPF_EXPECTS(
-            fd_ >= 0,
-            "failed to open " + path.string() + ": " + std::string{std::strerror(errno)},
-            std::runtime_error
-        );
-    }
-
-    ~ScopedFd() noexcept {
-        ::close(fd_);
-    }
-
-    ScopedFd(ScopedFd const&) = delete;
-    ScopedFd& operator=(ScopedFd const&) = delete;
-
-    [[nodiscard]] int get() const noexcept {
-        return fd_;
-    }
-
-  private:
-    int fd_;
-};
-
-}  // namespace
-
 std::size_t DiskResource::copy(
     std::filesystem::path const& src_path,
     std::filesystem::path const& dst_path,
@@ -254,116 +309,15 @@ std::size_t DiskResource::copy(
         "file offsets must be non-negative",
         std::invalid_argument
     );
-    ScopedFd src{src_path, O_RDONLY};
-    ScopedFd dst{dst_path, O_WRONLY | O_CREAT};
     stream.sync();
-
-    auto in_off = static_cast<off_t>(src_offset);
-    auto out_off = static_cast<off_t>(dst_offset);
-    std::size_t done = 0;
-
-    while (done < size) {
-        auto const n =
-            ::copy_file_range(src.get(), &in_off, dst.get(), &out_off, size - done, 0);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            RAPIDSMPF_FAIL(
-                "copy_file_range failed: " + std::string{std::strerror(errno)},
-                std::runtime_error
-            );
-        }
-        if (n == 0) {
-            break;  // EOF on the source.
-        }
-        done += static_cast<std::size_t>(n);
-    }
-    return done;
-}
-
-namespace {
-
-
-/// Removes a file when it goes out of scope, unless released. Cleans up after a failure.
-class FileGuard {
-  public:
-    /// @param path The file to remove unless released.
-    explicit FileGuard(std::filesystem::path path) noexcept : path_{std::move(path)} {}
-
-    ~FileGuard() noexcept {
-        if (!path_.empty()) {
-            remove_ignoring_errors(path_);
-        }
-    }
-
-    FileGuard(FileGuard const&) = delete;
-    FileGuard& operator=(FileGuard const&) = delete;
-
-    /// @return The guarded path.
-    [[nodiscard]] std::filesystem::path const& path() const noexcept {
-        return path_;
-    }
-
-    /// Keep the file. @return Its path.
-    [[nodiscard]] std::filesystem::path release() noexcept {
-        return std::exchange(path_, {});
-    }
-
-  private:
-    std::filesystem::path path_;
-};
-
-/**
- * @brief Replace @p dst with a copy of @p src.
- *
- * Works across filesystems, unlike `rename(2)`, and unlike `copy_file_range(2)` on newer
- * kernels. The data is copied to a temporary sibling of @p dst and renamed into place,
- * so @p dst never holds a partial file. On failure the temporary file is removed.
- *
- * @throws std::runtime_error if the copy or rename fails.
- */
-void copy_file_into(std::filesystem::path const& src, std::filesystem::path const& dst) {
-    FileGuard tmp{dst.string() + ".copying"};
-    std::error_code ec;
-    std::filesystem::copy_file(
-        src, tmp.path(), std::filesystem::copy_options::overwrite_existing, ec
+    return copy_bytes(
+        src_path,
+        dst_path,
+        size,
+        static_cast<off_t>(src_offset),
+        static_cast<off_t>(dst_offset)
     );
-    if (!ec) {
-        std::filesystem::rename(tmp.path(), dst, ec);
-    }
-    RAPIDSMPF_EXPECTS(
-        !ec,
-        "failed to copy " + src.string() + " to " + dst.string() + ": " + ec.message(),
-        std::runtime_error
-    );
-    std::ignore = tmp.release();  // Renamed into place.
 }
-
-/**
- * @brief Try to make @p dst a copy-on-write reflink of @p src.
- *
- * @return False if the filesystem does not support reflinks between the two files.
- * @throws std::runtime_error on any other failure.
- */
-bool try_reflink(std::filesystem::path const& src, std::filesystem::path const& dst) {
-#ifdef FICLONE
-    ScopedFd src_fd{src, O_RDONLY};
-    ScopedFd dst_fd{dst, O_WRONLY | O_TRUNC};
-    if (::ioctl(dst_fd.get(), FICLONE, src_fd.get()) == 0) {
-        return true;
-    }
-    auto const err = errno;
-    RAPIDSMPF_EXPECTS(
-        err == EOPNOTSUPP || err == EXDEV || err == EINVAL || err == ENOTTY,
-        "FICLONE of " + src.string() + " failed: " + std::strerror(err),
-        std::runtime_error
-    );
-#endif
-    return false;
-}
-
-}  // namespace
 
 std::filesystem::path DiskResource::clone(
     std::filesystem::path const& path, cuda::stream_ref stream
@@ -375,68 +329,8 @@ std::filesystem::path DiskResource::clone(
     );
     stream.sync();
     FileGuard new_path{create_unique_path()};
-    if (!try_reflink(path, new_path.path())) {
-        copy_file_into(path, new_path.path());
-    }
+    copy_whole_file(path, new_path.path());
     return new_path.release();
-}
-
-std::string DiskResource::hand_over(
-    std::filesystem::path const& path, std::filesystem::path const& dst_dir
-) const {
-    RAPIDSMPF_EXPECTS(
-        std::filesystem::is_regular_file(path),
-        "cannot hand over " + path.string() + ": not a regular file",
-        std::invalid_argument
-    );
-    RAPIDSMPF_EXPECTS(
-        !is_handed_over(path),
-        "cannot hand over " + path.string() + ": already handed over",
-        std::invalid_argument
-    );
-    std::error_code ec;
-    RAPIDSMPF_EXPECTS(
-        std::filesystem::equivalent(
-            std::filesystem::absolute(path, ec).parent_path(), dir_, ec
-        ),
-        "cannot hand over " + path.string() + ": not a file of " + dir_.string(),
-        std::invalid_argument
-    );
-    // The name of `dir_` is unique among the directories created from the same prefix,
-    // and the file name is unique in `dir_`. A collision with a resource created from
-    // another prefix fails below instead of replacing a file.
-    auto name = dir_.filename().string() + "-" + path.filename().string()
-                + std::string{handoff_suffix};
-    ec = rename_no_replace(path, dst_dir / name);
-    RAPIDSMPF_EXPECTS(
-        !ec,
-        "failed to hand over " + path.string() + " to " + dst_dir.string() + ": "
-            + ec.message(),
-        std::runtime_error
-    );
-    return name;
-}
-
-bool DiskResource::is_handoff_name(std::string_view name) noexcept {
-    try {
-        // A single component, so that a peer cannot name a file outside the directory.
-        // `.` and `..` are single components too, but lack the suffix.
-        std::filesystem::path const file{name};
-        return file == file.filename() && is_handed_over(file);
-    } catch (...) {
-        return false;
-    }
-}
-
-std::filesystem::path DiskResource::adopt_handed_over(std::string_view name) const {
-    RAPIDSMPF_EXPECTS(
-        is_handoff_name(name),
-        "not the name of a handed-over file: " + std::string{name},
-        std::invalid_argument
-    );
-    // A handed-over file is always relocated, which drops its suffix. On the same
-    // filesystem, this is a rename. `adopt()` rejects anything but a regular file.
-    return adopt(dir_ / name);
 }
 
 std::filesystem::path DiskResource::adopt(std::filesystem::path const& path) const {
@@ -445,24 +339,17 @@ std::filesystem::path DiskResource::adopt(std::filesystem::path const& path) con
         "cannot adopt " + path.string() + ": not a regular file",
         std::invalid_argument
     );
-    // Compare directories by device and inode, not by path text, so that relative paths,
-    // `./` and symlinked parents of `dir_` are recognized. On error `equivalent()`
-    // returns false and we fall through to relocation, which is always safe.
-    // A handed-over file is always relocated, which drops its `handoff_suffix`.
-    std::error_code ec;
-    if (!is_handed_over(path)
-        && std::filesystem::equivalent(
-            std::filesystem::absolute(path, ec).parent_path(), dir_, ec
-        ))
-    {
+    // If the check fails, we fall through to relocation, which is always safe.
+    if (is_directly_under(path, dir_)) {
         return path;
     }
-    // The reserved file is replaced by the rename, or by a copy across filesystems. The
-    // source is removed only once the copy is in place, so a failure leaves it intact.
+    // The source is removed only once the copy is complete, so a failure leaves it
+    // intact.
     FileGuard new_path{create_unique_path()};
+    std::error_code ec;
     std::filesystem::rename(path, new_path.path(), ec);
     if (ec == std::errc::cross_device_link) {
-        copy_file_into(path, new_path.path());
+        copy_whole_file(path, new_path.path());
         std::filesystem::remove(path, ec);
     }
     RAPIDSMPF_EXPECTS(
