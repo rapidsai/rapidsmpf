@@ -339,7 +339,7 @@ std::optional<MemoryType> SpillManager::HeadroomRequester::request(
                && spill_manager.headroom_requests(mem_type).rounds_handled >= state.round;
     };
     // Whether a request of `mem_type` has been made and not handled yet.
-    auto const pending = [&](MemoryType mem_type) {
+    auto const is_type_pending = [&](MemoryType mem_type) {
         return state_[mem_type].round > 0 && !handled(mem_type);
     };
     // Ask the most preferred type that may still free memory. A type's request is
@@ -375,7 +375,7 @@ std::optional<MemoryType> SpillManager::HeadroomRequester::request(
             auto const later = types.subspan(i + 1);
             if (state.nothing_to_spill
                 && (now < state.retry_at || (!later.empty() && !handled(later.front()))
-                    || std::ranges::any_of(later, pending)))
+                    || std::ranges::any_of(later, is_type_pending)))
             {
                 continue;  // Nothing to spill.
             }
@@ -389,6 +389,18 @@ std::optional<MemoryType> SpillManager::HeadroomRequester::request(
         return mem_type;
     }
     return std::nullopt;
+}
+
+bool SpillManager::HeadroomRequester::is_pending() const {
+    if (spill_manager_ == nullptr) {
+        return false;
+    }
+    return std::ranges::any_of(ADDRESSABLE_MEMORY_TYPES, [this](MemoryType mem_type) {
+        auto const& state = state_[mem_type];
+        return state.round > 0
+               && spill_manager_->headroom_requests(mem_type).rounds_handled
+                      < state.round;
+    });
 }
 
 void SpillManager::HeadroomRequester::reset() noexcept {

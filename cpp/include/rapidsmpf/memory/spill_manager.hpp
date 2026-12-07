@@ -168,72 +168,16 @@ class SpillManager {
     );
 
     /**
-     * @brief Asks the periodic spill thread to make headroom, without waiting for it.
-     *
-     * Records @p headroom as a target for @p mem_type and wakes the periodic spill
-     * thread. Its next check of @p mem_type calls `spill_to_make_headroom()` with the
-     * largest target recorded since its previous check, instead of zero, and clears it.
-     * Such a check is a round of headroom requests, see `headroom_requests()`.
-     * Never waits for a running spill and never spills on the calling thread. The
-     * round is handled also when no spill function is registered.
-     *
-     * @param headroom The target amount of headroom (in bytes).
-     * @param mem_type The memory type to make headroom in.
-     * @return The round that handles this request, or `std::nullopt` if nothing was
-     * recorded because there is no periodic spill thread, the thread has failed, or
-     * @p headroom is not positive. The request has been handled once `rounds_handled` of
-     * `headroom_requests()` reaches the returned round.
-     *
-     * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
-     * into, i.e. `MemoryType::DISK`.
-     */
-    std::optional<std::uint64_t> request_headroom(
-        std::int64_t headroom, MemoryType mem_type
-    );
-
-    /**
-     * @brief The headroom requests of one memory type, see `request_headroom()`.
-     *
-     * A round starts when the periodic spill thread takes a positive target and is
-     * handled once its spill has returned, also if it found no deficit and spilled
-     * nothing. Spills not made for a headroom request, such as a spill already running
-     * when the request was made, are not rounds.
-     */
-    struct HeadroomRequests {
-        /// Largest headroom requested since the spill thread last took the target,
-        /// zero if none.
-        std::int64_t target{0};
-        /// Rounds started.
-        std::uint64_t rounds_taken{0};
-        /// Rounds handled, at most one less than `rounds_taken`.
-        std::uint64_t rounds_handled{0};
-        /// What `spill_to_make_headroom()` found and did in the latest handled round.
-        /// If a spill function threw, `deficit` is the requested headroom and
-        /// `spilled` is zero.
-        HeadroomResult last_result{};
-    };
-
-    /**
-     * @brief The headroom requests of @p mem_type.
-     *
-     * @param mem_type The memory type.
-     * @return A copy of the current state.
-     *
-     * @see request_headroom()
-     */
-    [[nodiscard]] HeadroomRequests headroom_requests(MemoryType mem_type) const;
-
-    /**
      * @brief Asks the periodic spill thread for headroom in one of several memory
      * types, in order of preference, on behalf of one caller.
      *
      * A caller that retries a failed allocation, such as a receive buffer allocator,
      * owns one instance, calls `request()` each time the allocation fails and
-     * `reset()` once it succeeds. `request()` asks one memory type at a time with
-     * `request_headroom()`:
+     * `reset()` once it succeeds. `request()` asks the periodic spill thread to make
+     * headroom in one memory type at a time:
      * - Nothing is asked if one of the memory types has room for the headroom.
-     * - A request is pending until the spill thread has handled it (see
-     *   `headroom_requests()`). Nothing else is asked meanwhile.
+     * - A request is pending until the spill thread has handled it, see `is_pending()`.
+     *   Nothing else is asked meanwhile.
      * - If the spill thread found a deficit and spilled nothing, the type has nothing
      *   to spill and the next type is asked. Otherwise the same type is asked again.
      * - A type that had nothing to spill is asked again once the next type's request
@@ -265,6 +209,19 @@ class SpillManager {
             std::int64_t headroom,
             std::span<MemoryType const> mem_types
         );
+
+        /**
+         * @brief Whether the last request is pending.
+         *
+         * A request is pending from `request()` until the periodic spill thread has
+         * handled it, also if it found no deficit or spilled nothing. The result is a
+         * snapshot: a pending request may be handled right after the call. A request
+         * only becomes pending again through `request()`.
+         *
+         * @return True while the last request has not been handled, false if it has or
+         * if nothing was asked since the last `reset()`.
+         */
+        [[nodiscard]] bool is_pending() const;
 
         /// @brief Start over, e.g. once the allocation succeeded. Keeps the spill
         /// manager of the previous calls.
@@ -323,6 +280,62 @@ class SpillManager {
     [[nodiscard]] std::uint64_t spill_generation(MemoryType mem_type) const noexcept;
 
   private:
+    /**
+     * @brief Asks the periodic spill thread to make headroom, without waiting for it.
+     *
+     * Records @p headroom as a target for @p mem_type and wakes the periodic spill
+     * thread. Its next check of @p mem_type calls `spill_to_make_headroom()` with the
+     * largest target recorded since its previous check, instead of zero, and clears it.
+     * Such a check is a round of headroom requests, see `headroom_requests()`.
+     * Never waits for a running spill and never spills on the calling thread. The
+     * round is handled also when no spill function is registered.
+     *
+     * @param headroom The target amount of headroom (in bytes).
+     * @param mem_type The memory type to make headroom in.
+     * @return The round that handles this request, or `std::nullopt` if nothing was
+     * recorded because there is no periodic spill thread, the thread has failed, or
+     * @p headroom is not positive. The request has been handled once `rounds_handled` of
+     * `headroom_requests()` reaches the returned round.
+     *
+     * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
+     * into, i.e. `MemoryType::DISK`.
+     */
+    std::optional<std::uint64_t> request_headroom(
+        std::int64_t headroom, MemoryType mem_type
+    );
+
+    /**
+     * @brief The headroom requests of one memory type, see `request_headroom()`.
+     *
+     * A round starts when the periodic spill thread takes a positive target and is
+     * handled once its spill has returned, also if it found no deficit and spilled
+     * nothing. Spills not made for a headroom request, such as a spill already running
+     * when the request was made, are not rounds.
+     */
+    struct HeadroomRequests {
+        /// Largest headroom requested since the spill thread last took the target,
+        /// zero if none.
+        std::int64_t target{0};
+        /// Rounds started.
+        std::uint64_t rounds_taken{0};
+        /// Rounds handled, at most one less than `rounds_taken`.
+        std::uint64_t rounds_handled{0};
+        /// What `spill_to_make_headroom()` found and did in the latest handled round.
+        /// If a spill function threw, `deficit` is the requested headroom and
+        /// `spilled` is zero.
+        HeadroomResult last_result{};
+    };
+
+    /**
+     * @brief The headroom requests of @p mem_type.
+     *
+     * @param mem_type The memory type.
+     * @return A copy of the current state.
+     *
+     * @see request_headroom()
+     */
+    [[nodiscard]] HeadroomRequests headroom_requests(MemoryType mem_type) const;
+
     /**
      * @brief Spills memory without locking. The caller must hold `mutex_`.
      *
