@@ -168,24 +168,34 @@ class SpillManager {
     );
 
     /**
-     * @brief Asks the periodic spill thread for headroom in one of several memory
-     * types, in order of preference, on behalf of one caller.
+     * @brief Asks the periodic spill thread for headroom on behalf of one caller.
      *
-     * A caller that retries a failed allocation, such as a receive buffer allocator,
-     * owns one instance, calls `request()` each time the allocation fails and
-     * `reset()` once it succeeds. `request()` asks the periodic spill thread to make
-     * headroom in one memory type at a time:
-     * - Nothing is asked if one of the memory types has room for the headroom.
-     * - A request is pending until the spill thread has handled it, see `is_pending()`.
-     *   Nothing else is asked meanwhile.
-     * - If the spill thread found a deficit and spilled nothing, the type has nothing
-     *   to spill and the next type is asked. Otherwise the same type is asked again.
-     * - A type that had nothing to spill is asked again once the next type's request
-     *   has been handled, if there is a next type, no later type's request is pending,
-     *   and a wait has passed. The wait starts at twice `periodic_spill_check()`, but at
-     *   least 1 ms, doubles each time the type has nothing to spill again, and is
-     *   capped at a quarter of `BufferResource::memory_reserve_timeout()`.
-     * - Without a periodic spill thread, nothing is asked.
+     * Meant for a caller that tries the same allocation repeatedly until it succeeds,
+     * such as the receive buffer allocator of a `MetadataPayloadExchange`, which is
+     * called again on every `progress()` until the received message fits. The caller
+     * owns one instance, calls `request()` after each failed attempt and `reset()` once
+     * an attempt succeeds.
+     *
+     * `request()` asks the periodic spill thread to make headroom in one memory type
+     * at a time, and has at most one request pending. A request is pending until the
+     * spill thread has handled it, see `is_pending()`. Nothing is asked while a
+     * request is pending, if one of the memory types already has room for the
+     * headroom, or if there is no periodic spill thread.
+     *
+     * The memory types are asked in sweeps:
+     * 1. A sweep starts at the first memory type in order of preference.
+     * 2. Once the spill thread has handled the request of a type:
+     *    - If it found a deficit and spilled nothing, the type has nothing to spill,
+     *      and the next type is asked.
+     *    - Otherwise the same type is asked again.
+     * 3. Once every type has had nothing to spill, the sweep ends. A new sweep starts
+     *    after a wait.
+     *
+     * The wait between sweeps:
+     * - starts at twice `periodic_spill_check()`, but at least 1 ms,
+     * - doubles after each sweep that ends,
+     * - is capped at `BufferResource::memory_reserve_timeout()`,
+     * - goes back to its start once a request spills something or finds no deficit.
      *
      * Never blocks and never spills on the calling thread. Not thread-safe.
      */
@@ -215,9 +225,9 @@ class SpillManager {
          *
          * A request is pending from `request()` until the periodic spill thread has
          * handled it, also if it found no deficit or spilled nothing, or until the
-         * thread has failed. The result is a
-         * snapshot: a pending request may be handled right after the call. A request
-         * only becomes pending again through `request()`.
+         * thread has failed. The result is a snapshot: a pending request may be
+         * handled right after the call. A request only becomes pending again through
+         * `request()`.
          *
          * @return True while the last request has not been handled, false if it has or
          * if nothing was asked since the last `reset()`.
@@ -229,23 +239,23 @@ class SpillManager {
         void reset() noexcept;
 
       private:
-        /// @brief The state of this caller's requests for one memory type.
+        /// @brief The state of this caller's requests for one memory type in the
+        /// current sweep.
         struct MemoryTypeState {
             /// The round of the last request, see `request_headroom()`. Zero if the
             /// type has not been asked.
             std::uint64_t round{0};
             /// The last round found a deficit and spilled nothing.
             bool nothing_to_spill{false};
-            /// When a type with nothing to spill may be asked again.
-            std::chrono::steady_clock::time_point retry_at{};
-            /// The wait before asking a type with nothing to spill again, zero before
-            /// the first.
-            Duration retry_wait{0};
         };
 
         /// The spill manager of the first call.
         SpillManager const* spill_manager_{nullptr};
         PerMemoryType<MemoryTypeState> state_{};
+        /// When the next sweep starts, set once a sweep has ended.
+        std::optional<std::chrono::steady_clock::time_point> retry_at_{};
+        /// The wait before the next sweep, zero before the first sweep has ended.
+        Duration retry_wait_{0};
     };
 
     /**

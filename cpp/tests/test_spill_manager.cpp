@@ -863,12 +863,12 @@ TEST(SpillManager, HeadroomRequesterAsksOneSpillManager) {
     );
 }
 
-TEST(SpillManager, HeadroomRequesterWaitsForEveryLaterType) {
+TEST(SpillManager, HeadroomRequesterAsksInSweeps) {
     if (!is_pinned_memory_resources_supported()) {
         GTEST_SKIP() << "Pinned memory is not supported";
     }
-    // Device, pinned host and host at their limits, with a short interval so that a
-    // type's retry wait passes during the test.
+    // Device, pinned host and host at their limits, with a short interval so that the
+    // wait between sweeps (2 ms) is short.
     auto br = BufferResource::create(
         rmm::mr::get_current_device_resource_ref(),
         PinnedPoolProperties{},
@@ -881,8 +881,8 @@ TEST(SpillManager, HeadroomRequesterWaitsForEveryLaterType) {
         );
     }
     auto& manager = br->spill_manager();
-    // Device and pinned host have nothing to spill. Host's spill blocks until
-    // released, so its request stays pending.
+    // No type has anything to spill. Pinned host's round outlasts the wait between
+    // sweeps. Host's spill blocks until released, so its request stays pending.
     std::atomic<int> device_spills{0};
     std::mutex mutex;
     std::condition_variable cv;
@@ -892,6 +892,8 @@ TEST(SpillManager, HeadroomRequesterWaitsForEveryLaterType) {
         [&](std::size_t, MemoryType mem_type) -> std::size_t {
             if (mem_type == MemoryType::DEVICE) {
                 ++device_spills;
+            } else if (mem_type == MemoryType::PINNED_HOST) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{10});
             } else if (mem_type == MemoryType::HOST) {
                 std::unique_lock lock(mutex);
                 host_entered = true;
@@ -918,8 +920,7 @@ TEST(SpillManager, HeadroomRequesterWaitsForEveryLaterType) {
     }
     EXPECT_EQ(device_spills, 1);
 
-    // Device's retry wait (2 ms) passes and pinned host's request has been handled,
-    // but device is not asked again while host's request is pending.
+    // No type is asked while host's request is pending.
     std::this_thread::sleep_for(std::chrono::milliseconds{20});
     for (int i = 0; i < 10; ++i) {
         EXPECT_FALSE(
@@ -933,5 +934,14 @@ TEST(SpillManager, HeadroomRequesterWaitsForEveryLaterType) {
         host_released = true;
     }
     cv.notify_all();
+
+    // Host had nothing to spill either, so the sweep ends and, after the wait, a new
+    // sweep starts at device.
+    asked.reset();
+    while (asked != MemoryType::DEVICE && std::chrono::steady_clock::now() < deadline) {
+        asked = requester.request(manager, 1_KiB, ADDRESSABLE_MEMORY_TYPES);
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(asked, MemoryType::DEVICE);
     manager.remove_spill_function(fid);
 }

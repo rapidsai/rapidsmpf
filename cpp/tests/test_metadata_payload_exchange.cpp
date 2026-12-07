@@ -875,8 +875,7 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomRarelyWhenNothingFrees) {
     constexpr std::size_t data_size = 1024;
 
     // A short interval, so that a type with nothing to spill is asked again during the
-    // stall, but with a wait that doubles up to a quarter of the 100 ms
-    // `memory_reserve_timeout`.
+    // stall, but with a wait that doubles up to the 100 ms `memory_reserve_timeout`.
     auto recv_br =
         br_at_limits(*mr, Statistics::disabled(), std::chrono::milliseconds{1});
     // Finds nothing to spill.
@@ -912,10 +911,11 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomRarelyWhenNothingFrees) {
     auto const stall = std::chrono::steady_clock::now() - start;
     ASSERT_EQ(received.size(), 1);
     verify_data_content(received[0]->data(), data_size);
-    // The waits are 2, 4, 8 and 16 ms and then 25 ms each, so a type is asked at most
-    // five times in the first 30 ms and once per 25 ms after that. Re-asking every
-    // interval would ask about once per millisecond.
-    auto const max_rounds = 6 + static_cast<int>(stall / std::chrono::milliseconds{25});
+    // The waits between sweeps are 2, 4, 8, 16, 32 and 64 ms and then 100 ms each, so a
+    // type is asked at most six times in the first 126 ms and once per 100 ms after
+    // that.
+    // Re-asking every interval would ask about once per millisecond.
+    auto const max_rounds = 7 + static_cast<int>(stall / std::chrono::milliseconds{100});
     EXPECT_GE(device_spills, 1);
     EXPECT_LE(device_spills, max_rounds);
     EXPECT_LE(host_spills, max_rounds);
@@ -973,10 +973,10 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomOnceWhenNothingFrees) {
         verify_data_content(received[i]->data(), data_size);
     }
     EXPECT_EQ(num_forced, num_messages);
-    // A round that has nothing to spill closes the memory type until an allocation of
-    // `allocator` succeeds, which none does here, or its retry wait (twice the
-    // hour-long interval) passes: each type is asked at most once, however often
-    // `progress()` retries the allocation.
+    // A sweep asks each type once. The next sweep starts once an allocation of
+    // `allocator` succeeds, which none does here, or after a wait of twice the
+    // hour-long interval: each type is asked at most once, however often `progress()`
+    // retries the allocation.
     EXPECT_LE(device_spills, 1);
     EXPECT_LE(host_spills, 1);
     // The requests themselves are made in `progress()`, so they are counted by now:

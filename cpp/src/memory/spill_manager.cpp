@@ -340,54 +340,38 @@ std::optional<MemoryType> SpillManager::HeadroomRequester::request(
     Duration const first_wait =
         std::max<Duration>(2 * *interval, std::chrono::milliseconds{1});
     Duration const max_wait =
-        std::max<Duration>(first_wait, br->memory_reserve_timeout() / 4);
+        std::max<Duration>(first_wait, br->memory_reserve_timeout());
     auto const now = std::chrono::steady_clock::now();
-    // Whether a request of `mem_type` has been made and handled.
-    auto const handled = [&](MemoryType mem_type) {
-        auto const& state = state_[mem_type];
-        return state.round > 0
-               && spill_manager.headroom_round_handled(mem_type, state.round);
-    };
-    // Whether a request of `mem_type` has been made and not handled yet.
-    auto const is_type_pending = [&](MemoryType mem_type) {
-        return state_[mem_type].round > 0 && !handled(mem_type);
-    };
+    // After a sweep in which no type had anything to spill, wait, then start a new sweep,
+    // since data can become spillable without an allocation succeeding, e.g. a received
+    // message that reaches its consumer.
+    if (retry_at_.has_value()) {
+        if (now < *retry_at_) {
+            return std::nullopt;
+        }
+        retry_at_.reset();
+        state_ = {};
+    }
     // Ask the most preferred type that may still free memory. A type's request is
-    // pending until the spill thread has handled its round. If that round found
-    // nothing to spill, move on to the next type, otherwise ask the type again. A type
-    // with nothing to spill is asked again once the next type's request has been
-    // handled, no later type's request is pending, and its wait has passed, since data
-    // can become spillable without an allocation succeeding, e.g. a received message
-    // that reaches its consumer.
-    for (std::size_t i = 0; i < types.size(); ++i) {
-        auto const mem_type = types[i];
+    // pending until the spill thread has handled its round. If that round found a
+    // deficit and spilled nothing, the type has nothing to spill and the next type is
+    // asked, otherwise the same type is asked again.
+    for (auto const mem_type : types) {
         auto& state = state_[mem_type];
         if (state.round > 0) {
-            if (!handled(mem_type)) {
+            if (!spill_manager.headroom_round_handled(mem_type, state.round)) {
                 return std::nullopt;  // Still pending.
             }
             if (!state.nothing_to_spill) {
                 auto const result = spill_manager.headroom_requests(mem_type).last_result;
                 if (result.deficit > 0 && result.spilled == 0) {
                     state.nothing_to_spill = true;
-                    state.retry_wait = state.retry_wait == Duration{0}
-                                           ? first_wait
-                                           : std::min(2 * state.retry_wait, max_wait);
-                    state.retry_at =
-                        now
-                        + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                            state.retry_wait
-                        );
                 } else {
-                    state.retry_wait = Duration{0};
+                    retry_wait_ = Duration{0};
                 }
             }
-            auto const later = types.subspan(i + 1);
-            if (state.nothing_to_spill
-                && (now < state.retry_at || (!later.empty() && !handled(later.front()))
-                    || std::ranges::any_of(later, is_type_pending)))
-            {
-                continue;  // Nothing to spill.
+            if (state.nothing_to_spill) {
+                continue;
             }
         }
         auto const round = spill_manager.request_headroom(headroom, mem_type);
@@ -398,6 +382,12 @@ std::optional<MemoryType> SpillManager::HeadroomRequester::request(
         state.nothing_to_spill = false;
         return mem_type;
     }
+    // No type had anything to spill: the sweep ends.
+    retry_wait_ =
+        retry_wait_ == Duration{0} ? first_wait : std::min(2 * retry_wait_, max_wait);
+    retry_at_ =
+        now
+        + std::chrono::duration_cast<std::chrono::steady_clock::duration>(retry_wait_);
     return std::nullopt;
 }
 
@@ -414,6 +404,8 @@ bool SpillManager::HeadroomRequester::is_pending() const {
 
 void SpillManager::HeadroomRequester::reset() noexcept {
     state_ = {};
+    retry_at_.reset();
+    retry_wait_ = Duration{0};
 }
 
 }  // namespace rapidsmpf
