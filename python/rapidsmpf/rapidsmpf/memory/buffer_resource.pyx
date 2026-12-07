@@ -295,7 +295,8 @@ cdef class SpillRecorder:
 
     Spill functions are given the recorder of the request that called them. They
     pass it to the containers they spill from, e.g. ``SpillableMessages.spill()``,
-    which record each completed move with it.
+    which record each move with it. A recorder given to a spill function is only
+    valid until the spill function returns.
 
     Parameters
     ----------
@@ -314,7 +315,8 @@ cdef class SpillRecorder:
         SpillReason reason=SpillReason.UNKNOWN,
         trigger=None,
     ):
-        self._br = br._handle
+        self._br = br.ptr()
+        self._owner = br
         self._reason = reason
         self.trigger = (
             ReservationContext.from_cpp(unwrap_reservation_context(trigger))
@@ -322,15 +324,25 @@ cdef class SpillRecorder:
 
     @staticmethod
     cdef SpillRecorder from_cpp(
-        shared_ptr[cpp_BufferResource] br,
+        cpp_BufferResource* br,
         SpillReason reason,
         cpp_ReservationContext trigger,
     ):
+        # Non-owning reference to `br`. Owning it would let a spill thread drop
+        # the last reference, destroying the buffer resource and its spill
+        # thread from that thread, which isn't allowed.
         cdef SpillRecorder ret = SpillRecorder.__new__(SpillRecorder)
         ret._br = br
         ret._reason = reason
         ret.trigger = ReservationContext.from_cpp(trigger)
         return ret
+
+    cdef cpp_BufferResource* buffer_resource(self) except NULL:
+        if self._br == NULL:
+            raise ValueError(
+                "SpillRecorder used after the spill function it was given to returned"
+            )
+        return self._br
 
     @property
     def reason(self):

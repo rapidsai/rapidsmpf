@@ -133,6 +133,31 @@ def test_spill_function_records_into_its_resource(
     assert event.trigger == requester
 
 
+def test_spill_function_recorder_expires(
+    device_mr: rmm.mr.CudaMemoryResource,
+) -> None:
+    br = BufferResource(device_mr, periodic_spill_check=None)
+    messages = SpillableMessages(br)
+    stream = br.stream_pool.get_stream()
+    chunk = PackedDataChunk.from_packed_data(
+        generate_packed_data(10, 0, stream, br), br=br
+    )
+    mid = messages.insert(Message(0, chunk))
+    kept: list[SpillRecorder] = []
+
+    def spill(amount: int, recorder: SpillRecorder) -> int:
+        kept.append(recorder)
+        return 0
+
+    fid = br.spill_manager.add_spill_function(spill, 0)
+    try:
+        br.spill_manager.spill(1)
+    finally:
+        br.spill_manager.remove_spill_function(fid)
+    with pytest.raises(ValueError, match="SpillRecorder used after"):
+        messages.spill(mid=mid, br=br, recorder=kept[0])
+
+
 def test_fanout_records_owner_on_outputs(context: Context) -> None:
     br = context.br()
     owner = ReservationContextCreator().create()

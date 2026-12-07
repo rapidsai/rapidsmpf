@@ -152,7 +152,7 @@ cdef class SpillableMessages:
         if recorder is None:
             recorder = SpillRecorder(br)
         cdef cpp_BufferResource* _br = br.ptr()
-        cdef cpp_BufferResource* recorder_br = recorder._br.get()
+        cdef cpp_BufferResource* recorder_br = recorder.buffer_resource()
         cdef SpillReason reason = recorder._reason
         cdef cpp_ReservationContext trigger = recorder.trigger.c_obj
         cdef size_t ret

@@ -120,7 +120,6 @@ cdef extern from "<rapidsmpf/memory/buffer_resource.hpp>" nogil:
         cpp_Duration memory_reserve_timeout() noexcept
         AllowOverbooking allow_overbooking_by_default() noexcept
         size_t max_memory_events() noexcept
-        shared_ptr[cpp_BufferResource] shared_from_this() except +ex_handler
         unique_ptr[cpp_Buffer] make_buffer(
             size_t size,
             stream_ref stream,
@@ -157,16 +156,18 @@ cdef class SpillEvent:
 
 
 cdef class SpillRecorder:
-    cdef shared_ptr[cpp_BufferResource] _br
+    cdef cpp_BufferResource* _br
+    cdef BufferResource _owner
     cdef SpillReason _reason
     cdef readonly ReservationContext trigger
 
     @staticmethod
     cdef SpillRecorder from_cpp(
-        shared_ptr[cpp_BufferResource] br,
+        cpp_BufferResource* br,
         SpillReason reason,
         cpp_ReservationContext trigger,
     )
+    cdef cpp_BufferResource* buffer_resource(self) except NULL
 
 
 cdef class MemoryEventBatch:

@@ -115,9 +115,9 @@ class SpillRecorder {
      *
      * Called once per source memory type released by a successful eviction or
      * placement. Does nothing if recording is disabled, @p bytes is zero, or @p end
-     * is before the current recording session started. A full
-     * event vector or a failed append is counted as a dropped spill event and never
-     * affects the spill itself.
+     * is before the current recording session started. A full event vector or a
+     * failed append is counted as a dropped spill event and never affects the spill
+     * itself.
      *
      * @param owner The context of the container that held the data.
      * @param source The memory type the data was released from.

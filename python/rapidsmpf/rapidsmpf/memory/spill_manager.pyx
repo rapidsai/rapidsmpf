@@ -3,7 +3,6 @@
 
 from cython.operator cimport dereference as deref
 from libc.stddef cimport size_t
-from libcpp.memory cimport shared_ptr
 
 from rapidsmpf._detail.exception_handling cimport (
     CppExcept, ex_handler, throw_py_as_cpp_exception,
@@ -17,10 +16,25 @@ from rapidsmpf.memory.reservation_events cimport cpp_ReservationContext
 import weakref
 
 
+cdef object _call_python_spill_function(
+    object func,
+    size_t amount,
+    cpp_BufferResource* br,
+    SpillReason reason,
+    cpp_ReservationContext trigger,
+):
+    """Call ``func(amount, recorder)``, invalidating the recorder when it returns."""
+    cdef SpillRecorder recorder = SpillRecorder.from_cpp(br, reason, trigger)
+    try:
+        return func(amount, recorder)
+    finally:
+        recorder._br = NULL
+
+
 cdef size_t cython_invoke_python_spill_function(
     void* py_spill_function,
     size_t amount,
-    shared_ptr[cpp_BufferResource] br,
+    cpp_BufferResource* br,
     SpillReason reason,
     cpp_ReservationContext trigger,
 ) noexcept nogil:
@@ -58,9 +72,8 @@ cdef size_t cython_invoke_python_spill_function(
     cdef CppExcept err
     with gil:
         try:
-            return (<object?>py_spill_function)(
-                amount,
-                SpillRecorder.from_cpp(br, reason, trigger),
+            return _call_python_spill_function(
+                <object?>py_spill_function, amount, br, reason, trigger
             )
         except BaseException as e:
             err = translate_py_to_cpp_exception(e)
@@ -86,7 +99,7 @@ cdef extern from *:
                        ? wrapper(
                              py_spill_function,
                              amount,
-                             recorder.buffer_resource().shared_from_this(),
+                             &recorder.buffer_resource(),
                              recorder.reason(),
                              recorder.trigger()
                          )
@@ -98,7 +111,7 @@ cdef extern from *:
          size_t (*wrapper)(
              void *,
              size_t,
-             shared_ptr[cpp_BufferResource],
+             cpp_BufferResource*,
              SpillReason,
              cpp_ReservationContext,
          ),
