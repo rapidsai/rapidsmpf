@@ -13,6 +13,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <utility>
 
 #include <rapidsmpf/memory/memory_type.hpp>
@@ -223,6 +224,58 @@ class SpillManager {
      * @see request_headroom()
      */
     [[nodiscard]] HeadroomRequests headroom_requests(MemoryType mem_type) const;
+
+    /**
+     * @brief Asks the periodic spill thread for headroom in one of several memory
+     * types, in order of preference, on behalf of one caller.
+     *
+     * A caller that retries a failed allocation, such as a receive buffer allocator,
+     * owns one instance, calls `request()` each time the allocation fails and
+     * `reset()` once it succeeds. `request()` asks one memory type at a time with
+     * `request_headroom()`:
+     * - Nothing is asked if one of the memory types has room for the headroom.
+     * - A request is pending until the spill thread has handled it (see
+     *   `headroom_requests()`). Nothing else is asked meanwhile.
+     * - If the spill thread found a deficit and spilled nothing, the next type is
+     *   asked. Otherwise the same type is asked again.
+     * - A type that had nothing to spill is asked again once `periodic_spill_check()`
+     *   has passed since its round was handled. If nothing can be spilled, each type is
+     *   asked about once per interval.
+     * - Without a periodic spill thread, nothing is asked.
+     *
+     * Never blocks and never spills on the calling thread. Not thread-safe.
+     */
+    class HeadroomRequester {
+      public:
+        /**
+         * @brief Ask for room for @p headroom bytes in one of @p mem_types.
+         *
+         * @param spill_manager The spill manager to ask, the same one on every call.
+         * @param headroom The headroom (in bytes).
+         * @param mem_types The memory types to make room in, in order of preference.
+         * Types that the buffer resource cannot reserve are skipped.
+         * @return The memory type asked, or `std::nullopt` if none was asked.
+         *
+         * @throws std::invalid_argument if @p mem_types contains a memory type with no
+         * lower memory type to spill into, i.e. `MemoryType::DISK`, or if
+         * @p spill_manager is not the one of the previous calls.
+         */
+        std::optional<MemoryType> request(
+            SpillManager& spill_manager,
+            std::int64_t headroom,
+            std::span<MemoryType const> mem_types
+        );
+
+        /// @brief Start over, e.g. once the allocation succeeded. Keeps the spill
+        /// manager of the previous calls.
+        void reset() noexcept;
+
+      private:
+        /// The spill manager of the first call.
+        SpillManager const* spill_manager_{nullptr};
+        /// The round of the last request per memory type, see `request_headroom()`.
+        PerMemoryType<std::optional<std::uint64_t>> rounds_{};
+    };
 
     /**
      * @brief The pause between periodic spill checks.

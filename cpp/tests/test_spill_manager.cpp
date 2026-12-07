@@ -5,6 +5,7 @@
 
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -825,4 +826,18 @@ TEST(SpillManager, RequestHeadroomArguments) {
     EXPECT_FALSE(br_with_thread->spill_manager()
                      .request_headroom(0, MemoryType::DEVICE)
                      .has_value());
+}
+
+TEST(SpillManager, HeadroomRequesterAsksOneSpillManager) {
+    auto br = br_at_device_limit(std::chrono::hours{1}).first;
+    auto other = br_at_device_limit(std::chrono::hours{1}).first;
+    std::array const device{MemoryType::DEVICE};
+    SpillManager::HeadroomRequester requester;
+    EXPECT_EQ(requester.request(br->spill_manager(), 1_KiB, device), MemoryType::DEVICE);
+    // Its rounds refer to the first spill manager, also after a reset.
+    requester.reset();
+    EXPECT_THROW(
+        std::ignore = requester.request(other->spill_manager(), 1_KiB, device),
+        std::invalid_argument
+    );
 }

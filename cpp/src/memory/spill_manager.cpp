@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -291,6 +292,73 @@ SpillManager::HeadroomResult SpillManager::spill_to_make_headroom(
     }
     auto const deficit = safe_cast<std::size_t>(headroom - available);
     return {.deficit = deficit, .spilled = spill_unsafe(deficit, mem_type)};
+}
+
+std::optional<MemoryType> SpillManager::HeadroomRequester::request(
+    SpillManager& spill_manager,
+    std::int64_t headroom,
+    std::span<MemoryType const> mem_types
+) {
+    std::ranges::for_each(mem_types, expect_spillable);
+    if (spill_manager_ == nullptr) {
+        spill_manager_ = &spill_manager;
+    }
+    RAPIDSMPF_EXPECTS(
+        spill_manager_ == &spill_manager,
+        "a HeadroomRequester must ask the same spill manager on every call",
+        std::invalid_argument
+    );
+    auto* br = spill_manager.br_;
+    auto const interval = spill_manager.periodic_spill_check();
+    if (!interval.has_value() || headroom <= 0) {
+        return std::nullopt;  // No periodic spill thread, or nothing to make room for.
+    }
+    std::array<MemoryType, MEMORY_TYPES.size()> reservable{};
+    std::size_t num_reservable{0};
+    for (auto const mem_type : mem_types) {
+        if (br->is_reservable(mem_type) && num_reservable < reservable.size()) {
+            reservable[num_reservable++] = mem_type;
+        }
+    }
+    std::span<MemoryType const> const types{reservable.data(), num_reservable};
+    // If a type has room, the next allocation attempt can take it.
+    if (std::ranges::any_of(types, [&](MemoryType mem_type) {
+            return br->memory_available_for_reservation(mem_type) >= headroom;
+        }))
+    {
+        return std::nullopt;
+    }
+    // Ask the most preferred type that may still free memory. A type's request is
+    // pending until the spill thread has handled its round. If that round found
+    // nothing to spill, move on to the next type until a periodic spill check interval
+    // has passed, otherwise ask the type again. Data can become spillable without an
+    // allocation succeeding, e.g. a received message that reaches its consumer.
+    for (auto const mem_type : types) {
+        auto& last_round = rounds_[mem_type];
+        if (last_round.has_value()) {
+            auto const requests = spill_manager.headroom_requests(mem_type);
+            if (requests.rounds_handled < *last_round) {
+                return std::nullopt;  // Still pending.
+            }
+            if (requests.last_result.deficit > 0 && requests.last_result.spilled == 0
+                && std::chrono::steady_clock::now() - requests.last_handled_at
+                       < *interval)
+            {
+                continue;  // Nothing to spill.
+            }
+        }
+        auto const round = spill_manager.request_headroom(headroom, mem_type);
+        if (!round.has_value()) {
+            return std::nullopt;  // No working periodic spill thread.
+        }
+        last_round = round;
+        return mem_type;
+    }
+    return std::nullopt;
+}
+
+void SpillManager::HeadroomRequester::reset() noexcept {
+    rounds_ = {};
 }
 
 }  // namespace rapidsmpf

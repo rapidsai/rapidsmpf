@@ -1491,17 +1491,20 @@ TEST_F(MetadataPayloadExchangeTest, HeadroomRequestingAllocatorAllocates) {
             allow_overbooking
         );
     };
+    // An allocator allocates from one buffer resource, so each gets its own.
     auto full_br = make_full_br(AllowOverbooking::YES);
-    EXPECT_EQ(allocate(full_br.get(), 128, AllocationMode::MAY_FAIL), nullptr);
-    buffer = allocate(full_br.get(), 128, AllocationMode::MUST_SUCCEED);
+    HeadroomRequestingAllocator allocate_full;
+    EXPECT_EQ(allocate_full(full_br.get(), 128, AllocationMode::MAY_FAIL), nullptr);
+    buffer = allocate_full(full_br.get(), 128, AllocationMode::MUST_SUCCEED);
     ASSERT_NE(buffer, nullptr);
     EXPECT_EQ(buffer->size, 128);
     EXPECT_EQ(buffer->mem_type(), MemoryType::HOST);
 
     auto strict_br = make_full_br(AllowOverbooking::NO);
-    EXPECT_EQ(allocate(strict_br.get(), 128, AllocationMode::MAY_FAIL), nullptr);
+    HeadroomRequestingAllocator allocate_strict;
+    EXPECT_EQ(allocate_strict(strict_br.get(), 128, AllocationMode::MAY_FAIL), nullptr);
     EXPECT_THROW(
-        std::ignore = allocate(strict_br.get(), 128, AllocationMode::MUST_SUCCEED),
+        std::ignore = allocate_strict(strict_br.get(), 128, AllocationMode::MUST_SUCCEED),
         std::runtime_error
     );
 }
