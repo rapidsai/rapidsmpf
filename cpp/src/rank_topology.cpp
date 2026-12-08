@@ -129,7 +129,8 @@ static_assert(std::is_trivially_copyable_v<WireRankInfo>);
 
 std::vector<std::uint8_t> RankTopology::RankInfo::encode() const {
     auto const& info = *this;
-    WireRankInfo wire{};  // Zero every byte, including padding, before filling.
+    WireRankInfo wire;
+    std::memset(&wire, 0, sizeof(wire));  // Zero the padding too: it goes on the wire.
     wire.node_id = info.node_id;
     wire.mount_ns = info.mount_ns;
     wire.mount_id = info.spill_dir.mount_id;
@@ -157,6 +158,12 @@ RankTopology::RankInfo RankTopology::RankInfo::decode(
     );
     WireRankInfo wire;
     std::memcpy(&wire, bytes.data(), sizeof(WireRankInfo));
+    RAPIDSMPF_EXPECTS(
+        static_cast<std::uint8_t>(wire.fs_type)
+            <= static_cast<std::uint8_t>(FsType::NETWORK),
+        "Invalid filesystem kind during RankInfo::decode",
+        std::runtime_error
+    );
     auto const tail = bytes.subspan(sizeof(WireRankInfo));
 
     RankTopology::RankInfo info{};
@@ -278,9 +285,7 @@ std::vector<RankInfo> allgather_rankinfo(
 }  // namespace
 
 std::shared_ptr<RankTopology> RankTopology::create(
-    std::shared_ptr<Communicator> const& comm,
-    BufferResource* br,
-    OpID op_id
+    std::shared_ptr<Communicator> const& comm, BufferResource* br, OpID op_id
 ) {
     RAPIDSMPF_EXPECTS(comm != nullptr, "comm cannot be null", std::invalid_argument);
     RAPIDSMPF_EXPECTS(br != nullptr, "br cannot be null", std::invalid_argument);
@@ -299,7 +304,7 @@ std::shared_ptr<RankTopology> RankTopology::create(
 
     // The constructor checks `ranks[r].rank == r`.
     return std::make_shared<RankTopology>(
-        comm->rank(), allgather_rankinfo(comm, op_id, br.get(), local)
+        comm->rank(), allgather_rankinfo(comm, op_id, br, local)
     );
 }
 

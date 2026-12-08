@@ -7,6 +7,7 @@
 #include <array>
 #include <cstring>
 #include <filesystem>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -59,6 +60,16 @@ bool visible(RankInfo reader, RankInfo owner) {
     reader.rank = 0;
     owner.rank = 1;
     return RankTopology{1, {reader, owner}}.can_read_spill_files(0);
+}
+
+/// Whether every rank runs on one node, in one (known) mount namespace, as one user.
+/// Tests that expect all spill directories to be readable only hold under this.
+bool all_ranks_share_node_and_mount_ns(RankTopology const& topo) {
+    auto const& local = topo.local();
+    return std::ranges::all_of(topo.ranks(), [&](RankInfo const& r) {
+        return r.node_id == local.node_id && r.mount_ns != 0
+               && r.mount_ns == local.mount_ns && r.uid == local.uid;
+    });
 }
 
 }  // namespace
@@ -180,6 +191,12 @@ TEST(RankTopologyLocal, EncodeDecodeRankInfo) {
     }
 }
 
+TEST(RankTopologyLocal, DecodeRejectsInvalidFsType) {
+    auto info = make_info(0, 7);
+    info.spill_dir.fs_type = static_cast<FsType>(99);
+    EXPECT_THROW(std::ignore = RankInfo::decode(info.encode()), std::runtime_error);
+}
+
 TEST(RankTopologyLocal, DecodeRejectsShortPayload) {
     auto bytes = make_info(0, 7).encode();
     bytes.pop_back();
@@ -233,7 +250,7 @@ TEST(RankTopologyLocal, GroupsRanksByNode) {
 TEST(RankTopology, CreateWithoutDisk) {
     auto const& comm = GlobalEnvironment->comm_;
     auto br = create_br();
-    auto const topo = RankTopology::create(comm, br, 0);
+    auto const topo = RankTopology::create(comm, br.get(), 0);
 
     ASSERT_EQ(topo->ranks().size(), static_cast<std::size_t>(comm->nranks()));
     EXPECT_EQ(topo->local().rank, comm->rank());
@@ -262,18 +279,24 @@ TEST(RankTopology, CreateWithoutDisk) {
         EXPECT_FALSE(topo->can_read_spill_files(r));
     }
 
-    // All test ranks run on this machine.
     auto const local_ranks = topo->node_local_ranks();
-    EXPECT_EQ(local_ranks.size(), static_cast<std::size_t>(comm->nranks()));
     EXPECT_TRUE(std::ranges::is_sorted(local_ranks));
     EXPECT_EQ(local_ranks[topo->local_rank_idx()], comm->rank());
+    // Ranks on this node are exactly those with this node id.
+    EXPECT_EQ(
+        local_ranks.size(),
+        static_cast<std::size_t>(std::ranges::count(
+            topo->ranks() | std::views::transform(&RankInfo::node_id),
+            topo->local().node_id
+        ))
+    );
 }
 
 TEST(RankTopology, CreateWithDisk) {
     auto const& comm = GlobalEnvironment->comm_;
     TempDir dir;  // Declared before `br` so it outlives the buffer resource.
     auto br = create_br(dir.path());
-    auto const topo = RankTopology::create(comm, br, 0);
+    auto const topo = RankTopology::create(comm, br.get(), 0);
 
     // The test temp dir may itself be on a network filesystem.
     auto const& local = topo->local();
@@ -297,19 +320,30 @@ TEST(RankTopology, CreateWithDisk) {
         // Every rank sees every other rank's canonical spill directory. Each rank has
         // its own temp dir, so only the local one can be checked against `dir`.
         EXPECT_TRUE(topo->info(r).spill_dir.path.is_absolute());
-        // All test ranks run on this machine, so they share the node and, in these tests,
-        // the mount namespace.
+        // Whether two spill directories are on the same mount depends on each rank's
+        // temp dir, so compare against the exchanged mount IDs.
+        EXPECT_EQ(
+            topo->same_spill_mount(r, comm->rank()),
+            topo->info(r).spill_dir.mount_id == local.spill_dir.mount_id
+        );
+    }
+
+    // Visibility also needs one node, one known mount namespace and one user. Skip when
+    // the ranks are spread over nodes or containers.
+    if (!all_ranks_share_node_and_mount_ns(*topo)) {
+        GTEST_SKIP() << "ranks do not share a node, mount namespace and uid";
+    }
+    for (Rank r = 0; r < comm->nranks(); ++r) {
         EXPECT_TRUE(topo->can_read_spill_files(r));
         EXPECT_TRUE(topo->can_read_spill_files(r, comm->rank()));
-        EXPECT_TRUE(topo->same_spill_mount(r, comm->rank()));
     }
 }
 
 TEST(RankTopology, CreateTwiceWithTheSameOpID) {
     auto const& comm = GlobalEnvironment->comm_;
     auto br = create_br();
-    auto const first = RankTopology::create(comm, br, 0);
-    auto const second = RankTopology::create(comm, br, 0);
+    auto const first = RankTopology::create(comm, br.get(), 0);
+    auto const second = RankTopology::create(comm, br.get(), 0);
     ASSERT_EQ(first->ranks().size(), second->ranks().size());
     for (Rank r = 0; r < comm->nranks(); ++r) {
         EXPECT_EQ(first->info(r).node_id, second->info(r).node_id);
@@ -322,7 +356,7 @@ TEST(RankTopology, CreateSingleRank) {
         std::make_shared<ProgressThread>(), Logger::from_options(config::Options{})
     );
     auto br = create_br();
-    auto const topo = RankTopology::create(comm, br, 0);
+    auto const topo = RankTopology::create(comm, br.get(), 0);
     ASSERT_EQ(topo->ranks().size(), std::size_t{1});
     EXPECT_TRUE(std::ranges::equal(topo->node_local_ranks(), std::array<Rank, 1>{0}));
     EXPECT_EQ(topo->local().rank, 0);

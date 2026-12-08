@@ -11,7 +11,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <vector>
 
 #include <rapidsmpf/communicator/communicator.hpp>
@@ -27,32 +26,12 @@ class BufferResource;
  * share its node, and whether another rank can read the spill files it writes. The latter
  * is the basis for handing disk buffers over by path instead of sending their bytes.
  *
- * Spill-file visibility is decided by a rule, not by testing files. The owner of the
- * files must have a `DiskResource`. Another rank, the `reader`, can read them if it runs
- * as the same user (spill directories are only accessible to their owner) and either
- *  - is on the same node and in the same mount namespace as the owner (the reader needs
- *    no `DiskResource` of its own), or
- *  - has its spill directory on the same network mount as the owner (same filesystem
- *    type, source, mount root and mount point), so the reader needs a `DiskResource` too.
- *
- * Whether a file can be moved between two spill directories with `rename(2)` is a
- * different question, which `same_spill_mount()` answers: `rename` fails across mounts,
- * even two bind mounts of one filesystem.
- *
- * The spill directory is classified by its canonical path (symlinks resolved), because
- * that is where the files are. A node-local symlink into a network mount is therefore
- * classified by the mount it points to. Visibility holds for the canonical path only, so
- * a rank that hands over a file must send the canonical path (the canonical directory
- * from `std::filesystem::weakly_canonical()`, joined with the file name), not the
- * spelling of `DiskResource::directory()`.
- *
- * The rule can be wrong, for example when two mount namespaces bind-mount the same
- * directory. Users of the result must be able to fall back to sending the data.
- *
- * Visibility is a feasibility check, not a cost estimate: reading a file can still be
- * slower than sending the bytes (e.g. an NVMe on another PCIe root complex through GDS),
- * or faster, since a buffer on disk was spilled under memory pressure and may not be
- * cheap to unspill. A user that hands files over decides whether it pays off.
+ * Spill-file visibility is decided by a rule, not by testing files, so it can be wrong
+ * (for example when two mount namespaces bind-mount the same directory). Users of the
+ * result must be able to fall back to sending the data. The rule, the canonical-path
+ * requirement and the feasibility caveats are documented on `can_read_spill_files()`.
+ * Whether files can be moved between two spill directories with `rename(2)` is a
+ * different question, see `same_spill_mount()`.
  *
  * Ownership: the topology should not live in `BufferResource` (often created per test or
  * use) or the communicator (long-running). The intended owner is a runtime object next to
@@ -91,6 +70,12 @@ class RankTopology {
         /// to see the same files at the same canonical absolute paths (symlinks
         /// resolved), on any node. That is not a guarantee, see the fallback note on
         /// `RankTopology`.
+        ///
+        /// The mount source is part of the hash, so the same export spelled differently
+        /// on different nodes (`srv:/export`, `srv.domain:/export`, `10.0.0.1:/export`,
+        /// or a Lustre source with its NIDs in another order) gives different
+        /// fingerprints. This only causes false negatives: if ranks that should share
+        /// spill files do not, compare the mount sources first.
         ///
         /// For a local mount it is a hash of the filesystem type, the mount ID and the
         /// device number. Mount IDs are only unique within a mount namespace, so the
@@ -241,9 +226,7 @@ class RankTopology {
      * @return The topology, identical on every rank except for which rank is local.
      */
     [[nodiscard]] static std::shared_ptr<RankTopology> create(
-        std::shared_ptr<Communicator> const& comm,
-        BufferResource* br,
-        OpID op_id
+        std::shared_ptr<Communicator> const& comm, BufferResource* br, OpID op_id
     );
 
     /**
@@ -311,6 +294,10 @@ class RankTopology {
      *
      * A node is a kernel instance, so containers on the same machine are on the same
      * node even though they may not share a hostname or a mount namespace.
+     *
+     * This means "same kernel" only. It does not imply that the two ranks can use
+     * node-local IPC (Unix sockets, pids, file descriptor passing), which also needs the
+     * same network and PID namespaces and the same user.
      *
      * @param a A rank.
      * @param b A rank.

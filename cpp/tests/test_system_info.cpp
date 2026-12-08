@@ -396,6 +396,7 @@ TEST(MountsTest, ParsesAllMountsAndSkipsMalformedRows) {
 TEST(MountsTest, IsNetworkFs) {
     for (auto const* type :
          {"nfs",
+          "nfs3",
           "nfs4",
           "cifs",
           "lustre",
@@ -404,12 +405,15 @@ TEST(MountsTest, IsNetworkFs) {
           "orangefs",
           "pvfs2",
           "fuse.sshfs",
+          "fuse.ceph",
           "fuse.juicefs"})
     {
         EXPECT_TRUE(is_network_fs(type)) << type;
     }
     // Local, pseudo and other FUSE filesystems, and the autofs trigger, are not network.
-    for (auto const* type : {"ext4", "tmpfs", "proc", "fuse.portal", "autofs", ""}) {
+    for (auto const* type :
+         {"ext4", "tmpfs", "proc", "fuse.portal", "autofs", "9p", "virtiofs", ""})
+    {
         EXPECT_FALSE(is_network_fs(type)) << type;
     }
 }

@@ -267,26 +267,13 @@ std::uint64_t get_host_memory_per_gpu() {
     return ret;
 }
 
+// `9p` and `virtiofs` (VM shared directories) are left out on purpose.
 bool is_network_fs(std::string_view fs_type) noexcept {
-    static constexpr std::array<std::string_view, 18> network_fs_types{
-        "nfs",
-        "nfs4",
-        "cifs",
-        "smb3",
-        "smbfs",
-        "ceph",
-        "lustre",
-        "gpfs",
-        "beegfs",
-        "glusterfs",
-        "afs",
-        "wekafs",
-        "orangefs",
-        "pvfs2",
-        "fuse.glusterfs",
-        "fuse.juicefs",
-        "fuse.sshfs",
-        "fuse.s3fs"
+    static constexpr std::array<std::string_view, 20> network_fs_types{
+        "nfs",        "nfs3",     "nfs4",  "cifs",      "smb3",           "smbfs",
+        "ceph",       "lustre",   "gpfs",  "beegfs",    "glusterfs",      "afs",
+        "wekafs",     "orangefs", "pvfs2", "fuse.ceph", "fuse.glusterfs", "fuse.juicefs",
+        "fuse.sshfs", "fuse.s3fs"
     };
     return contains(network_fs_types, fs_type);
 }
