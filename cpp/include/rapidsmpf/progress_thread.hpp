@@ -168,7 +168,13 @@ class ProgressThread {
     ~ProgressThread();
 
     /**
-     * @brief Stop the thread, blocking until all functions are done.
+     * @brief Stop the thread.
+     *
+     * Blocks until the current iteration of the event loop is done and the thread has
+     * exited, also when called concurrently or repeatedly. Afterwards, `remove_function`
+     * returns without waiting, `add_function` throws, and functions that are not done are
+     * never called again. These functions are not failed, so their error callbacks are
+     * not called.
      */
     void stop();
 
@@ -187,6 +193,7 @@ class ProgressThread {
      * @return The unique ID of the function that was registered.
      *
      * @throws Rethrows the exception that made the progress thread fail, if any.
+     * @throws std::logic_error if the progress thread is stopped.
      */
     FunctionID add_function(Function&& function, ErrorCallback&& on_error = nullptr);
 
@@ -194,8 +201,9 @@ class ProgressThread {
      * @brief Remove a function and stop processing it as part of the event loop.
      *
      * This function blocks until the function is done (returning `ProgressState::Done`)
-     * or has failed. The exception of a failed function is not rethrown, it is reported
-     * to the function's error callback instead.
+     * or has failed, or until the progress thread is paused, stopped or failed. The
+     * exception of a failed function is not rethrown, it is reported to the function's
+     * error callback instead.
      *
      * @param function_id The unique function ID returned by `add_function`.
      *
@@ -249,6 +257,20 @@ class ProgressThread {
     std::shared_ptr<Statistics> statistics_;
     std::exception_ptr thread_error_{};  ///< Set if the progress thread itself failed.
     bool active_{false};
+    bool stopped_{false};  ///< Set by `stop()`, the thread never runs again.
+
+    // We use two mutexes:
+    //  - `control_mutex_` guards the transitions between running, paused and stopped,
+    //    which change both the event loop and the status of the progress thread. It is
+    //    always taken before `mutex_`.
+    //  - `mutex_` guards the registered functions and the status of the progress
+    //    thread (running, stopped, failed), which the event loop shares. The event loop
+    //    holds it while it runs the functions.
+    // One mutex is not enough because `pause` and `stop` wait for the event loop, so
+    // they must change `thread_` without holding `mutex_` and then update `active_`
+    // under it. Without `control_mutex_`, other calls could interleave between the two
+    // steps and, e.g., leave `active_` true while `thread_` is paused.
+    std::mutex control_mutex_;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     FunctionIndex next_function_id_{0};
