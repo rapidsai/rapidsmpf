@@ -182,6 +182,11 @@ rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables(
     between checks and supports time units, e.g. `us` or `ms`. If no unit is
     specified, seconds are assumed. Use `"disabled"` to disable periodic spill checks.
 
+    The thread also spills to make room for received messages that do not fit
+    (`receive-headroom-requests` in the statistics). With periodic spill checks
+    disabled, nothing spills for them, and a message that does not fit waits until an
+    allocation succeeds or the allocation timeout forces it.
+
 - **`disk_spill_dir`**
   - **Environment Variable**: `RAPIDSMPF_DISK_SPILL_DIR`
   - **Default**: `false`

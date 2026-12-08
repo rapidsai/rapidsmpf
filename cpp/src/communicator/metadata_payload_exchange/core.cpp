@@ -3,8 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cstdint>
+#include <vector>
+
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
 #include <rapidsmpf/error.hpp>
+#include <rapidsmpf/utils/misc.hpp>
 
 namespace rapidsmpf::communicator {
 
@@ -36,15 +40,25 @@ void MetadataPayloadExchange::Message::set_data(std::unique_ptr<Buffer> buffer) 
     data_ = std::move(buffer);
 }
 
-std::unique_ptr<Buffer> default_allocate_buffer(
-    BufferResource* br,
-    std::size_t size,
-    MetadataPayloadExchange::AllocationMode mode,
+HeadroomRequestingAllocator::HeadroomRequestingAllocator(
     ReservationContext reservation_context
+)
+    : reservation_context_{reservation_context} {}
+
+std::unique_ptr<Buffer> HeadroomRequestingAllocator::operator()(
+    BufferResource* br, std::size_t size, MetadataPayloadExchange::AllocationMode mode
 ) {
-    auto res = br->try_reserve(size, ADDRESSABLE_MEMORY_TYPES, reservation_context);
+    auto res = br->try_reserve(size, ADDRESSABLE_MEMORY_TYPES, reservation_context_);
     if (!res.has_value()) {
         if (mode == MetadataPayloadExchange::AllocationMode::MAY_FAIL) {
+            if (requester_.request(
+                    br->spill_manager(),
+                    safe_cast<std::int64_t>(size),
+                    ADDRESSABLE_MEMORY_TYPES
+                ))
+            {
+                br->statistics()->add_stat("receive-headroom-requests", 1);
+            }
             return nullptr;
         }
         RAPIDSMPF_EXPECTS(
@@ -55,10 +69,11 @@ std::unique_ptr<Buffer> default_allocate_buffer(
         );
         // Fall back to overbooking host memory as a last resort.
         res = br->reserve(
-                    MemoryType::HOST, size, AllowOverbooking::YES, reservation_context
+                    MemoryType::HOST, size, AllowOverbooking::YES, reservation_context_
         )
                   .first;
     }
+    requester_.reset();
     return br->make_buffer(br->stream_pool()->get_stream(), std::move(*res));
 }
 
