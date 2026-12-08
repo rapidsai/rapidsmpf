@@ -42,7 +42,7 @@ namespace rapidsmpf::communicator {
  *     std::shared_ptr<Communicator> comm,
  *     OpID op_id,
  *     std::vector<Rank> peers,
- *     MetadataPayloadExchange::AllocateBufferFn allocate_buffer_fn,
+ *     MetadataPayloadExchange::ReceiveBufferPolicy receive_buffer_policy,
  *     Duration allocation_timeout,
  *     BufferResource* br
  * );
@@ -67,9 +67,9 @@ namespace rapidsmpf::communicator {
  *
  * Only then can the exchange be destroyed and its operation ID be reused.
  *
- * Receive buffers are allocated with `allocate_buffer_fn`, which is called on the
- * thread calling `progress()` and must not block or spill. Implementations follow
- * these rules:
+ * Receive buffers are allocated with `ReceiveBufferPolicy::allocate`, which is called
+ * on the thread calling `progress()` and must not block or spill. Implementations
+ * follow these rules:
  * - When called with `AllocationMode::MAY_FAIL`, the allocator may return `nullptr` to
  *   indicate that memory is not available right now. The message is kept and the
  *   allocation is retried on later calls to `progress()`. A message is never dropped
@@ -83,13 +83,16 @@ namespace rapidsmpf::communicator {
  *   a message can wait longer while other allocations keep succeeding.
  * - The order in which pending allocations are retried is implementation defined.
  *
- * Payloads at rest may live on disk:
- * - When `br` has a disk resource, implementations may move the payload of a message
- *   whose receive buffer was forced by the timeout to disk before the message is
- *   delivered, so received messages may be disk-backed. The move blocks `progress()`
- *   while the payload is written. Without a disk resource, the payload is delivered in
- *   the forced buffer.
- * - Only payloads in `sendable_memory_types()` of their destination can be sent.
+ * A forced receive buffer may overbook memory. If
+ * `ReceiveBufferPolicy::on_forced_receive` is set, it is called on the thread calling
+ * `progress()` with the received payload of each message whose receive buffer was forced,
+ * before the message is delivered, and returns the payload to deliver, for example a copy
+ * in a lower memory type (see `MoveForcedReceiveToDisk`). `progress()` blocks while it
+ * runs. Without it, the payload is delivered in the forced buffer. An exception thrown by
+ * it propagates out of `progress()` and is a fatal, unrecoverable error, like one thrown
+ * by the allocator.
+ *
+ * Only payloads in `sendable_memory_types()` of their destination can be sent.
  */
 class MetadataPayloadExchange {
   public:
@@ -116,6 +119,36 @@ class MetadataPayloadExchange {
      */
     using AllocateBufferFn = std::function<
         std::unique_ptr<Buffer>(BufferResource*, std::size_t, AllocationMode)>;
+
+    /**
+     * @brief How an exchange allocates receive buffers and handles forced receives.
+     *
+     * A receive buffer is forced when it is allocated with
+     * `AllocationMode::MUST_SUCCEED`, which may overbook memory.
+     */
+    struct ReceiveBufferPolicy {
+        /**
+         * @brief Allocates receive buffers, see `AllocateBufferFn`. Must not be empty.
+         */
+        AllocateBufferFn allocate;
+
+        /**
+         * @brief Optional function called with the received payload of a message whose
+         * receive buffer was forced, before the message is delivered.
+         *
+         * The exchange calls it with its own buffer resource and the received payload,
+         * and delivers the returned payload, which must not be `nullptr`. It may return
+         * the payload unchanged or replace it, for example with the payload moved to
+         * another memory type. It consumes `buffer` only on success: if it throws,
+         * `buffer` must be left intact. Throwing is a fatal, unrecoverable error for the
+         * exchange.
+         *
+         * If empty, the payload is delivered in the forced receive buffer.
+         */
+        std::function<
+            std::unique_ptr<Buffer>(BufferResource* br, std::unique_ptr<Buffer>&& buffer)>
+            on_forced_receive{};
+    };
 
     /**
      * @brief What happens to an outgoing message once it has been sent.
@@ -384,6 +417,44 @@ class HeadroomRequestingAllocator {
   private:
     ReservationContext reservation_context_;
     SpillManager::HeadroomRequester requester_;
+};
+
+/**
+ * @brief A forced-receive function of a `MetadataPayloadExchange` that moves the payload
+ * to disk.
+ *
+ * See `MetadataPayloadExchange::ReceiveBufferPolicy::on_forced_receive`. Moves the
+ * payload of a message whose receive buffer was forced to disk, which frees the forced,
+ * possibly overbooked, memory. The move blocks until the payload is written. Records
+ * the moved bytes in the `metadata-payload-exchange-moved-to-disk` statistic of `br`.
+ *
+ * The payload is returned unchanged if `br` has no disk resource or if no disk space
+ * can be reserved. If the move throws, the payload is left intact.
+ */
+class MoveForcedReceiveToDisk {
+  public:
+    /**
+     * @brief Construct a forced-receive function.
+     *
+     * @param reservation_context Opaque telemetry attribution token attached to the disk
+     * reservations.
+     */
+    explicit MoveForcedReceiveToDisk(ReservationContext reservation_context = {});
+
+    /**
+     * @brief Move a forced payload to disk, if possible, see
+     * `MetadataPayloadExchange::ReceiveBufferPolicy::on_forced_receive`.
+     *
+     * @param br The buffer resource of the exchange.
+     * @param buffer The received payload. Only consumed if it is moved to disk.
+     * @return The on-disk payload if it was moved, otherwise @p buffer unchanged.
+     */
+    [[nodiscard]] std::unique_ptr<Buffer> operator()(
+        BufferResource* br, std::unique_ptr<Buffer>&& buffer
+    ) const;
+
+  private:
+    ReservationContext reservation_context_;
 };
 
 }  // namespace rapidsmpf::communicator

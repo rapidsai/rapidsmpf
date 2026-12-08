@@ -77,4 +77,25 @@ std::unique_ptr<Buffer> HeadroomRequestingAllocator::operator()(
     return br->make_buffer(br->stream_pool()->get_stream(), std::move(*res));
 }
 
+MoveForcedReceiveToDisk::MoveForcedReceiveToDisk(ReservationContext reservation_context)
+    : reservation_context_{reservation_context} {}
+
+std::unique_ptr<Buffer> MoveForcedReceiveToDisk::operator()(
+    BufferResource* br, std::unique_ptr<Buffer>&& buffer
+) const {
+    if (br->disk_resource() == nullptr) {
+        return std::move(buffer);
+    }
+    auto const size = buffer->size;
+    auto reservation = br->try_reserve(size, MemoryType::DISK, reservation_context_);
+    if (!reservation.has_value()) {
+        return std::move(buffer);
+    }
+    // `move()` only consumes `buffer` on success, so it is left intact if the move
+    // throws.
+    auto ret = br->move(std::move(buffer), *reservation);
+    br->statistics()->add_bytes_stat("metadata-payload-exchange-moved-to-disk", size);
+    return ret;
+}
+
 }  // namespace rapidsmpf::communicator
