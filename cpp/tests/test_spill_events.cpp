@@ -340,6 +340,7 @@ TEST(SpillEvents, ReasonNames) {
     EXPECT_STREQ(to_string(SpillReason::SHUFFLE_PLACEMENT), "SHUFFLE_PLACEMENT");
     EXPECT_STREQ(to_string(SpillReason::FORCED_RECEIVE), "FORCED_RECEIVE");
     EXPECT_STREQ(to_string(SpillReason::PERIODIC), "PERIODIC");
+    EXPECT_STREQ(to_string(SpillReason::HEADROOM_REQUEST), "HEADROOM_REQUEST");
 }
 
 }  // namespace

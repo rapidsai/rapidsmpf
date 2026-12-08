@@ -25,6 +25,7 @@
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
 #include <rapidsmpf/memory/reservation_events.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/statistics.hpp>
 
 #include "environment.hpp"
@@ -631,13 +632,20 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomForReceives) {
     constexpr std::size_t data_size = 1024;
 
     auto recv_br = br_at_limits(*mr);
+    auto const receiver = ReservationContextCreator{}.create();
     // Frees device memory by raising its limit, as spilling device data would.
     std::atomic<int> device_spills{0};
     std::atomic<int> host_spills{0};
+    std::atomic<int> misattributed_spills{0};
     auto const fid = recv_br->spill_manager().add_spill_function(
         [&](std::size_t amount,
             MemoryType mem_type,
-            SpillRecorder const&) -> std::size_t {
+            SpillRecorder const& recorder) -> std::size_t {
+            if (recorder.reason() != SpillReason::HEADROOM_REQUEST
+                || recorder.trigger() != receiver)
+            {
+                ++misattributed_spills;
+            }
             if (mem_type != MemoryType::DEVICE) {
                 ++host_spills;
                 return 0;
@@ -655,7 +663,7 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomForReceives) {
 
     // The allocator never spills, and the timeout is an hour: only its headroom
     // requests make room.
-    communicator::HeadroomRequestingAllocator allocator;
+    communicator::HeadroomRequestingAllocator allocator{receiver};
     std::atomic<int> num_forced{0};
     reset_exchange(
         [&](BufferResource* resource, std::size_t size, AllocationMode mode) {
@@ -679,6 +687,7 @@ TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomForReceives) {
     }
     EXPECT_EQ(num_forced, 0);
     EXPECT_GE(device_spills, 1);
+    EXPECT_EQ(misattributed_spills, 0);
     // Every device round freed memory, so host was never asked.
     EXPECT_EQ(host_spills, 0);
     received.clear();

@@ -28,6 +28,8 @@
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/pinned_memory_resource.hpp>
+#include <rapidsmpf/memory/reservation_events.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/shuffler/shuffler.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -819,6 +821,98 @@ TEST(SpillManager, HeadroomRequestIsHandledWithoutADeficit) {
     {
         std::lock_guard lock(mutex);
         EXPECT_EQ(calls, 1);
+    }
+    manager.remove_spill_function(fid);
+}
+
+TEST(SpillManager, HeadroomRequestSpillIsAttributedToTheRequester) {
+    auto [br, limit] = br_at_device_limit(std::chrono::hours{1});
+    auto& manager = br->spill_manager();
+    auto const trigger = ReservationContextCreator{}.create();
+    std::mutex mutex;
+    std::vector<std::pair<SpillReason, ReservationContext>> causes;
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t amount,
+            MemoryType,
+            SpillRecorder const& recorder) -> std::size_t {
+            std::lock_guard lock(mutex);
+            causes.emplace_back(recorder.reason(), recorder.trigger());
+            limit += safe_cast<std::int64_t>(amount);
+            br->set_memory_limit(MemoryType::DEVICE, limit);
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    SpillManager::HeadroomRequester requester;
+    EXPECT_EQ(
+        requester.request(manager, 10_KiB, device_only, trigger), MemoryType::DEVICE
+    );
+    ASSERT_TRUE(wait_until_handled(requester));
+    {
+        std::lock_guard lock(mutex);
+        ASSERT_EQ(causes.size(), 1);
+        EXPECT_EQ(causes[0].first, SpillReason::HEADROOM_REQUEST);
+        EXPECT_EQ(causes[0].second, trigger);
+    }
+    manager.remove_spill_function(fid);
+}
+
+TEST(SpillManager, HeadroomRoundIsAttributedToItsLargestRequest) {
+    auto [br, limit] = br_at_device_limit(std::chrono::hours{1});
+    auto& manager = br->spill_manager();
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool released{false};
+    std::vector<ReservationContext> triggers;
+    // The first spill blocks until released, so that the test can make requests
+    // while it runs.
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t amount,
+            MemoryType,
+            SpillRecorder const& recorder) -> std::size_t {
+            std::unique_lock lock(mutex);
+            triggers.push_back(recorder.trigger());
+            cv.notify_all();
+            cv.wait(lock, [&] { return released; });
+            limit += safe_cast<std::int64_t>(amount);
+            br->set_memory_limit(MemoryType::DEVICE, limit);
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    SpillManager::HeadroomRequester first;
+    EXPECT_EQ(first.request(manager, 4_KiB, device_only), MemoryType::DEVICE);
+    {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return !triggers.empty(); });
+    }
+    // These share the next round, which is attributed to the first of the largest.
+    ReservationContextCreator creator;
+    std::array const contexts{creator.create(), creator.create(), creator.create()};
+    std::array<SpillManager::HeadroomRequester, 3> later;
+    EXPECT_EQ(
+        later[0].request(manager, 5_KiB, device_only, contexts[0]), MemoryType::DEVICE
+    );
+    EXPECT_EQ(
+        later[1].request(manager, 20_KiB, device_only, contexts[1]), MemoryType::DEVICE
+    );
+    EXPECT_EQ(
+        later[2].request(manager, 20_KiB, device_only, contexts[2]), MemoryType::DEVICE
+    );
+    {
+        std::lock_guard lock(mutex);
+        released = true;
+    }
+    cv.notify_all();
+    for (auto const& requester : later) {
+        ASSERT_TRUE(wait_until_handled(requester));
+    }
+    {
+        std::lock_guard lock(mutex);
+        ASSERT_EQ(triggers.size(), 2);
+        EXPECT_EQ(triggers[1], contexts[1]);
     }
     manager.remove_spill_function(fid);
 }

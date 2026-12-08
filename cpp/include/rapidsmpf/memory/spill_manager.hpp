@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <utility>
 
 #include <rapidsmpf/memory/memory_type.hpp>
@@ -227,6 +228,8 @@ class SpillManager {
          * @param headroom The headroom (in bytes).
          * @param mem_types The memory types to make room in, in order of preference.
          * Types that the buffer resource cannot reserve are skipped.
+         * @param trigger Who asks for the headroom, recorded as the trigger of the
+         * spills made for it, see `SpillReason::HEADROOM_REQUEST`.
          * @return The memory type asked, or `std::nullopt` if none was asked.
          *
          * @throws std::invalid_argument if @p mem_types contains a memory type with no
@@ -236,7 +239,8 @@ class SpillManager {
         std::optional<MemoryType> request(
             SpillManager& spill_manager,
             std::int64_t headroom,
-            std::span<MemoryType const> mem_types
+            std::span<MemoryType const> mem_types,
+            ReservationContext trigger = {}
         );
 
         /**
@@ -322,6 +326,9 @@ class SpillManager {
      *
      * @param headroom The target amount of headroom (in bytes).
      * @param mem_type The memory type to make headroom in.
+     * @param trigger Who asks for the headroom. The round's spill is recorded with
+     * `SpillReason::HEADROOM_REQUEST` and the trigger of the round's largest request,
+     * the first of equal ones.
      * @return The round that handles this request, or `std::nullopt` if nothing was
      * recorded because there is no periodic spill thread, the thread has failed, or
      * @p headroom is not positive. The request has been handled once `rounds_handled` of
@@ -331,7 +338,7 @@ class SpillManager {
      * into, i.e. `MemoryType::DISK`.
      */
     std::optional<std::uint64_t> request_headroom(
-        std::int64_t headroom, MemoryType mem_type
+        std::int64_t headroom, MemoryType mem_type, ReservationContext trigger
     );
 
     /**
@@ -346,6 +353,8 @@ class SpillManager {
         /// Largest headroom requested since the spill thread last took the target,
         /// zero if none.
         std::int64_t target{0};
+        /// Who asked for `target`, the first if several asked for the same amount.
+        ReservationContext trigger{};
         /// Rounds started.
         std::uint64_t rounds_taken{0};
         /// Rounds handled, at most one less than `rounds_taken`.
@@ -410,24 +419,30 @@ class SpillManager {
      *
      * @param mem_type The memory type to make headroom in.
      * @param headroom The headroom to make, see `request_headroom()`.
+     * @param reason Why the check spills, see `spill_to_make_headroom()`.
+     * @param trigger Who the check spills for, see `spill_to_make_headroom()`.
      * @param failures Consecutive failed checks of @p mem_type. Only the first failure
      * of a streak, and its end, are reported.
      * @return The result of `spill_to_make_headroom()`, or `{headroom, 0}` if a spill
      * function threw.
      */
     HeadroomResult periodic_spill(
-        MemoryType mem_type, std::int64_t headroom, std::size_t& failures
+        MemoryType mem_type,
+        std::int64_t headroom,
+        SpillReason reason,
+        ReservationContext trigger,
+        std::size_t& failures
     ) noexcept;
 
     /**
      * @brief Take the headroom target of @p mem_type for one periodic check.
      *
      * @param mem_type The memory type.
-     * @return The target and, if it is positive, the round it starts.
+     * @return The target, the round it starts if it is positive, and who asked for
+     * it (see `HeadroomRequests::trigger`).
      */
-    std::pair<std::int64_t, std::optional<std::uint64_t>> take_headroom_request(
-        MemoryType mem_type
-    );
+    std::tuple<std::int64_t, std::optional<std::uint64_t>, ReservationContext>
+    take_headroom_request(MemoryType mem_type);
 
     std::optional<Duration> periodic_spill_check_;
     std::optional<detail::PausableThreadLoop> periodic_spill_thread_;

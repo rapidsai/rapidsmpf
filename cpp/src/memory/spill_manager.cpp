@@ -13,6 +13,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 
 #include <rapidsmpf/error.hpp>
@@ -47,9 +48,13 @@ SpillManager::SpillManager(
             // Only the spill thread touches `failures`.
             [this, failures = PerMemoryType<std::size_t>{}]() mutable {
                 for (auto const mem_type : ADDRESSABLE_MEMORY_TYPES) {
-                    auto const [headroom, round] = take_headroom_request(mem_type);
-                    auto const result =
-                        periodic_spill(mem_type, headroom, failures[mem_type]);
+                    auto const [headroom, round, trigger] =
+                        take_headroom_request(mem_type);
+                    auto const reason = round.has_value() ? SpillReason::HEADROOM_REQUEST
+                                                          : SpillReason::PERIODIC;
+                    auto const result = periodic_spill(
+                        mem_type, headroom, reason, trigger, failures[mem_type]
+                    );
                     if (round.has_value()) {
                         std::lock_guard const lock(headroom_requests_mutex_);
                         auto& requests = headroom_requests_[mem_type];
@@ -83,11 +88,15 @@ SpillManager::SpillManager(
 }
 
 SpillManager::HeadroomResult SpillManager::periodic_spill(
-    MemoryType mem_type, std::int64_t headroom, std::size_t& failures
+    MemoryType mem_type,
+    std::int64_t headroom,
+    SpillReason reason,
+    ReservationContext trigger,
+    std::size_t& failures
 ) noexcept {
     HeadroomResult result{};
     try {
-        result = spill_to_make_headroom(headroom, mem_type, SpillReason::PERIODIC);
+        result = spill_to_make_headroom(headroom, mem_type, reason, trigger);
     } catch (...) {
         // A spill function threw, e.g. because a buffer could not be allocated in the
         // memory type it spills to. The spill functions leave data they could not move
@@ -123,16 +132,16 @@ SpillManager::HeadroomResult SpillManager::periodic_spill(
     return result;
 }
 
-std::pair<std::int64_t, std::optional<std::uint64_t>> SpillManager::take_headroom_request(
-    MemoryType mem_type
-) {
+std::tuple<std::int64_t, std::optional<std::uint64_t>, ReservationContext>
+SpillManager::take_headroom_request(MemoryType mem_type) {
     std::lock_guard const lock(headroom_requests_mutex_);
     auto& requests = headroom_requests_[mem_type];
     auto const headroom = std::exchange(requests.target, 0);
+    auto const trigger = std::exchange(requests.trigger, ReservationContext{});
     if (headroom <= 0) {
-        return {0, std::nullopt};
+        return {0, std::nullopt, ReservationContext{}};
     }
-    return {headroom, ++requests.rounds_taken};
+    return {headroom, ++requests.rounds_taken, trigger};
 }
 
 SpillManager::~SpillManager() {
@@ -199,7 +208,7 @@ void SpillManager::pause_unless_requested_unsafe() {
 }
 
 std::optional<std::uint64_t> SpillManager::request_headroom(
-    std::int64_t headroom, MemoryType mem_type
+    std::int64_t headroom, MemoryType mem_type, ReservationContext trigger
 ) {
     expect_spillable(mem_type);
     // A failed thread never handles a round, so record nothing.
@@ -212,7 +221,10 @@ std::optional<std::uint64_t> SpillManager::request_headroom(
     {
         std::lock_guard const lock(headroom_requests_mutex_);
         auto& requests = headroom_requests_[mem_type];
-        requests.target = std::max(requests.target, headroom);
+        if (headroom > requests.target) {
+            requests.target = headroom;
+            requests.trigger = trigger;
+        }
         // The next round taken includes this target.
         round = requests.rounds_taken + 1;
     }
@@ -320,7 +332,8 @@ SpillManager::HeadroomResult SpillManager::spill_to_make_headroom(
 std::optional<MemoryType> SpillManager::HeadroomRequester::request(
     SpillManager& spill_manager,
     std::int64_t headroom,
-    std::span<MemoryType const> mem_types
+    std::span<MemoryType const> mem_types,
+    ReservationContext trigger
 ) {
     std::ranges::for_each(mem_types, expect_spillable);
     if (spill_manager_ == nullptr) {
@@ -393,7 +406,7 @@ std::optional<MemoryType> SpillManager::HeadroomRequester::request(
                 continue;
             }
         }
-        auto const round = spill_manager.request_headroom(headroom, mem_type);
+        auto const round = spill_manager.request_headroom(headroom, mem_type, trigger);
         if (!round.has_value()) {
             return std::nullopt;  // No working periodic spill thread.
         }

@@ -59,6 +59,7 @@ cdef extern from "<rapidsmpf/memory/spill_events.hpp>" namespace "rapidsmpf":
         SHUFFLE_PLACEMENT
         FORCED_RECEIVE
         PERIODIC
+        HEADROOM_REQUEST
 
     cdef cppclass cpp_SpillEvent "rapidsmpf::SpillEvent":
         int64_t start_ns

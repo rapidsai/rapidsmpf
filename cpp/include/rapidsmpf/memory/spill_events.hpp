@@ -27,6 +27,9 @@ enum class SpillReason : std::uint8_t {
     SHUFFLE_PLACEMENT,  ///< Placing an incoming shuffle chunk outside device memory.
     FORCED_RECEIVE,  ///< Moving a forced receive buffer to disk.
     PERIODIC,  ///< The periodic spill thread of a `SpillManager`.
+    /// The periodic spill thread making headroom requested through a
+    /// `SpillManager::HeadroomRequester`, e.g. after a failed receive allocation.
+    HEADROOM_REQUEST,
 };
 
 /**
@@ -49,6 +52,8 @@ constexpr char const* to_string(SpillReason reason) noexcept {
         return "FORCED_RECEIVE";
     case SpillReason::PERIODIC:
         return "PERIODIC";
+    case SpillReason::HEADROOM_REQUEST:
+        return "HEADROOM_REQUEST";
     }
     return "UNKNOWN";
 }
@@ -78,6 +83,7 @@ struct SpillEvent {
     SpillReason reason;  ///< Why the move happened.
     /// Who caused the move. Unattributed when no operator call started it, i.e. on
     /// background threads (`PERIODIC`, `FORCED_RECEIVE`) or when the initiator gave none.
+    /// For `HEADROOM_REQUEST`, the requester with the largest headroom in the round.
     ReservationContext trigger;
     /// Who held the moved data, as recorded by the container that stored it.
     ReservationContext owner;

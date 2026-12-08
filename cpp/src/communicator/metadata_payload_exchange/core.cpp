@@ -54,7 +54,8 @@ std::unique_ptr<Buffer> HeadroomRequestingAllocator::operator()(
             if (requester_.request(
                     br->spill_manager(),
                     safe_cast<std::int64_t>(size),
-                    ADDRESSABLE_MEMORY_TYPES
+                    ADDRESSABLE_MEMORY_TYPES,
+                    reservation_context_
                 ))
             {
                 br->statistics()->add_stat("receive-headroom-requests", 1);
