@@ -246,11 +246,7 @@ Shuffler::Shuffler(
           comm_,
           op_id,
           all_remote_ranks(*comm_),
-          [this](BufferResource* br, std::size_t size, auto mode) {
-              return communicator::default_allocate_buffer(
-                  br, size, mode, reservation_context_
-              );
-          },
+          communicator::HeadroomRequestingAllocator{reservation_context},
           br->memory_reserve_timeout(),
           br,
           communicator::TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
