@@ -377,7 +377,8 @@ class UCXX final : public Communicator {
      *
      * Sends an abort control message to every other rank. Except with
      * `AbortNotification::Post`, then flushes the endpoints and waits, for about 5
-     * seconds at most, until the messages were delivered.
+     * seconds at most, until the sends and the flushes completed. Neither guarantees
+     * delivery, see the implementation.
      */
     void notify_abort(std::string const& reason, AbortNotification how) noexcept override;
 

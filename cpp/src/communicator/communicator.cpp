@@ -267,7 +267,7 @@ void Communicator::abort(std::string const& reason, bool terminate) noexcept {
     // Notify the other ranks, also if this rank aborted the communicator before, unless
     // they were notified already or another rank aborted it, which notified them.
     if (!abort_state_->origin().has_value() && !abort_notified_.exchange(true)) {
-        notify_abort(reason, AbortNotification::Deliver);
+        notify_abort(reason, AbortNotification::Wait);
     }
 }
 

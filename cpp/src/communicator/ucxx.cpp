@@ -71,8 +71,8 @@ enum class ControlMessage {
     Abort  ///< A rank aborted the communicator
 };
 
-/// @brief How long `UCXX::notify_abort()` waits for the abort messages to be delivered.
-constexpr auto abort_delivery_timeout = std::chrono::seconds{5};
+/// @brief How long `UCXX::notify_abort()` waits for the abort messages to be sent.
+constexpr auto abort_send_timeout = std::chrono::seconds{5};
 
 enum class ListenerAddressType {
     WorkerAddress = 0,
@@ -1822,6 +1822,8 @@ void UCXX::notify_abort(std::string const& reason, AbortNotification how) noexce
         auto const self = shared_resources_->rank();
         bool const terminate = how == AbortNotification::Terminate;
         std::vector<std::shared_ptr<::ucxx::Endpoint>> endpoints;
+        // The sends, then the flushes, waited for below.
+        std::vector<std::shared_ptr<::ucxx::Request>> reqs;
         for (Rank peer = 0; peer < shared_resources_->nranks(); ++peer) {
             if (peer == self) {
                 continue;
@@ -1837,6 +1839,7 @@ void UCXX::notify_abort(std::string const& reason, AbortNotification how) noexce
                                    shared_resources_->get_control_callback_info()
                                )
                                .build();
+                reqs.push_back(req);
                 // Keeps the message alive until the request completes.
                 shared_resources_->add_future(
                     std::make_unique<HostFuture>(std::move(req), std::move(packed))
@@ -1850,15 +1853,20 @@ void UCXX::notify_abort(std::string const& reason, AbortNotification how) noexce
             // Sent in the background, progressed like the other communication.
             return;
         }
-        // A completed send only means that its buffer may be reused, not that the
-        // message left this process. Flush the endpoints, which completes once the
-        // messages were delivered, so that they arrive even if this process exits or
-        // terminates right after.
-        std::vector<std::shared_ptr<::ucxx::Request>> flushes;
+        // A completed send only means that it completed locally, not that the message
+        // left this process: e.g., with TCP, a send completes even if the socket only
+        // took part of the message, and the rest stays in UCX's transmit buffer until
+        // the worker is progressed again. Flushing the endpoints is only specified for
+        // RMA and atomics, and guarantees nothing for these messages, but in practice it
+        // waits until the transports finished the earlier sends, e.g., with TCP, until
+        // UCX's transmit buffer was written to the socket. That makes it less likely
+        // that the messages are lost if this process exits or terminates right after.
+        // Nothing waits for delivery, which would need an acknowledgement from the
+        // peers.
         for (auto const& endpoint : endpoints) {
             try {
                 std::shared_ptr<::ucxx::Request> flush = endpoint->flushBuilder().build();
-                flushes.push_back(flush);
+                reqs.push_back(flush);
                 // Keeps the request alive if it outlives the wait below.
                 shared_resources_->add_future(
                     std::make_unique<HostFuture>(std::move(flush), nullptr)
@@ -1867,11 +1875,9 @@ void UCXX::notify_abort(std::string const& reason, AbortNotification how) noexce
                 logger()->warn("failed to flush an abort message");
             }
         }
-        auto const deadline = std::chrono::steady_clock::now() + abort_delivery_timeout;
-        while (
-            std::ranges::any_of(flushes, [](auto const& r) { return !r->isCompleted(); })
-            && std::chrono::steady_clock::now() < deadline
-        )
+        auto const deadline = std::chrono::steady_clock::now() + abort_send_timeout;
+        while (std::ranges::any_of(reqs, [](auto const& r) { return !r->isCompleted(); })
+               && std::chrono::steady_clock::now() < deadline)
         {
             shared_resources_->progress_worker();
             std::this_thread::yield();

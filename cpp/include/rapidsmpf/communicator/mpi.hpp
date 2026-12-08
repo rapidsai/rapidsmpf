@@ -333,7 +333,7 @@ class MPI final : public Communicator {
      *
      * Sends the reason to every other rank on the largest MPI tag, `MPI_TAG_UB`, or
      * calls `MPI_Abort()` with `AbortNotification::Terminate`. With
-     * `AbortNotification::Deliver`, waits for the sends to complete locally, for about
+     * `AbortNotification::Wait`, waits for the sends to complete locally, for about
      * 5 seconds at most.
      *
      * @note If `MPI_TAG_UB` lies within the range of `Tag`, e.g., with the UCX PML of

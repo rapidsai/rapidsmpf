@@ -659,9 +659,10 @@ class Communicator {
      * `stderr`.
      * @param terminate Whether to terminate the processes of all ranks.
      *
-     * @note Blocks for a bounded time, about 5 seconds at most, while the notifications
-     * are sent (MPI) or delivered (UCXX), so that they leave this process even if it
-     * exits or terminates right after.
+     * @note Blocks for a bounded time, about 5 seconds at most, until the notifications
+     * were sent, so that they are less likely to be lost if this process exits or
+     * terminates right after. Delivery is not guaranteed: neither MPI nor UCX offer a
+     * way to wait for it, which would need an acknowledgement from every other rank.
      */
     void abort(std::string const& reason, bool terminate = false) noexcept;
 
@@ -729,10 +730,10 @@ class Communicator {
     enum class AbortNotification : std::uint8_t {
         /// @brief Post the notifications and return, see `throw_if_aborted()`.
         Post,
-        /// @brief Wait, for a bounded time, until the notifications are sent or
-        /// delivered, see `abort()`.
-        Deliver,
-        /// @brief Like `Deliver`, and request the other ranks to terminate.
+        /// @brief Wait, for a bounded time, until the notifications were sent, see
+        /// `abort()`.
+        Wait,
+        /// @brief Like `Wait`, and request the other ranks to terminate.
         Terminate,
     };
 

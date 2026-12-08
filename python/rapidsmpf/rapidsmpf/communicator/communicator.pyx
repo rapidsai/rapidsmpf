@@ -237,9 +237,11 @@ cdef class Communicator:
         and it is up to the application to decide whether an error is
         recoverable or whether the communicator must be aborted.
 
-        Blocks for a bounded time, about 5 seconds at most, while the
-        notifications are sent (MPI) or delivered (UCXX), so that they leave
-        this process even if it exits or terminates right after.
+        Blocks for a bounded time, about 5 seconds at most, until the
+        notifications were sent, so that they are less likely to be lost if
+        this process exits or terminates right after. Delivery is not
+        guaranteed: neither MPI nor UCX offer a way to wait for it, which would
+        need an acknowledgement from every other rank.
 
         Parameters
         ----------
