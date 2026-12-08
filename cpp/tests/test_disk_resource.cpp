@@ -79,6 +79,43 @@ void check_file_contents(
     EXPECT_EQ(actual, expected);
 }
 
+/**
+ * @brief Find a writable directory on a different device than @p dir.
+ *
+ * Copies between the two cannot be a plain same-filesystem copy or rename. Note that
+ * the `sendfile(2)` fallback of `DiskResource::copy()` only runs when
+ * `copy_file_range(2)` refuses the copy. That is the case across filesystem types on
+ * kernels 5.19 and later. On kernels 5.3 to 5.18, `copy_file_range(2)` copies across
+ * filesystems itself, so the fallback is not covered there.
+ *
+ * @param dir The directory to differ from.
+ * @return A writable directory on another device, or `std::nullopt` if none is found.
+ */
+std::optional<std::filesystem::path> find_dir_on_other_device(
+    std::filesystem::path const& dir
+) {
+    auto device_of = [](std::filesystem::path const& path) {
+        struct stat st{};
+        return ::stat(path.c_str(), &st) == 0 ? std::optional<dev_t>{st.st_dev}
+                                              : std::nullopt;
+    };
+    auto const device = device_of(dir);
+    if (!device.has_value()) {
+        return std::nullopt;
+    }
+    for (auto const& candidate : std::vector<std::filesystem::path>{
+             "/dev/shm", std::filesystem::temp_directory_path()
+         })
+    {
+        if (device_of(candidate).value_or(*device) != *device
+            && ::access(candidate.c_str(), W_OK) == 0)
+        {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
 class DiskResourceTest : public ::testing::Test {
   protected:
     void SetUp() override {
@@ -214,13 +251,11 @@ TEST_F(DiskResourceTest, CopyPreservesBytesOutsideWrittenRange) {
 }
 
 TEST_F(DiskResourceTest, CopyAcrossFilesystems) {
-    // `copy_file_range(2)` can't copy from tmpfs into a spill directory on another
-    // filesystem type, so this runs the `sendfile(2)` fallback (or, if the spill
-    // directory is also on /dev/shm, a plain copy).
-    if (::access("/dev/shm", W_OK) != 0) {
-        GTEST_SKIP() << "/dev/shm is not writable";
+    auto const other_dir = find_dir_on_other_device(disk_->directory());
+    if (!other_dir.has_value()) {
+        GTEST_SKIP() << "No writable directory on a different device than the spill dir";
     }
-    TempDir src_dir{"/dev/shm"};
+    TempDir src_dir{*other_dir};
     auto const src_path = src_dir.path() / "src";
     auto const dst_path = test_path("copy-across-dst");
     auto const src = make_pattern(8 * 1024);
@@ -262,33 +297,30 @@ TEST_F(DiskResourceTest, CopyRejectsInvalidArguments) {
     EXPECT_THROW(
         std::ignore = disk_->copy(src_path, src_path, 16, stream_), std::invalid_argument
     );
+    // Same file through a different spelling of the path.
+    std::filesystem::path const src_fs_path{src_path};
+    EXPECT_THROW(
+        std::ignore = disk_->copy(
+            src_fs_path,
+            src_fs_path.parent_path() / "." / src_fs_path.filename(),
+            16,
+            stream_
+        ),
+        std::invalid_argument
+    );
+    // Same file through a hard link.
+    auto const link_path = test_path("copy-invalid-link");
+    std::filesystem::create_hard_link(src_path, link_path);
+    EXPECT_THROW(
+        std::ignore = disk_->copy(src_path, link_path, 16, stream_), std::invalid_argument
+    );
+    ASSERT_TRUE(std::filesystem::remove(link_path));
 
     ASSERT_TRUE(std::filesystem::remove(src_path));
 }
 
 TEST_F(DiskResourceTest, AdoptAcrossFilesystems) {
-    // Find a writable directory on a different device than the spill directory. If the
-    // spill directory is itself on /dev/shm, a plain rename would succeed and the
-    // fallback would not run.
-    auto device_of = [](std::filesystem::path const& path) {
-        struct stat st{};
-        return ::stat(path.c_str(), &st) == 0 ? std::optional<dev_t>{st.st_dev}
-                                              : std::nullopt;
-    };
-    auto const spill_device = device_of(disk_->directory());
-    ASSERT_TRUE(spill_device.has_value());
-    std::optional<std::filesystem::path> other_dir;
-    for (auto const& candidate : std::vector<std::filesystem::path>{
-             "/dev/shm", std::filesystem::temp_directory_path()
-         })
-    {
-        if (device_of(candidate).value_or(*spill_device) != *spill_device
-            && ::access(candidate.c_str(), W_OK) == 0)
-        {
-            other_dir = candidate;
-            break;
-        }
-    }
+    auto const other_dir = find_dir_on_other_device(disk_->directory());
     if (!other_dir.has_value()) {
         GTEST_SKIP() << "No writable directory on a different device than the spill dir";
     }
@@ -344,13 +376,11 @@ TEST_F(DiskResourceTest, CloneIsIndependentCopy) {
 }
 
 TEST_F(DiskResourceTest, CloneFromOtherFilesystem) {
-    // `copy_file_range(2)` can't copy from tmpfs into a spill directory on another
-    // filesystem type, so this runs the `sendfile(2)` fallback (or, if the spill
-    // directory is also on /dev/shm, a plain copy).
-    if (::access("/dev/shm", W_OK) != 0) {
-        GTEST_SKIP() << "/dev/shm is not writable";
+    auto const other_dir = find_dir_on_other_device(disk_->directory());
+    if (!other_dir.has_value()) {
+        GTEST_SKIP() << "No writable directory on a different device than the spill dir";
     }
-    TempDir src_dir{"/dev/shm"};
+    TempDir src_dir{*other_dir};
     auto const src_path = src_dir.path() / "src";
     auto const src = make_pattern(8 * 1024);
     EXPECT_EQ(disk_->write(src_path, src.data(), src.size(), stream_), src.size());
@@ -461,6 +491,34 @@ TEST(DiskResource, DestructorRemovesDirectory) {
         resource_dir = br->disk_resource()->directory();
         EXPECT_EQ(resource_dir.parent_path(), disk_dir.path());
     }
+    EXPECT_FALSE(std::filesystem::exists(resource_dir));
+}
+
+TEST(DiskResource, DestructorRemovesLeftoverFiles) {
+    if (GlobalEnvironment->type() != TestEnvironmentType::SINGLE) {
+        GTEST_SKIP() << "Disk I/O tests run only in the single-process environment";
+    }
+
+    TempDir disk_dir;
+    std::filesystem::path resource_dir;
+    std::filesystem::path leaked;
+    {
+        auto br = BufferResource::create(
+            rmm::mr::get_current_device_resource_ref(),
+            PinnedMemoryDisabled,
+            {},
+            std::chrono::milliseconds{1},
+            std::make_shared<StreamPool>(16),
+            Statistics::disabled(),
+            disk_dir.path()
+        );
+        auto disk = br->disk_resource();
+        resource_dir = disk->directory();
+        leaked = disk->create_unique_path();
+        ASSERT_TRUE(std::filesystem::exists(leaked));
+        disk.reset();
+    }
+    EXPECT_FALSE(std::filesystem::exists(leaked));
     EXPECT_FALSE(std::filesystem::exists(resource_dir));
 }
 

@@ -4,7 +4,6 @@
  */
 
 #include <cerrno>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -32,14 +31,25 @@ namespace rapidsmpf {
 
 namespace {
 
-/// Remove @p path if it exists, ignoring any error.
+/**
+ * @brief Remove a path if it exists, ignoring any error.
+ *
+ * @param path The path to remove.
+ */
 void remove_ignoring_errors(std::filesystem::path const& path) noexcept {
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
 
-/// Whether @p path is directly under @p dir, comparing directories by device and inode.
-/// False on error.
+/**
+ * @brief Check whether a path is directly under a directory.
+ *
+ * Directories are compared by device and inode.
+ *
+ * @param path The path to check.
+ * @param dir The directory.
+ * @return True if the parent of @p path is @p dir, false otherwise or on error.
+ */
 bool is_directly_under(
     std::filesystem::path const& path, std::filesystem::path const& dir
 ) noexcept {
@@ -48,9 +58,18 @@ bool is_directly_under(
     return !ec && std::filesystem::equivalent(parent, dir, ec);
 }
 
-/// RAII file descriptor.
+/**
+ * @brief RAII wrapper around a file descriptor.
+ */
 class ScopedFd {
   public:
+    /**
+     * @brief Open a file.
+     *
+     * @param path The file to open.
+     * @param flags Flags passed to `open(2)`. Files are created with mode 0644.
+     * @throws std::runtime_error if the file cannot be opened.
+     */
     ScopedFd(std::filesystem::path const& path, int flags)
         : fd_{::open(path.c_str(), flags, 0644)} {
         RAPIDSMPF_EXPECTS(
@@ -67,6 +86,11 @@ class ScopedFd {
     ScopedFd(ScopedFd const&) = delete;
     ScopedFd& operator=(ScopedFd const&) = delete;
 
+    /**
+     * @brief Get the underlying file descriptor.
+     *
+     * @return The file descriptor, still owned by this object.
+     */
     [[nodiscard]] int get() const noexcept {
         return fd_;
     }
@@ -75,10 +99,16 @@ class ScopedFd {
     int fd_;
 };
 
-/// Removes a file when it goes out of scope, unless released.
+/**
+ * @brief RAII guard that removes a file when it goes out of scope, unless released.
+ */
 class FileGuard {
   public:
-    /// @param path The file to remove unless released.
+    /**
+     * @brief Guard a file.
+     *
+     * @param path The file to remove unless released.
+     */
     explicit FileGuard(std::filesystem::path path) noexcept : path_{std::move(path)} {}
 
     ~FileGuard() noexcept {
@@ -90,12 +120,20 @@ class FileGuard {
     FileGuard(FileGuard const&) = delete;
     FileGuard& operator=(FileGuard const&) = delete;
 
-    /// @return The guarded path.
+    /**
+     * @brief Get the guarded path.
+     *
+     * @return The guarded path.
+     */
     [[nodiscard]] std::filesystem::path const& path() const noexcept {
         return path_;
     }
 
-    /// Keep the file. @return Its path.
+    /**
+     * @brief Keep the file, so the destructor no longer removes it.
+     *
+     * @return The path of the kept file.
+     */
     [[nodiscard]] std::filesystem::path release() noexcept {
         return std::exchange(path_, {});
     }
@@ -104,9 +142,22 @@ class FileGuard {
     std::filesystem::path path_;
 };
 
-/// Copy @p size bytes between files with `copy_file_range(2)`, falling back to
-/// `sendfile(2)` where it cannot copy between them (e.g. across filesystem types).
-/// Returns the bytes copied, fewer than @p size only at the end of the source.
+/**
+ * @brief Copy bytes between files.
+ *
+ * Uses `copy_file_range(2)`, falling back to `sendfile(2)` where it cannot copy between
+ * the two files (e.g. across filesystem types). The destination is created if missing.
+ * The caller must ensure the two paths do not refer to the same file, see
+ * `DiskResource::copy()`.
+ *
+ * @param src_path Source file path.
+ * @param dst_path Destination file path.
+ * @param size Number of bytes to copy.
+ * @param src_offset Byte offset within the source file.
+ * @param dst_offset Byte offset within the destination file.
+ * @return Number of bytes copied, fewer than @p size only at the end of the source.
+ * @throws std::runtime_error if a file cannot be opened or the copy fails.
+ */
 std::size_t copy_bytes(
     std::filesystem::path const& src_path,
     std::filesystem::path const& dst_path,
@@ -169,7 +220,16 @@ std::size_t copy_bytes(
     return *copied_from_sendfile;
 }
 
-/// Copy all of @p src into the empty file @p dst. Throws on a short copy.
+/**
+ * @brief Copy all of a file into an empty file.
+ *
+ * The size of @p src is read before the copy. A source that shrinks in the meantime
+ * causes a throw, while bytes appended to it are not copied.
+ *
+ * @param src The file to copy.
+ * @param dst The empty destination file.
+ * @throws std::runtime_error if the copy fails or is short.
+ */
 void copy_whole_file(std::filesystem::path const& src, std::filesystem::path const& dst) {
     auto const size = std::filesystem::file_size(src);
     auto const copied = copy_bytes(src, dst, size, 0, 0);
@@ -299,9 +359,11 @@ std::size_t DiskResource::copy(
     std::ptrdiff_t src_offset,
     std::ptrdiff_t dst_offset
 ) const {
+    // `equivalent()` is false if either path is missing, so a new destination passes.
+    std::error_code ec;
     RAPIDSMPF_EXPECTS(
-        src_path != dst_path,
-        "source and destination paths must differ",
+        src_path != dst_path && !std::filesystem::equivalent(src_path, dst_path, ec),
+        "source and destination must be different files",
         std::invalid_argument
     );
     RAPIDSMPF_EXPECTS(

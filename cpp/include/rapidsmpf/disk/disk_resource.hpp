@@ -111,15 +111,16 @@ class DiskResource : public BackRefMixin<BufferResource> {
      * existing bytes outside the written range are preserved.
      *
      * @param src_path Source file path.
-     * @param dst_path Destination file path. Must differ from @p src_path.
+     * @param dst_path Destination file path. Must not be the same file as @p src_path,
+     *        including through a different spelling of the path or a hard link.
      * @param size Number of bytes to copy.
      * @param stream CUDA stream to synchronize before the copy.
      * @param src_offset Byte offset within the source file.
      * @param dst_offset Byte offset within the destination file.
      * @return Number of bytes transferred. The caller must check this against
      *         @p size.
-     * @throws std::invalid_argument if @p src_path equals @p dst_path or an offset is
-     *         negative.
+     * @throws std::invalid_argument if @p src_path and @p dst_path are the same file or
+     * an offset is negative.
      * @throws std::runtime_error if the kernel or filesystem rejects the copy.
      */
     [[nodiscard]] std::size_t copy(
@@ -134,9 +135,13 @@ class DiskResource : public BackRefMixin<BufferResource> {
     /**
      * @brief Create an independent copy of a file under `directory()`.
      *
-     * Copies the whole file with `copy()`, which shares the blocks instead of copying
-     * them on filesystems that support it. Either way, later writes to one file never
-     * affect the other.
+     * Copies the whole file the same way as `copy()`, which shares the blocks instead of
+     * copying them on filesystems that support it. Either way, later writes to one file
+     * never affect the other.
+     *
+     * The file size is read before the copy. A file that shrinks in the meantime makes
+     * the call throw, while bytes appended to it are not copied. Do not clone files that
+     * are still being written.
      *
      * @param path Existing regular file to clone. May be outside `directory()`.
      * @param stream CUDA stream to synchronize before cloning, as in `copy()`.
