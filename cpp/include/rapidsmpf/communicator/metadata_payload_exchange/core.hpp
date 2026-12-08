@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -336,31 +337,53 @@ class MetadataPayloadExchange {
 };
 
 /**
- * @brief The default receive buffer allocator of a `MetadataPayloadExchange`.
+ * @brief The receive buffer allocator of a `MetadataPayloadExchange`.
  *
  * See `MetadataPayloadExchange::AllocateBufferFn`. Reserves memory in
  * `ADDRESSABLE_MEMORY_TYPES`, in order of preference, without overbooking. If nothing
  * fits:
  * - With `AllocationMode::MAY_FAIL`, it returns `nullptr`.
  * - With `AllocationMode::MUST_SUCCEED`, it overbooks host memory if
- *   `allow_overbooking_by_default()` of @p br allows it, and otherwise throws
+ *   `allow_overbooking_by_default()` of `br` allows it, and otherwise throws
  *   `std::runtime_error`, which is a fatal, unrecoverable error for the exchange.
  *
- * @param br The buffer resource to allocate from.
- * @param size The size of the buffer in bytes.
- * @param mode Whether the allocation may fail.
- * @param reservation_context Opaque telemetry attribution token attached to the memory
- * reservation.
- * @return The buffer, or `nullptr` if @p mode allows failing and nothing fits.
+ * When a `MAY_FAIL` allocation fails, it asks the periodic spill thread for room in
+ * `ADDRESSABLE_MEMORY_TYPES` with a `SpillManager::HeadroomRequester`, so that a later
+ * attempt succeeds before the timeout forces a message, and starts over after an
+ * allocation succeeds. Never blocks and never spills on the calling thread.
  *
- * @throws std::runtime_error If the allocation must succeed, nothing fits, and
- * overbooking is not allowed.
+ * Keeps the state of its requests, so each exchange needs its own instance, which must
+ * always allocate from the same buffer resource. Not thread-safe: an exchange calls its
+ * allocator from one thread at a time.
  */
-[[nodiscard]] std::unique_ptr<Buffer> default_allocate_buffer(
-    BufferResource* br,
-    std::size_t size,
-    MetadataPayloadExchange::AllocationMode mode,
-    ReservationContext reservation_context = {}
-);
+class HeadroomRequestingAllocator {
+  public:
+    /**
+     * @brief Construct an allocator.
+     *
+     * @param reservation_context Opaque telemetry attribution token attached to the
+     * memory reservations.
+     */
+    explicit HeadroomRequestingAllocator(ReservationContext reservation_context = {});
+
+    /**
+     * @brief Allocate a receive buffer, see `MetadataPayloadExchange::AllocateBufferFn`.
+     *
+     * @param br The buffer resource to allocate from.
+     * @param size The size of the buffer in bytes.
+     * @param mode Whether the allocation may fail.
+     * @return The buffer, or `nullptr` if @p mode allows failing and nothing fits.
+     *
+     * @throws std::runtime_error If the allocation must succeed, nothing fits, and
+     * overbooking is not allowed.
+     */
+    [[nodiscard]] std::unique_ptr<Buffer> operator()(
+        BufferResource* br, std::size_t size, MetadataPayloadExchange::AllocationMode mode
+    );
+
+  private:
+    ReservationContext reservation_context_;
+    SpillManager::HeadroomRequester requester_;
+};
 
 }  // namespace rapidsmpf::communicator

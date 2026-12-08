@@ -6,9 +6,23 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <istream>
 #include <ranges>
+#include <vector>
+
+#include <rapidsmpf/system_info.hpp>
 
 namespace rapidsmpf::detail {
+
+/**
+ * @brief Parse a mount table.
+ *
+ * Rows that cannot be parsed are skipped.
+ *
+ * @param mounts Stream with a mount table in the format of `/proc/self/mountinfo`.
+ * @return All mounts, in table order.
+ */
+[[nodiscard]] std::vector<Mount> parse_mounts(std::istream& mounts);
 
 /**
  * @brief Number of GPUs that share the host memory of a NUMA node.
