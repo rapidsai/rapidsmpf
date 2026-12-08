@@ -83,6 +83,12 @@ using StageID = std::int32_t;
  * can use (the `Tag` constructor checks for overflow but not reuse). In particular, we
  * support at most `2^20` distinct `OpIDs`, corresponding to `2^20` distinct collectives
  * running simultaneously.
+ *
+ * @note With the MPI backend, the largest MPI tag, `MPI_TAG_UB`, is reserved for abort
+ * notifications (see `Communicator::abort()`). If it lies within the range of `Tag`,
+ * e.g., with the UCX PML of Open MPI, where it is `max_value()`, that `Tag`, the last
+ * stage of the largest `OpID`, cannot be used with MPI: sends and receives on it throw
+ * `std::invalid_argument`. Other backends reserve no `Tag`.
  */
 class Tag {
   public:
@@ -652,6 +658,10 @@ class Communicator {
      * by the progress thread notified them first. The reason is always printed to
      * `stderr`.
      * @param terminate Whether to terminate the processes of all ranks.
+     *
+     * @note Blocks for a bounded time, about 5 seconds at most, while the notifications
+     * are sent (MPI) or delivered (UCXX), so that they leave this process even if it
+     * exits or terminates right after.
      */
     void abort(std::string const& reason, bool terminate = false) noexcept;
 
@@ -675,9 +685,12 @@ class Communicator {
      *
      * Polls for abort notifications first, if the backend requires it. If this rank
      * aborted the communicator by destroying in-flight communication, the other ranks
-     * are notified the first time. Communication operations call this, and so do the
-     * operations driven by the progress thread on every iteration, so that they fail
-     * even when they have no communication pending.
+     * are notified the first time. That notification is only posted, without waiting for
+     * it to be sent, since this is often called on the progress thread, which must not
+     * stall the other operations sharing it; it then progresses in the background, like
+     * other communication. Communication operations call this, and so do the operations
+     * driven by the progress thread on every iteration, so that they fail even when they
+     * have no communication pending.
      *
      * @throws communicator_aborted If the communicator has been aborted.
      */
@@ -712,6 +725,17 @@ class Communicator {
      */
     virtual void poll_abort() {}
 
+    /// @brief How `notify_abort()` notifies the other ranks.
+    enum class AbortNotification : std::uint8_t {
+        /// @brief Post the notifications and return, see `throw_if_aborted()`.
+        Post,
+        /// @brief Wait, for a bounded time, until the notifications are sent or
+        /// delivered, see `abort()`.
+        Deliver,
+        /// @brief Like `Deliver`, and request the other ranks to terminate.
+        Terminate,
+    };
+
     /**
      * @brief Notify the other ranks that the communicator has been aborted.
      *
@@ -719,9 +743,10 @@ class Communicator {
      * for backends that cannot: the abort is then only observed on this rank.
      *
      * @param reason The reason for aborting.
-     * @param terminate Whether the processes of all ranks must be terminated.
+     * @param how Whether to wait for the notifications, and whether the processes of all
+     * ranks must be terminated.
      */
-    virtual void notify_abort(std::string const& reason, bool terminate) noexcept;
+    virtual void notify_abort(std::string const& reason, AbortNotification how) noexcept;
 
   private:
     std::shared_ptr<AbortState> abort_state_;

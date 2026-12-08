@@ -263,13 +263,24 @@ class MPI final : public Communicator {
 
     /// @copydoc Communicator::test
     bool test(std::unique_ptr<Communicator::Future>& future) override;
-    /// @copydoc Communicator::wait_all
+    /**
+     * @copydoc Communicator::wait_all
+     *
+     * @note Tests the requests in a loop that yields, instead of calling
+     * `MPI_Waitall()`, so that it fails once the communicator is aborted. Like
+     * `MPI_Waitall()` in many MPI implementations, it keeps a CPU core busy while
+     * waiting.
+     */
     std::vector<std::unique_ptr<Buffer>> wait_all(
         std::vector<std::unique_ptr<Communicator::Future>>&& futures
     ) override;
 
     /**
      * @copydoc Communicator::wait
+     *
+     * @note Tests the request in a loop that yields, instead of calling `MPI_Wait()`,
+     * so that it fails once the communicator is aborted. Like `MPI_Wait()` in many MPI
+     * implementations, it keeps a CPU core busy while waiting.
      */
     [[nodiscard]] std::unique_ptr<Buffer> wait(
         std::unique_ptr<Communicator::Future> future
@@ -321,7 +332,9 @@ class MPI final : public Communicator {
      * @copydoc Communicator::notify_abort
      *
      * Sends the reason to every other rank on the largest MPI tag, `MPI_TAG_UB`, or
-     * calls `MPI_Abort()` if `terminate` is true.
+     * calls `MPI_Abort()` with `AbortNotification::Terminate`. With
+     * `AbortNotification::Deliver`, waits for the sends to complete locally, for about
+     * 5 seconds at most.
      *
      * @note If `MPI_TAG_UB` lies within the range of `Tag`, e.g., with the UCX PML of
      * Open MPI, it is the largest `Tag`, that is the last stage of the largest `OpID`,
@@ -332,7 +345,7 @@ class MPI final : public Communicator {
      * may fail when the context of a freed communicator with unmatched messages is
      * reused.
      */
-    void notify_abort(std::string const& reason, bool terminate) noexcept override;
+    void notify_abort(std::string const& reason, AbortNotification how) noexcept override;
 
   private:
     /**

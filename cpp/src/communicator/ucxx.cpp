@@ -176,7 +176,10 @@ class SharedResources {
     /// @brief Called with the aborts received from other ranks, see
     /// `set_abort_handler()`.
     std::function<void(Rank, std::string)> abort_handler_;
-    std::mutex abort_handler_mutex_;  ///< Protects `abort_handler_`.
+    std::mutex abort_handler_mutex_;  ///< Protects the abort handler members.
+    /// @brief Whether the abort handler was cleared, i.e., the owning `UCXX` is being
+    /// destroyed.
+    bool abort_handler_cleared_{false};
 
   public:
     /**
@@ -190,6 +193,9 @@ class SharedResources {
      */
     void set_abort_handler(std::function<void(Rank, std::string)> handler) {
         std::lock_guard lock(abort_handler_mutex_);
+        if (abort_handler_ && !handler) {
+            abort_handler_cleared_ = true;
+        }
         abort_handler_ = std::move(handler);
     }
 
@@ -203,6 +209,18 @@ class SharedResources {
         std::lock_guard lock(abort_handler_mutex_);
         if (abort_handler_) {
             abort_handler_(origin, std::move(reason));
+        } else if (abort_handler_cleared_) {
+            // The communicator is being destroyed, there is nothing left to abort.
+            logger->trace(
+                "ignoring abort from rank ", origin, " during teardown: ", reason
+            );
+        } else {
+            logger->warn(
+                "dropping abort from rank ",
+                origin,
+                " received before the communicator was constructed: ",
+                reason
+            );
         }
     }
 
@@ -1798,18 +1816,20 @@ void UCXX::poll_abort() {
     progress_worker();
 }
 
-void UCXX::notify_abort(std::string const& reason, bool terminate) noexcept {
+void UCXX::notify_abort(std::string const& reason, AbortNotification how) noexcept {
     // Best effort: failures (e.g., a peer we cannot reach) are ignored.
     try {
         auto const self = shared_resources_->rank();
-        std::vector<std::shared_ptr<::ucxx::Request>> reqs;
+        bool const terminate = how == AbortNotification::Terminate;
+        std::vector<std::shared_ptr<::ucxx::Endpoint>> endpoints;
         for (Rank peer = 0; peer < shared_resources_->nranks(); ++peer) {
             if (peer == self) {
                 continue;
             }
             try {
                 auto packed = abort_pack(self, reason, terminate);
-                auto req = get_endpoint(peer)
+                auto endpoint = get_endpoint(peer);
+                auto req = endpoint
                                ->amSendBuilder(
                                    packed->data(), packed->size(), UCS_MEMORY_TYPE_HOST
                                )
@@ -1817,20 +1837,41 @@ void UCXX::notify_abort(std::string const& reason, bool terminate) noexcept {
                                    shared_resources_->get_control_callback_info()
                                )
                                .build();
-                reqs.push_back(req);
                 // Keeps the message alive until the request completes.
                 shared_resources_->add_future(
                     std::make_unique<HostFuture>(std::move(req), std::move(packed))
                 );
+                endpoints.push_back(std::move(endpoint));
             } catch (...) {
-                std::cerr << "RapidsMPF rank " << self
-                          << " failed to send abort message to rank " << peer
-                          << std::endl;
+                logger()->warn("failed to send abort message to rank ", peer);
+            }
+        }
+        if (how == AbortNotification::Post) {
+            // Sent in the background, progressed like the other communication.
+            return;
+        }
+        // A completed send only means that its buffer may be reused, not that the
+        // message left this process. Flush the endpoints, which completes once the
+        // messages were delivered, so that they arrive even if this process exits or
+        // terminates right after.
+        std::vector<std::shared_ptr<::ucxx::Request>> flushes;
+        for (auto const& endpoint : endpoints) {
+            try {
+                std::shared_ptr<::ucxx::Request> flush = endpoint->flushBuilder().build();
+                flushes.push_back(flush);
+                // Keeps the request alive if it outlives the wait below.
+                shared_resources_->add_future(
+                    std::make_unique<HostFuture>(std::move(flush), nullptr)
+                );
+            } catch (...) {
+                logger()->warn("failed to flush an abort message");
             }
         }
         auto const deadline = std::chrono::steady_clock::now() + abort_delivery_timeout;
-        while (std::ranges::any_of(reqs, [](auto const& r) { return !r->isCompleted(); })
-               && std::chrono::steady_clock::now() < deadline)
+        while (
+            std::ranges::any_of(flushes, [](auto const& r) { return !r->isCompleted(); })
+            && std::chrono::steady_clock::now() < deadline
+        )
         {
             shared_resources_->progress_worker();
             std::this_thread::yield();

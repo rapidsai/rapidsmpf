@@ -375,10 +375,11 @@ class UCXX final : public Communicator {
     /**
      * @copydoc Communicator::notify_abort
      *
-     * Sends an abort control message to every other rank, waiting a bounded amount of
-     * time for the messages to be delivered.
+     * Sends an abort control message to every other rank. Except with
+     * `AbortNotification::Post`, then flushes the endpoints and waits, for about 5
+     * seconds at most, until the messages were delivered.
      */
-    void notify_abort(std::string const& reason, bool terminate) noexcept override;
+    void notify_abort(std::string const& reason, AbortNotification how) noexcept override;
 
   private:
     std::shared_ptr<SharedResources> shared_resources_;

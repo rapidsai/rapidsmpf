@@ -131,6 +131,7 @@ endif()
 
 if(RAPIDSMPF_HAVE_MPI)
   add_executable(mpi_tests main/mpi.cpp)
+  target_sources(mpi_tests PRIVATE test_mpi.cpp)
   set_target_properties(
     mpi_tests
     PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${RAPIDSMPF_BINARY_DIR}/gtests"

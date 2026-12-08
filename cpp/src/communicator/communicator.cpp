@@ -256,7 +256,7 @@ void Communicator::abort(std::string const& reason, bool terminate) noexcept {
         // Terminate right away: notifying the other ranks cooperatively first would let
         // them unwind before the request to terminate arrives.
         abort_notified_.store(true);
-        notify_abort(reason, true);
+        notify_abort(reason, AbortNotification::Terminate);
         std::abort();
     }
     // `set()` fails as soon as a concurrent `set()` claimed the state, which may still be
@@ -267,7 +267,7 @@ void Communicator::abort(std::string const& reason, bool terminate) noexcept {
     // Notify the other ranks, also if this rank aborted the communicator before, unless
     // they were notified already or another rank aborted it, which notified them.
     if (!abort_state_->origin().has_value() && !abort_notified_.exchange(true)) {
-        notify_abort(reason, false);
+        notify_abort(reason, AbortNotification::Deliver);
     }
 }
 
@@ -279,9 +279,10 @@ void Communicator::throw_if_aborted() {
         return;
     }
     // An abort by this rank that was not notified yet, e.g., by destroying in-flight
-    // communication, see `FutureGraveyard`.
+    // communication, see `FutureGraveyard`. Only post the notifications: this is often
+    // called on the progress thread, which must not stall.
     if (!abort_state_->origin().has_value() && !abort_notified_.exchange(true)) {
-        notify_abort(abort_state_->reason(), false);
+        notify_abort(abort_state_->reason(), AbortNotification::Post);
     }
     throw communicator_aborted(
         abort_state_->origin().value_or(rank()), abort_state_->reason()
@@ -292,7 +293,7 @@ void Communicator::mark_aborted(Rank origin, std::string reason) noexcept {
     abort_state_->set(origin, std::move(reason));
 }
 
-void Communicator::notify_abort(std::string const&, bool) noexcept {}
+void Communicator::notify_abort(std::string const&, AbortNotification) noexcept {}
 
 std::vector<Rank> all_remote_ranks(Communicator const& comm) {
     auto ranks = std::views::iota(Rank{0}, comm.nranks())

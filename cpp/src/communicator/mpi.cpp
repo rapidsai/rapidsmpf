@@ -302,20 +302,22 @@ MPI::~MPI() noexcept {
     }
 }
 
-void MPI::notify_abort(std::string const& reason, bool terminate) noexcept {
-    if (terminate) {
+void MPI::notify_abort(std::string const& reason, AbortNotification how) noexcept {
+    if (how == AbortNotification::Terminate) {
         // Terminates all processes of `comm_`, it is not expected to return.
         MPI_Abort(comm_, EXIT_FAILURE);
         return;
     }
     try {
         if (abort_tag_ < 0) {
-            std::cerr << "RapidsMPF rank " << rank_
-                      << ": no MPI tag available for abort notifications, the other "
-                         "ranks are not notified"
-                      << std::endl;
+            logger_->warn(
+                "no MPI tag available for abort notifications, the other ranks are not "
+                "notified"
+            );
             return;
         }
+        // Held while waiting for the sends below too. Only the destructor competes for
+        // it today; a new user must not rely on taking it quickly.
         std::lock_guard lock(abort_sends_mutex_);
         for (Rank peer = 0; peer < nranks_; ++peer) {
             if (peer == rank_) {
@@ -337,6 +339,11 @@ void MPI::notify_abort(std::string const& reason, bool terminate) noexcept {
             {
                 abort_sends_.emplace_back(req, std::move(msg));
             }
+        }
+        if (how == AbortNotification::Post) {
+            // Sent in the background, progressed by later MPI calls. The destructor
+            // keeps unfinished sends going.
+            return;
         }
         // Give the notifications a chance to be sent before returning.
         auto const deadline = std::chrono::steady_clock::now() + abort_send_timeout;
@@ -641,7 +648,8 @@ std::vector<std::unique_ptr<Buffer>> MPI::wait_all(
         RAPIDSMPF_EXPECTS(mpi_future != nullptr, "future isn't a MPI::Future");
         reqs.push_back(mpi_future->req_);
     }
-    // Test rather than wait, to fail instead of blocking forever once aborted. Throwing
+    // Test rather than wait, to fail instead of blocking forever once aborted, which,
+    // like `MPI_Waitall()` in many MPI implementations, keeps a CPU core busy. Throwing
     // leaves the requests of the futures valid: `MPI_Testall()` only modifies the
     // requests, completing and freeing them, once all of them completed, which ends
     // the loop.
@@ -669,7 +677,8 @@ std::vector<std::unique_ptr<Buffer>> MPI::wait_all(
 std::unique_ptr<Buffer> MPI::wait(std::unique_ptr<Communicator::Future> future) {
     auto mpi_future = dynamic_cast<Future*>(future.get());
     RAPIDSMPF_EXPECTS(mpi_future != nullptr, "future isn't a MPI::Future");
-    // Test rather than wait, to fail instead of blocking forever once aborted.
+    // Test rather than wait, to fail instead of blocking forever once aborted. Like
+    // `MPI_Wait()` in many MPI implementations, this keeps a CPU core busy.
     for (int done{0}; !done;) {
         throw_if_aborted();
         RAPIDSMPF_MPI(MPI_Test(&mpi_future->req_, &done, MPI_STATUS_IGNORE));
