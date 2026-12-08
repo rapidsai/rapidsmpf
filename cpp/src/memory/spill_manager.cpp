@@ -322,6 +322,15 @@ std::optional<MemoryType> SpillManager::HeadroomRequester::request(
     if (!interval.has_value() || headroom <= 0) {
         return std::nullopt;  // No periodic spill thread, or nothing to make room for.
     }
+    // Called on every failed allocation attempt, so check the cheap cases first: a
+    // pending request, or the wait before a new sweep.
+    if (is_pending()) {
+        return std::nullopt;
+    }
+    auto const now = std::chrono::steady_clock::now();
+    if (retry_at_.has_value() && now < *retry_at_) {
+        return std::nullopt;
+    }
     std::array<MemoryType, MEMORY_TYPES.size()> reservable{};
     std::size_t num_reservable{0};
     for (auto const mem_type : mem_types) {
@@ -341,14 +350,10 @@ std::optional<MemoryType> SpillManager::HeadroomRequester::request(
         std::max<Duration>(2 * *interval, std::chrono::milliseconds{1});
     Duration const max_wait =
         std::max<Duration>(first_wait, br->memory_reserve_timeout());
-    auto const now = std::chrono::steady_clock::now();
     // After a sweep in which no type had anything to spill, wait, then start a new sweep,
     // since data can become spillable without an allocation succeeding, e.g. a received
     // message that reaches its consumer.
     if (retry_at_.has_value()) {
-        if (now < *retry_at_) {
-            return std::nullopt;
-        }
         retry_at_.reset();
         state_ = {};
     }
