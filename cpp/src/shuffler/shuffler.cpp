@@ -16,8 +16,7 @@
 #include <cuda/stream>
 
 #include <rapidsmpf/communicator/communicator.hpp>
-#include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
-#include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/routed.hpp>
 #include <rapidsmpf/detail/progress_error.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
@@ -242,14 +241,14 @@ Shuffler::Shuffler(
           RAPIDSMPF_EXPECTS(comm != nullptr, "the communicator pointer cannot be NULL");
           return std::move(comm);
       }()},
-      mpe_{std::make_unique<communicator::TagMetadataPayloadExchange>(
+      mpe_{std::make_unique<communicator::RoutedMetadataPayloadExchange>(
           comm_,
           op_id,
           all_remote_ranks(*comm_),
           communicator::HeadroomRequestingAllocator{reservation_context},
           br->memory_reserve_timeout(),
           br,
-          communicator::TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
+          communicator::RoutedMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
           reservation_context
       )},
       local_partitions_{local_partitions(comm_, total_num_partitions, partition_owner)},

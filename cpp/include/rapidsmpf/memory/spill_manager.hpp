@@ -171,7 +171,7 @@ class SpillManager {
      * @brief Asks the periodic spill thread for headroom on behalf of one caller.
      *
      * Meant for a caller that tries the same allocation repeatedly until it succeeds,
-     * such as the receive buffer allocator of a `MetadataPayloadExchange`, which is
+     * such as the receive buffer allocator of a `RoutedMetadataPayloadExchange`, which is
      * called again on every `progress()` until the received message fits. The caller
      * owns one instance, calls `request()` after each failed attempt and `reset()` once
      * an attempt succeeds.
