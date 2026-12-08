@@ -279,7 +279,7 @@ std::vector<RankInfo> allgather_rankinfo(
 
 std::shared_ptr<RankTopology> RankTopology::create(
     std::shared_ptr<Communicator> const& comm,
-    std::shared_ptr<BufferResource> const& br,
+    BufferResource* br,
     OpID op_id
 ) {
     RAPIDSMPF_EXPECTS(comm != nullptr, "comm cannot be null", std::invalid_argument);

@@ -23,7 +23,8 @@ namespace rapidsmpf::detail {
  *
  * @param dir Absolute, normalized directory.
  * @param mounts Mount table, in table order.
- * @return The kind of filesystem and, for a network mount, its fingerprint.
+ * @return The kind of filesystem and the fingerprint of its mount, zero if no mount
+ * contains @p dir.
  */
 [[nodiscard]] RankTopology::SpillDirInfo classify_spill_dir(
     std::filesystem::path const& dir, std::span<Mount const> mounts

@@ -242,7 +242,7 @@ class RankTopology {
      */
     [[nodiscard]] static std::shared_ptr<RankTopology> create(
         std::shared_ptr<Communicator> const& comm,
-        std::shared_ptr<BufferResource> const& br,
+        BufferResource* br,
         OpID op_id
     );
 
