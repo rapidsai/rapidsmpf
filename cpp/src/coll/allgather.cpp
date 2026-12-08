@@ -185,11 +185,7 @@ AllGather::AllGather(
         comm_,
         op_id,
         std::vector<Rank>(peers.begin(), peers.end()),
-        [reservation_context](BufferResource* resource, std::size_t size, auto mode) {
-            return communicator::default_allocate_buffer(
-                resource, size, mode, reservation_context
-            );
-        },
+        communicator::HeadroomRequestingAllocator{reservation_context},
         br_->memory_reserve_timeout(),
         br_,
         communicator::TagMetadataPayloadExchange::ForcedReceive::KEEP_IN_MEMORY,

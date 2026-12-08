@@ -5,6 +5,8 @@
 
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -14,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -24,6 +27,7 @@
 #include <rapidsmpf/communicator/mpi.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
+#include <rapidsmpf/memory/pinned_memory_resource.hpp>
 #include <rapidsmpf/shuffler/shuffler.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -49,12 +53,14 @@ namespace {
 ///
 /// Any device reservation overbooks, and a spill function simulates freeing memory by
 /// raising the returned limit. No periodic spill thread, so only the test spills.
-std::pair<std::shared_ptr<BufferResource>, std::int64_t> br_at_device_limit() {
+std::pair<std::shared_ptr<BufferResource>, std::int64_t> br_at_device_limit(
+    std::optional<Duration> periodic_spill_check = std::nullopt
+) {
     auto br = BufferResource::create(
         rmm::mr::get_current_device_resource_ref(),
         PinnedMemoryDisabled,
         {{MemoryType::DEVICE, 0}},
-        /* periodic_spill_check = */ std::nullopt
+        periodic_spill_check
     );
     auto const limit =
         safe_cast<std::int64_t>(br->device_mr_adaptor().current_allocated());
@@ -652,4 +658,306 @@ TEST(SpillManager, PeriodicSpillSurvivesAThrowingSpillFunction) {
     EXPECT_EQ(
         count("periodic spill from HOST no longer fails, after 3 failed attempt(s)"), 1u
     ) << log;
+}
+
+namespace {
+
+/// @brief Device memory, as the memory types of `HeadroomRequester::request()`.
+constexpr std::array device_only{MemoryType::DEVICE};
+
+/// @brief Wait until @p requester has no pending request, or a deadline passes.
+bool wait_until_handled(SpillManager::HeadroomRequester const& requester) {
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (requester.is_pending()) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+}  // namespace
+
+TEST(SpillManager, HeadroomRequesterSpillsOnTheSpillThread) {
+    // A long period, so that only `add_spill_function()` and the request wake the
+    // thread. At the limit, a periodic check finds no deficit.
+    auto [br, limit] = br_at_device_limit(std::chrono::hours{1});
+    auto& manager = br->spill_manager();
+    std::mutex mutex;
+    std::vector<std::size_t> amounts;
+    std::thread::id spilled_on;
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t amount, MemoryType, SpillRecorder const&) -> std::size_t {
+            std::lock_guard lock(mutex);
+            amounts.push_back(amount);
+            spilled_on = std::this_thread::get_id();
+            limit += safe_cast<std::int64_t>(amount);
+            br->set_memory_limit(MemoryType::DEVICE, limit);
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    SpillManager::HeadroomRequester requester;
+    EXPECT_FALSE(requester.is_pending());
+    EXPECT_EQ(requester.request(manager, 10_KiB, device_only), MemoryType::DEVICE);
+    ASSERT_TRUE(wait_until_handled(requester));
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_EQ(amounts, std::vector<std::size_t>{10_KiB});
+        EXPECT_NE(spilled_on, std::this_thread::get_id());
+    }
+    EXPECT_EQ(br->memory_available_for_reservation(MemoryType::DEVICE), 10_KiB);
+    manager.remove_spill_function(fid);
+}
+
+TEST(SpillManager, HeadroomRequestsDuringASpillShareTheNextRound) {
+    auto [br, limit] = br_at_device_limit(std::chrono::hours{1});
+    auto& manager = br->spill_manager();
+    std::mutex mutex;
+    std::condition_variable cv;
+    int entered{0};
+    int released{0};
+    std::vector<std::size_t> amounts;
+    // The first two spills block until released, so that the test can make requests
+    // while they run.
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t amount, MemoryType, SpillRecorder const&) -> std::size_t {
+            std::unique_lock lock(mutex);
+            amounts.push_back(amount);
+            int const call = ++entered;
+            cv.notify_all();
+            cv.wait(lock, [&] { return call > 2 || released >= call; });
+            limit += safe_cast<std::int64_t>(amount);
+            br->set_memory_limit(MemoryType::DEVICE, limit);
+            return amount;
+        },
+        /* priority = */ 0
+    );
+    auto const wait_for_spill = [&](int n) {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return entered >= n; });
+    };
+    auto const release_spill = [&](int n) {
+        {
+            std::lock_guard lock(mutex);
+            released = n;
+        }
+        cv.notify_all();
+    };
+
+    // The first request's round is running.
+    SpillManager::HeadroomRequester first;
+    EXPECT_EQ(first.request(manager, 4_KiB, device_only), MemoryType::DEVICE);
+    wait_for_spill(1);
+    // Requests made while it runs are not part of it.
+    std::array<SpillManager::HeadroomRequester, 3> later;
+    EXPECT_EQ(later[0].request(manager, 5_KiB, device_only), MemoryType::DEVICE);
+    EXPECT_EQ(later[1].request(manager, 20_KiB, device_only), MemoryType::DEVICE);
+    EXPECT_EQ(later[2].request(manager, 10_KiB, device_only), MemoryType::DEVICE);
+
+    // Once the first round is handled and the next one is running, only the first
+    // request has been handled.
+    release_spill(1);
+    wait_for_spill(2);
+    EXPECT_FALSE(first.is_pending());
+    for (auto const& requester : later) {
+        EXPECT_TRUE(requester.is_pending());
+    }
+
+    // The next round makes the largest headroom requested meanwhile: 20 KiB, of
+    // which the first round already made 4 KiB.
+    release_spill(2);
+    for (auto const& requester : later) {
+        EXPECT_TRUE(wait_until_handled(requester));
+    }
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_EQ(amounts, (std::vector<std::size_t>{4_KiB, 16_KiB}));
+    }
+    EXPECT_EQ(br->memory_available_for_reservation(MemoryType::DEVICE), 20_KiB);
+    manager.remove_spill_function(fid);
+}
+
+TEST(SpillManager, HeadroomRequestIsHandledWithoutADeficit) {
+    auto [br, limit] = br_at_device_limit(std::chrono::hours{1});
+    auto& manager = br->spill_manager();
+    std::mutex mutex;
+    std::condition_variable cv;
+    int calls{0};
+    bool released{false};
+    // The first spill blocks until released and frees nothing.
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t, MemoryType, SpillRecorder const&) -> std::size_t {
+            std::unique_lock lock(mutex);
+            ++calls;
+            cv.notify_all();
+            cv.wait(lock, [&] { return released; });
+            return 0;
+        },
+        /* priority = */ 0
+    );
+
+    SpillManager::HeadroomRequester first;
+    EXPECT_EQ(first.request(manager, 4_KiB, device_only), MemoryType::DEVICE);
+    {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return calls >= 1; });
+    }
+    // Asked while the first round runs, then the headroom appears before its own
+    // round, which finds no deficit and spills nothing but is handled.
+    SpillManager::HeadroomRequester second;
+    EXPECT_EQ(second.request(manager, 4_KiB, device_only), MemoryType::DEVICE);
+    br->set_memory_limit(MemoryType::DEVICE, limit + safe_cast<std::int64_t>(10_KiB));
+    {
+        std::lock_guard lock(mutex);
+        released = true;
+    }
+    cv.notify_all();
+    EXPECT_TRUE(wait_until_handled(second));
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_EQ(calls, 1);
+    }
+    manager.remove_spill_function(fid);
+}
+
+TEST(SpillManager, HeadroomRequestWithoutASpillFunctionIsHandled) {
+    // Nothing to spill: the round finds the deficit, spills nothing, and is handled.
+    auto br = br_at_device_limit(std::chrono::hours{1}).first;
+    SpillManager::HeadroomRequester requester;
+    EXPECT_EQ(
+        requester.request(br->spill_manager(), 4_KiB, device_only), MemoryType::DEVICE
+    );
+    EXPECT_TRUE(wait_until_handled(requester));
+}
+
+TEST(SpillManager, HeadroomRequesterArguments) {
+    auto br = br_at_device_limit().first;
+    auto& manager = br->spill_manager();
+    std::array const disk{MemoryType::DISK};
+    SpillManager::HeadroomRequester requester;
+    EXPECT_THROW(
+        std::ignore = requester.request(manager, 1_KiB, disk), std::invalid_argument
+    );
+    // Without a periodic spill thread a request asks nothing and spills nothing,
+    // also not on this thread.
+    bool spilled{false};
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t amount, MemoryType, SpillRecorder const&) -> std::size_t {
+            spilled = true;
+            return amount;
+        },
+        /* priority = */ 0
+    );
+    EXPECT_FALSE(requester.request(manager, 10_KiB, device_only).has_value());
+    EXPECT_FALSE(requester.is_pending());
+    EXPECT_FALSE(spilled);
+    manager.remove_spill_function(fid);
+
+    // A headroom that is not positive asks nothing.
+    auto br_with_thread = br_at_device_limit(std::chrono::hours{1}).first;
+    SpillManager::HeadroomRequester other;
+    EXPECT_FALSE(
+        other.request(br_with_thread->spill_manager(), 0, device_only).has_value()
+    );
+}
+
+TEST(SpillManager, HeadroomRequesterAsksOneSpillManager) {
+    auto br = br_at_device_limit(std::chrono::hours{1}).first;
+    auto other = br_at_device_limit(std::chrono::hours{1}).first;
+    SpillManager::HeadroomRequester requester;
+    EXPECT_EQ(
+        requester.request(br->spill_manager(), 1_KiB, device_only), MemoryType::DEVICE
+    );
+    // Its rounds refer to the first spill manager, also after a reset.
+    requester.reset();
+    EXPECT_THROW(
+        std::ignore = requester.request(other->spill_manager(), 1_KiB, device_only),
+        std::invalid_argument
+    );
+}
+
+TEST(SpillManager, HeadroomRequesterAsksInSweeps) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory is not supported";
+    }
+    // Device, pinned host and host at their limits, with a short interval so that the
+    // wait between sweeps (2 ms) is short.
+    auto br = BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(),
+        PinnedPoolProperties{},
+        {{MemoryType::DEVICE, 0}, {MemoryType::PINNED_HOST, 0}, {MemoryType::HOST, 0}},
+        std::chrono::milliseconds{1}
+    );
+    for (auto const mem_type : ADDRESSABLE_MEMORY_TYPES) {
+        br->set_memory_limit(
+            mem_type, br->memory_limit(mem_type) - br->memory_available(mem_type)
+        );
+    }
+    auto& manager = br->spill_manager();
+    // No type has anything to spill. Pinned host's round outlasts the wait between
+    // sweeps. Host's spill blocks until released, so its request stays pending.
+    std::atomic<int> device_spills{0};
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool host_entered{false};
+    bool host_released{false};
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t, MemoryType mem_type, SpillRecorder const&) -> std::size_t {
+            if (mem_type == MemoryType::DEVICE) {
+                ++device_spills;
+            } else if (mem_type == MemoryType::PINNED_HOST) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            } else if (mem_type == MemoryType::HOST) {
+                std::unique_lock lock(mutex);
+                host_entered = true;
+                cv.notify_all();
+                cv.wait(lock, [&] { return host_released; });
+            }
+            return 0;
+        },
+        /* priority = */ 0
+    );
+
+    // Each type is asked once the previous one had nothing to spill, until host is.
+    SpillManager::HeadroomRequester requester;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    std::optional<MemoryType> asked;
+    while (asked != MemoryType::HOST && std::chrono::steady_clock::now() < deadline) {
+        asked = requester.request(manager, 1_KiB, ADDRESSABLE_MEMORY_TYPES);
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(asked, MemoryType::HOST);
+    {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return host_entered; });
+    }
+    EXPECT_EQ(device_spills, 1);
+
+    // No type is asked while host's request is pending.
+    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_FALSE(
+            requester.request(manager, 1_KiB, ADDRESSABLE_MEMORY_TYPES).has_value()
+        );
+    }
+    EXPECT_EQ(device_spills, 1);
+
+    {
+        std::lock_guard lock(mutex);
+        host_released = true;
+    }
+    cv.notify_all();
+
+    // Host had nothing to spill either, so the sweep ends and, after the wait, a new
+    // sweep starts at device.
+    asked.reset();
+    while (asked != MemoryType::DEVICE && std::chrono::steady_clock::now() < deadline) {
+        asked = requester.request(manager, 1_KiB, ADDRESSABLE_MEMORY_TYPES);
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(asked, MemoryType::DEVICE);
+    manager.remove_spill_function(fid);
 }

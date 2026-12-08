@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -10,7 +13,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <tuple>
 #include <utility>
 
 #include <rapidsmpf/error.hpp>
@@ -39,13 +41,27 @@ void expect_spillable(MemoryType mem_type) {
 SpillManager::SpillManager(
     BufferResource* br, std::optional<Duration> periodic_spill_check
 )
-    : br_{br} {
+    : br_{br}, periodic_spill_check_{periodic_spill_check} {
     if (periodic_spill_check.has_value()) {
         periodic_spill_thread_.emplace(
             // Only the spill thread touches `failures`.
             [this, failures = PerMemoryType<std::size_t>{}]() mutable {
                 for (auto const mem_type : ADDRESSABLE_MEMORY_TYPES) {
-                    periodic_spill(mem_type, failures[mem_type]);
+                    auto const [headroom, round] = take_headroom_request(mem_type);
+                    auto const result =
+                        periodic_spill(mem_type, headroom, failures[mem_type]);
+                    if (round.has_value()) {
+                        std::lock_guard const lock(headroom_requests_mutex_);
+                        auto& requests = headroom_requests_[mem_type];
+                        requests.rounds_handled = *round;
+                        requests.last_result = result;
+                    }
+                }
+                // `request_headroom()` resumes the thread also when no spill function
+                // is registered. Pause it again unless a headroom request is pending.
+                std::lock_guard const lock(mutex_);
+                if (spill_functions_.empty()) {
+                    pause_unless_requested_unsafe();
                 }
             },
             *periodic_spill_check,
@@ -66,9 +82,12 @@ SpillManager::SpillManager(
     }
 }
 
-void SpillManager::periodic_spill(MemoryType mem_type, std::size_t& failures) noexcept {
+SpillManager::HeadroomResult SpillManager::periodic_spill(
+    MemoryType mem_type, std::int64_t headroom, std::size_t& failures
+) noexcept {
+    HeadroomResult result{};
     try {
-        std::ignore = spill_to_make_headroom(0, mem_type, SpillReason::PERIODIC);
+        result = spill_to_make_headroom(headroom, mem_type, SpillReason::PERIODIC);
     } catch (...) {
         // A spill function threw, e.g. because a buffer could not be allocated in the
         // memory type it spills to. The spill functions leave data they could not move
@@ -86,7 +105,10 @@ void SpillManager::periodic_spill(MemoryType mem_type, std::size_t& failures) no
                 // report a recoverable spill error must not terminate the process.
             }
         }
-        return;
+        return {
+            .deficit = static_cast<std::size_t>(std::max<std::int64_t>(headroom, 0)),
+            .spilled = 0
+        };
     }
     if (failures > 0) {
         try {
@@ -98,6 +120,19 @@ void SpillManager::periodic_spill(MemoryType mem_type, std::size_t& failures) no
         }
         failures = 0;
     }
+    return result;
+}
+
+std::pair<std::int64_t, std::optional<std::uint64_t>> SpillManager::take_headroom_request(
+    MemoryType mem_type
+) {
+    std::lock_guard const lock(headroom_requests_mutex_);
+    auto& requests = headroom_requests_[mem_type];
+    auto const headroom = std::exchange(requests.target, 0);
+    if (headroom <= 0) {
+        return {0, std::nullopt};
+    }
+    return {headroom, ++requests.rounds_taken};
 }
 
 SpillManager::~SpillManager() {
@@ -137,8 +172,59 @@ void SpillManager::remove_spill_function(SpillFunctionID fid) {
 
     // Asynchronously pause the spill thread if no spill functions are left.
     if (periodic_spill_thread_.has_value() && spill_functions_.empty()) {
+        pause_unless_requested_unsafe();
+    }
+}
+
+bool SpillManager::headroom_round_handled(
+    MemoryType mem_type, std::uint64_t round
+) const {
+    if (periodic_spill_thread_.has_value() && periodic_spill_thread_->error() != nullptr)
+    {
+        return true;
+    }
+    return headroom_requests(mem_type).rounds_handled >= round;
+}
+
+void SpillManager::pause_unless_requested_unsafe() {
+    // Checking and pausing under `headroom_requests_mutex_` means that a request
+    // recorded after the check resumes the thread after the pause.
+    std::lock_guard const lock(headroom_requests_mutex_);
+    if (std::ranges::all_of(ADDRESSABLE_MEMORY_TYPES, [this](MemoryType mem_type) {
+            return headroom_requests_[mem_type].target <= 0;
+        }))
+    {
         periodic_spill_thread_->pause_nb();
     }
+}
+
+std::optional<std::uint64_t> SpillManager::request_headroom(
+    std::int64_t headroom, MemoryType mem_type
+) {
+    expect_spillable(mem_type);
+    // A failed thread never handles a round, so record nothing.
+    if (!periodic_spill_thread_.has_value() || periodic_spill_thread_->error() != nullptr
+        || headroom <= 0)
+    {
+        return std::nullopt;
+    }
+    std::uint64_t round{};
+    {
+        std::lock_guard const lock(headroom_requests_mutex_);
+        auto& requests = headroom_requests_[mem_type];
+        requests.target = std::max(requests.target, headroom);
+        // The next round taken includes this target.
+        round = requests.rounds_taken + 1;
+    }
+    periodic_spill_thread_->resume();
+    return round;
+}
+
+SpillManager::HeadroomRequests SpillManager::headroom_requests(
+    MemoryType mem_type
+) const {
+    std::lock_guard const lock(headroom_requests_mutex_);
+    return headroom_requests_[mem_type];
 }
 
 std::size_t SpillManager::spill_unsafe(
@@ -187,6 +273,10 @@ std::size_t SpillManager::spill_unsafe(
     return spilled;
 }
 
+std::optional<Duration> SpillManager::periodic_spill_check() const noexcept {
+    return periodic_spill_check_;
+}
+
 bool SpillManager::spilling_now(MemoryType mem_type) const noexcept {
     return spills_in_flight_[mem_type].load(std::memory_order_acquire) > 0;
 }
@@ -225,6 +315,116 @@ SpillManager::HeadroomResult SpillManager::spill_to_make_headroom(
         .deficit = deficit,
         .spilled = spill_unsafe(deficit, mem_type, SpillRecorder{*br_, reason, trigger})
     };
+}
+
+std::optional<MemoryType> SpillManager::HeadroomRequester::request(
+    SpillManager& spill_manager,
+    std::int64_t headroom,
+    std::span<MemoryType const> mem_types
+) {
+    std::ranges::for_each(mem_types, expect_spillable);
+    if (spill_manager_ == nullptr) {
+        spill_manager_ = &spill_manager;
+    }
+    RAPIDSMPF_EXPECTS(
+        spill_manager_ == &spill_manager,
+        "a HeadroomRequester must ask the same spill manager on every call",
+        std::invalid_argument
+    );
+    auto* br = spill_manager.br_;
+    auto const interval = spill_manager.periodic_spill_check();
+    if (!interval.has_value() || headroom <= 0) {
+        return std::nullopt;  // No periodic spill thread, or nothing to make room for.
+    }
+    // Called on every failed allocation attempt, so check the cheap cases first: a
+    // pending request, or the wait before a new sweep.
+    if (is_pending()) {
+        return std::nullopt;
+    }
+    auto const now = std::chrono::steady_clock::now();
+    if (retry_at_.has_value() && now < *retry_at_) {
+        return std::nullopt;
+    }
+    std::array<MemoryType, MEMORY_TYPES.size()> reservable{};
+    std::size_t num_reservable{0};
+    for (auto const mem_type : mem_types) {
+        if (br->is_reservable(mem_type) && num_reservable < reservable.size()) {
+            reservable[num_reservable++] = mem_type;
+        }
+    }
+    std::span<MemoryType const> const types{reservable.data(), num_reservable};
+    // If a type has room, the next allocation attempt can take it.
+    if (std::ranges::any_of(types, [&](MemoryType mem_type) {
+            return br->memory_available_for_reservation(mem_type) >= headroom;
+        }))
+    {
+        return std::nullopt;
+    }
+    Duration const first_wait =
+        std::max<Duration>(2 * *interval, std::chrono::milliseconds{1});
+    Duration const max_wait =
+        std::max<Duration>(first_wait, br->memory_reserve_timeout());
+    // After a sweep in which no type had anything to spill, wait, then start a new sweep,
+    // since data can become spillable without an allocation succeeding, e.g. a received
+    // message that reaches its consumer.
+    if (retry_at_.has_value()) {
+        retry_at_.reset();
+        state_ = {};
+    }
+    // Ask the most preferred type that may still free memory. A type's request is
+    // pending until the spill thread has handled its round. If that round found a
+    // deficit and spilled nothing, the type has nothing to spill and the next type is
+    // asked, otherwise the same type is asked again.
+    for (auto const mem_type : types) {
+        auto& state = state_[mem_type];
+        if (state.round > 0) {
+            if (!spill_manager.headroom_round_handled(mem_type, state.round)) {
+                return std::nullopt;  // Still pending.
+            }
+            if (!state.nothing_to_spill) {
+                auto const result = spill_manager.headroom_requests(mem_type).last_result;
+                if (result.deficit > 0 && result.spilled == 0) {
+                    state.nothing_to_spill = true;
+                } else {
+                    retry_wait_ = Duration{0};
+                }
+            }
+            if (state.nothing_to_spill) {
+                continue;
+            }
+        }
+        auto const round = spill_manager.request_headroom(headroom, mem_type);
+        if (!round.has_value()) {
+            return std::nullopt;  // No working periodic spill thread.
+        }
+        state.round = *round;
+        state.nothing_to_spill = false;
+        return mem_type;
+    }
+    // No type had anything to spill: the sweep ends.
+    retry_wait_ =
+        retry_wait_ == Duration{0} ? first_wait : std::min(2 * retry_wait_, max_wait);
+    retry_at_ =
+        now
+        + std::chrono::duration_cast<std::chrono::steady_clock::duration>(retry_wait_);
+    return std::nullopt;
+}
+
+bool SpillManager::HeadroomRequester::is_pending() const {
+    if (spill_manager_ == nullptr) {
+        return false;
+    }
+    return std::ranges::any_of(ADDRESSABLE_MEMORY_TYPES, [this](MemoryType mem_type) {
+        auto const& state = state_[mem_type];
+        return state.round > 0
+               && !spill_manager_->headroom_round_handled(mem_type, state.round);
+    });
+}
+
+void SpillManager::HeadroomRequester::reset() noexcept {
+    state_ = {};
+    retry_at_.reset();
+    retry_wait_ = Duration{0};
 }
 
 }  // namespace rapidsmpf

@@ -1302,6 +1302,105 @@ TEST(Shuffler, ReservationContextIsRecorded) {
     EXPECT_GE(placements, 1);
 }
 
+// Rank 0 owns every partition and sits at its device and host limits, with a disk
+// resource. Its received data fits only if the spill thread moves chunks already in
+// its ready postbox to disk, which happens only through the headroom requests of the
+// receive buffer allocator. The allocation timeout outlasts the test, so no message is
+// forced.
+TEST(Shuffler, ReceivesAtTheLimitsBySpillingToDisk) {
+    auto const& comm = GlobalEnvironment->comm_;
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    constexpr rapidsmpf::shuffler::PartID num_partitions = 4;
+    constexpr std::size_t n_elements = 10000;
+    constexpr std::int64_t unlimited = 1LL << 40;
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    TempDir temp_dir;
+    auto const statistics = rapidsmpf::Statistics::create();
+    auto br = rapidsmpf::BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(),
+        rapidsmpf::PinnedMemoryDisabled,
+        {{rapidsmpf::MemoryType::DEVICE, unlimited},
+         {rapidsmpf::MemoryType::HOST, unlimited}},
+        /* periodic_spill_check = */ std::chrono::milliseconds{1},
+        std::make_shared<rapidsmpf::StreamPool>(4),
+        statistics,
+        temp_dir.path(),
+        /* memory_reserve_timeout = */ std::chrono::hours{1}
+    );
+
+    std::unordered_map<rapidsmpf::shuffler::PartID, rapidsmpf::PackedData> chunks;
+    for (rapidsmpf::shuffler::PartID pid = 0; pid < num_partitions; ++pid) {
+        chunks.emplace(pid, generate_packed_data(n_elements, 0, stream, *br));
+    }
+    {
+        rapidsmpf::shuffler::Shuffler shuffler(
+            comm,
+            0,
+            num_partitions,
+            br.get(),
+            [](std::shared_ptr<rapidsmpf::Communicator> const&,
+               rapidsmpf::shuffler::PartID,
+               rapidsmpf::shuffler::PartID) -> rapidsmpf::Rank { return 0; }
+        );
+        if (comm->rank() == 0) {
+            // Its own chunks go straight to the ready postbox, where they can be
+            // spilled. Then no receive buffer fits until something is spilled, and
+            // device data can only be spilled to disk.
+            shuffler.insert(std::move(chunks));
+            br->set_memory_limit(
+                rapidsmpf::MemoryType::DEVICE,
+                rapidsmpf::safe_cast<std::int64_t>(
+                    br->device_mr_adaptor().current_allocated()
+                )
+            );
+            br->set_memory_limit(
+                rapidsmpf::MemoryType::HOST,
+                br->memory_limit(rapidsmpf::MemoryType::HOST)
+                    - br->memory_available(rapidsmpf::MemoryType::HOST)
+            );
+        }
+        GlobalEnvironment->barrier();
+        if (comm->rank() != 0) {
+            shuffler.insert(std::move(chunks));
+        }
+        shuffler.insert_finished();
+        bool finished{true};
+        try {
+            shuffler.wait(wait_timeout);
+        } catch (std::runtime_error const& e) {
+            finished = false;
+            ADD_FAILURE() << "the shuffle did not finish at the limits: " << e.what();
+        }
+        if (comm->rank() == 0) {
+            br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, unlimited);
+            br->set_memory_limit(rapidsmpf::MemoryType::HOST, unlimited);
+        }
+        if (!finished) {
+            // Without the limits, the stuck receives fit and the shuffle can shut down.
+            shuffler.wait(wait_timeout);
+        } else if (comm->rank() == 0) {
+            for (rapidsmpf::shuffler::PartID pid = 0; pid < num_partitions; ++pid) {
+                auto extracted = rapidsmpf::unspill_partitions(
+                    shuffler.extract(pid), br.get(), rapidsmpf::AllowOverbooking::YES
+                );
+                ASSERT_EQ(
+                    extracted.size(), rapidsmpf::safe_cast<std::size_t>(comm->nranks())
+                );
+                for (auto& packed : extracted) {
+                    validate_packed_data(std::move(packed), n_elements, 0, stream, *br);
+                }
+            }
+            EXPECT_FALSE(
+                statistics->has_stat("metadata-payload-exchange-forced-allocations")
+            );
+            EXPECT_GE(statistics->get_stat("receive-headroom-requests").count(), 1U);
+        }
+    }
+    GlobalEnvironment->barrier();
+}
+
 TEST(FinishCounterTests, zero_local_partitions_immediately_finished) {
     rapidsmpf::shuffler::detail::FinishCounter finish_counter(
         /*nranks=*/2, /*n_local_partitions=*/0
