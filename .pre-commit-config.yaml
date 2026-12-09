@@ -126,6 +126,7 @@ repos:
           (?x)
             ^cmake/Modules/FindCUDAToolkit[.]cmake$
       - id: verify-alpha-spec
+        args: ["--fix", "--mode", "release"]
       - id: verify-codeowners
         args: [--fix, --project-prefix=rapidsmpf]
       - id: verify-pyproject-license
