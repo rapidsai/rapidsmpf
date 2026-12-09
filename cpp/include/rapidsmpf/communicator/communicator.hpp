@@ -661,8 +661,16 @@ class Communicator {
      *
      * @note Blocks for a bounded time, about 5 seconds at most, until the notifications
      * were sent, so that they are less likely to be lost if this process exits or
-     * terminates right after. Delivery is not guaranteed: neither MPI nor UCX offer a
-     * way to wait for it, which would need an acknowledgement from every other rank.
+     * terminates right after. That includes notifications posted earlier, e.g., by
+     * `throw_if_aborted()` after this rank destroyed in-flight communication. Delivery
+     * is not guaranteed: neither MPI nor UCX offer a way to wait for it, which would
+     * need an acknowledgement from every other rank.
+     *
+     * @note With MPI, notifications that arrive after a rank stopped polling, e.g.,
+     * because it aborted already, remain unmatched on the MPI communicator. Do not build
+     * another communicator on the same MPI communicator, on any rank, after an abort:
+     * the leftover notifications would abort it right away. Use a new MPI communicator
+     * instead, e.g., an `MPI_Comm_dup()` of the old one, see `MPI::MPI()`.
      */
     void abort(std::string const& reason, bool terminate = false) noexcept;
 
@@ -689,9 +697,9 @@ class Communicator {
      * are notified the first time. That notification is only posted, without waiting for
      * it to be sent, since this is often called on the progress thread, which must not
      * stall the other operations sharing it; it then progresses in the background, like
-     * other communication. Communication operations call this, and so do the operations
-     * driven by the progress thread on every iteration, so that they fail even when they
-     * have no communication pending.
+     * other communication, and a later `abort()` waits for it. Communication operations
+     * call this, and so do the operations driven by the progress thread on every
+     * iteration, so that they fail even when they have no communication pending.
      *
      * @throws communicator_aborted If the communicator has been aborted.
      */
@@ -726,34 +734,37 @@ class Communicator {
      */
     virtual void poll_abort() {}
 
-    /// @brief How `notify_abort()` notifies the other ranks.
-    enum class AbortNotification : std::uint8_t {
-        /// @brief Post the notifications and return, see `throw_if_aborted()`.
-        Post,
-        /// @brief Wait, for a bounded time, until the notifications were sent, see
-        /// `abort()`.
-        Wait,
-        /// @brief Like `Wait`, and request the other ranks to terminate.
-        Terminate,
-    };
-
     /**
-     * @brief Notify the other ranks that the communicator has been aborted.
+     * @brief Post the notifications that the communicator has been aborted.
      *
+     * Must not wait for the notifications to be sent, since it may be called on the
+     * progress thread, see `throw_if_aborted()`; `wait_abort_notifications()` does.
      * Best effort: failures to notify a rank are ignored. The default notifies nobody,
      * for backends that cannot: the abort is then only observed on this rank.
      *
      * @param reason The reason for aborting.
-     * @param how Whether to wait for the notifications, and whether the processes of all
-     * ranks must be terminated.
+     * @param terminate Whether the processes of all ranks must be terminated. With
+     * `terminate`, the backend may also terminate the processes itself, e.g., with
+     * `MPI_Abort()`.
      */
-    virtual void notify_abort(std::string const& reason, AbortNotification how) noexcept;
+    virtual void notify_abort(std::string const& reason, bool terminate) noexcept;
+
+    /**
+     * @brief Wait until the posted abort notifications were sent.
+     *
+     * Called by `abort()` after the notifications were posted, by `abort()` itself or
+     * earlier by `throw_if_aborted()`. Waits for a bounded time, about 5 seconds at
+     * most, and does not guarantee delivery. The default does nothing.
+     */
+    virtual void wait_abort_notifications() noexcept {}
 
   private:
     std::shared_ptr<AbortState> abort_state_;
     std::shared_ptr<FutureGraveyard> graveyard_;
-    /// @brief Whether the other ranks were notified of the abort by this rank.
+    /// @brief Whether a thread claimed posting the notifications of this rank's abort.
     std::atomic<bool> abort_notified_{false};
+    /// @brief Whether the notifications of this rank's abort were posted.
+    std::atomic<bool> abort_posted_{false};
 };
 
 /// @brief Whether RapidsMPF was built with the UCXX Communicator.

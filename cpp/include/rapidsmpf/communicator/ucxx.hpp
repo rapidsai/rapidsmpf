@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <utility>
+#include <vector>
 
 #include <ucxx/api.h>
 
@@ -375,17 +377,28 @@ class UCXX final : public Communicator {
     /**
      * @copydoc Communicator::notify_abort
      *
-     * Sends an abort control message to every other rank. Except with
-     * `AbortNotification::Post`, then flushes the endpoints and waits, for about 5
-     * seconds at most, until the sends and the flushes completed. Neither guarantees
-     * delivery, see the implementation.
+     * Posts an abort control message to every other rank.
      */
-    void notify_abort(std::string const& reason, AbortNotification how) noexcept override;
+    void notify_abort(std::string const& reason, bool terminate) noexcept override;
+
+    /**
+     * @copydoc Communicator::wait_abort_notifications
+     *
+     * Flushes the endpoints the notifications were posted to, and waits until the
+     * sends and the flushes completed. Neither guarantees delivery, see the
+     * implementation.
+     */
+    void wait_abort_notifications() noexcept override;
 
   private:
     std::shared_ptr<SharedResources> shared_resources_;
     std::shared_ptr<ProgressThread> progress_thread_;
     std::atomic<std::uint64_t> abort_poll_count_{0};  ///< Calls to `poll_abort()`.
+    std::mutex abort_sends_mutex_;  ///< Protects `abort_sends_` and `abort_endpoints_`.
+    /// @brief The abort notifications posted by `notify_abort()`.
+    std::vector<std::shared_ptr<::ucxx::Request>> abort_sends_;
+    /// @brief The endpoints the abort notifications were posted to.
+    std::vector<std::shared_ptr<::ucxx::Endpoint>> abort_endpoints_;
 
     std::shared_ptr<::ucxx::Endpoint> get_endpoint(Rank rank);
     void progress_worker();

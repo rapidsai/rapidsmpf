@@ -231,7 +231,11 @@ cdef class Communicator:
         - Single: there are no other ranks.
 
         In-flight communication is not cancelled; an aborted communicator must
-        not be used for communication anymore.
+        not be used for communication anymore. With MPI, notifications that
+        arrive after a rank stopped polling remain unmatched on the mpi4py
+        communicator: do not create another communicator on it, on any rank,
+        since they would abort it right away. Use a new one instead, e.g.,
+        ``comm.Dup()``, see :func:`rapidsmpf.communicator.mpi.new_communicator`.
 
         RapidsMPF never calls this itself: errors are reported as exceptions,
         and it is up to the application to decide whether an error is
@@ -239,9 +243,11 @@ cdef class Communicator:
 
         Blocks for a bounded time, about 5 seconds at most, until the
         notifications were sent, so that they are less likely to be lost if
-        this process exits or terminates right after. Delivery is not
-        guaranteed: neither MPI nor UCX offer a way to wait for it, which would
-        need an acknowledgement from every other rank.
+        this process exits or terminates right after. That includes
+        notifications posted earlier, e.g., after this rank destroyed an
+        operation with communication in flight. Delivery is not guaranteed:
+        neither MPI nor UCX offer a way to wait for it, which would need an
+        acknowledgement from every other rank.
 
         Parameters
         ----------

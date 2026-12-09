@@ -269,6 +269,26 @@ TEST(DroppedFutures, InFlightCommunicationAbortsTheCommunicator) {
     EXPECT_EQ(state->freed_in_flight.load(), 0);
 }
 
+TEST(DroppedFutures, AbortWaitsForNotificationsPostedBefore) {
+    auto comm = std::make_shared<FakeCommunicator>(GlobalEnvironment->comm_);
+    auto const state = comm->state();
+    // A dropped in-flight receive aborts the communicator locally.
+    std::ignore = comm->recv_sync_host_data(
+        1, rapidsmpf::Tag{0, 0}, std::make_unique<std::vector<std::uint8_t>>(1)
+    );
+    ASSERT_TRUE(comm->is_aborted());
+    // The next check, e.g., by an operation on the progress thread, posts the
+    // notifications without waiting for them.
+    EXPECT_THROW(comm->throw_if_aborted(), rapidsmpf::communicator_aborted);
+    EXPECT_EQ(state->abort_posts.load(), 1);
+    EXPECT_EQ(state->abort_waits.load(), 0);
+    // `abort()` doesn't post them again, but still waits for them.
+    comm->abort("injected failure");
+    EXPECT_EQ(state->abort_posts.load(), 1);
+    EXPECT_EQ(state->abort_waits.load(), 1);
+    comm->complete_futures();
+}
+
 TEST(DroppedFutures, CompletedCommunicationDoesNotAbort) {
     auto comm = std::make_shared<FakeCommunicator>(GlobalEnvironment->comm_);
     auto const state = comm->state();

@@ -1816,14 +1816,11 @@ void UCXX::poll_abort() {
     progress_worker();
 }
 
-void UCXX::notify_abort(std::string const& reason, AbortNotification how) noexcept {
+void UCXX::notify_abort(std::string const& reason, bool terminate) noexcept {
     // Best effort: failures (e.g., a peer we cannot reach) are ignored.
     try {
         auto const self = shared_resources_->rank();
-        bool const terminate = how == AbortNotification::Terminate;
-        std::vector<std::shared_ptr<::ucxx::Endpoint>> endpoints;
-        // The sends, then the flushes, waited for below.
-        std::vector<std::shared_ptr<::ucxx::Request>> reqs;
+        std::lock_guard lock(abort_sends_mutex_);
         for (Rank peer = 0; peer < shared_resources_->nranks(); ++peer) {
             if (peer == self) {
                 continue;
@@ -1839,19 +1836,33 @@ void UCXX::notify_abort(std::string const& reason, AbortNotification how) noexce
                                    shared_resources_->get_control_callback_info()
                                )
                                .build();
-                reqs.push_back(req);
+                abort_sends_.push_back(req);
                 // Keeps the message alive until the request completes.
                 shared_resources_->add_future(
                     std::make_unique<HostFuture>(std::move(req), std::move(packed))
                 );
-                endpoints.push_back(std::move(endpoint));
+                if (!contains(abort_endpoints_, endpoint)) {
+                    abort_endpoints_.push_back(std::move(endpoint));
+                }
             } catch (...) {
                 logger()->warn("failed to send abort message to rank ", peer);
             }
         }
-        if (how == AbortNotification::Post) {
-            // Sent in the background, progressed like the other communication.
-            return;
+        // Sent in the background, progressed like the other communication, and waited
+        // for by `wait_abort_notifications()`.
+    } catch (...) {
+        // Best effort.
+    }
+}
+
+void UCXX::wait_abort_notifications() noexcept {
+    try {
+        std::vector<std::shared_ptr<::ucxx::Request>> reqs;
+        std::vector<std::shared_ptr<::ucxx::Endpoint>> endpoints;
+        {
+            std::lock_guard lock(abort_sends_mutex_);
+            reqs = abort_sends_;
+            endpoints = abort_endpoints_;
         }
         // A completed send only means that it completed locally, not that the message
         // left this process: e.g., with TCP, a send completes even if the socket only

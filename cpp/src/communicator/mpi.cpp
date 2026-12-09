@@ -302,8 +302,8 @@ MPI::~MPI() noexcept {
     }
 }
 
-void MPI::notify_abort(std::string const& reason, AbortNotification how) noexcept {
-    if (how == AbortNotification::Terminate) {
+void MPI::notify_abort(std::string const& reason, bool terminate) noexcept {
+    if (terminate) {
         // Terminates all processes of `comm_`, it is not expected to return.
         MPI_Abort(comm_, EXIT_FAILURE);
         return;
@@ -316,8 +316,6 @@ void MPI::notify_abort(std::string const& reason, AbortNotification how) noexcep
             );
             return;
         }
-        // Held while waiting for the sends below too. Only the destructor competes for
-        // it today; a new user must not rely on taking it quickly.
         std::lock_guard lock(abort_sends_mutex_);
         for (Rank peer = 0; peer < nranks_; ++peer) {
             if (peer == rank_) {
@@ -340,12 +338,19 @@ void MPI::notify_abort(std::string const& reason, AbortNotification how) noexcep
                 abort_sends_.emplace_back(req, std::move(msg));
             }
         }
-        if (how == AbortNotification::Post) {
-            // Sent in the background, progressed by later MPI calls. The destructor
-            // keeps unfinished sends going.
-            return;
-        }
-        // Give the notifications a chance to be sent before returning.
+        // Sent in the background, progressed by later MPI calls, and waited for by
+        // `wait_abort_notifications()`. The destructor keeps unfinished sends going.
+    } catch (...) {
+        // Best effort.
+    }
+}
+
+void MPI::wait_abort_notifications() noexcept {
+    try {
+        // Held while waiting. Only `notify_abort()`, which runs before, and the
+        // destructor compete for it today; a new user must not rely on taking it
+        // quickly.
+        std::lock_guard lock(abort_sends_mutex_);
         auto const deadline = std::chrono::steady_clock::now() + abort_send_timeout;
         while (std::chrono::steady_clock::now() < deadline) {
             bool all_done = true;

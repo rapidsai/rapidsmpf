@@ -162,6 +162,14 @@ class MPI final : public Communicator {
     /**
      * @brief Construct an MPI communicator.
      *
+     * Uses @p comm directly, without duplicating it.
+     *
+     * @warning Do not build an `MPI` communicator on an MPI communicator that an
+     * aborted `MPI` communicator used, on any rank: notifications of that abort may
+     * still be unmatched on it, and would abort the new communicator right away (see
+     * `Communicator::abort()`). Use a new MPI communicator instead, e.g., an
+     * `MPI_Comm_dup()` of the old one.
+     *
      * @param comm The MPI communicator to be used for communication.
      * @param progress_thread Progress thread for this communicator.
      * @param logger Externally provided logger. Must be non-null. The
@@ -331,21 +339,27 @@ class MPI final : public Communicator {
     /**
      * @copydoc Communicator::notify_abort
      *
-     * Sends the reason to every other rank on the largest MPI tag, `MPI_TAG_UB`, or
-     * calls `MPI_Abort()` with `AbortNotification::Terminate`. With
-     * `AbortNotification::Wait`, waits for the sends to complete locally, for about
-     * 5 seconds at most.
+     * Posts a send of the reason to every other rank on the largest MPI tag,
+     * `MPI_TAG_UB`, or calls `MPI_Abort()` if `terminate` is true.
      *
      * @note If `MPI_TAG_UB` lies within the range of `Tag`, e.g., with the UCX PML of
      * Open MPI, it is the largest `Tag`, that is the last stage of the largest `OpID`,
      * which is then reserved: sends and receives on it throw `std::invalid_argument`.
      *
-     * @note After aborting, the MPI communicator may hold unmatched messages. Do not
-     * free it and keep creating MPI communicators, implementations such as Open MPI
-     * may fail when the context of a freed communicator with unmatched messages is
-     * reused.
+     * @note After aborting, the MPI communicator may hold unmatched messages, e.g.,
+     * notifications that arrived after a rank stopped polling. Do not free it, since
+     * implementations such as Open MPI may fail when the context of a freed communicator
+     * with unmatched messages is reused, and do not build another `MPI` communicator on
+     * it, since the unmatched notifications would abort it right away.
      */
-    void notify_abort(std::string const& reason, AbortNotification how) noexcept override;
+    void notify_abort(std::string const& reason, bool terminate) noexcept override;
+
+    /**
+     * @copydoc Communicator::wait_abort_notifications
+     *
+     * Tests the posted sends until they completed locally.
+     */
+    void wait_abort_notifications() noexcept override;
 
   private:
     /**
