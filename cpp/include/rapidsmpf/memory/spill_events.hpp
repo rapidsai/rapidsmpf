@@ -97,11 +97,26 @@ class BufferResource;
 /**
  * @brief Records the spills of one spill request, bound to its reason and trigger.
  *
- * Whoever starts a spill knows why it happens and who caused it, and the container
- * that moves the data knows who held it. The initiator creates a recorder, e.g.
- * `SpillManager::spill()` passes one to every spill function, and the container calls
- * `record()` with the owner of each move it completes. A recorder is a cheap value,
- * it does not own the buffer resource, which must outlive it.
+ * This class exists to connect the initiator of the spill (who knows why it
+ * happens and who caused it) with the container that moves the data (who holds
+ * the data being moved). The spill initiator, e.g. `SpillManager::spill()`,
+ * creates a `SpillRecorder`.  That spill recorder is passed to every spill
+ * function (e.g. the callbacks registered with
+ * `SpillManager::add_spill_function()`). In general, spill functions use the
+ * supplied recorder to record the spills they complete, supplying the owner of
+ * the data they move. All the built-in spill paths do this, and registered
+ * spill callbacks must do so too.
+ *
+ * Not all moves are spills, and so won't record a spill event:
+ *
+ * 1. `BufferResource::move()` does not invoke the recorder when it "moves" a buffer
+ *    between memory types that are already in the same tier.
+ * 2. `unspill_partitions()` restores data to the device, and does not record a spill.
+ * 3. `BufferResource::ensure_memory_type()` stages disk-backed data for sending without
+ *    recording a spill.
+ * 4. A receive that lands directly in host or pinned host memory because device
+ *    memory has no room is an initial allocation, not a move, and produces no
+ *    spill event.
  */
 class SpillRecorder {
   public:
@@ -131,7 +146,7 @@ class SpillRecorder {
      *
      * @param owner The context of the container that held the data.
      * @param source The memory type the data was released from.
-     * @param destination The memory type the data was moved to.
+     * @param destination The memory type the data was moved to, distinct from @p source.
      * @param bytes The payload bytes released from @p source.
      * @param start When the move began, i.e. right after the destination reservation
      * succeeded and before the copy started.
