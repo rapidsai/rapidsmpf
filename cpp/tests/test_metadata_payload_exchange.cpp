@@ -149,14 +149,28 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
         return ret;
     }
 
-    /// Force the receive of one message from the previous rank, handled by the given
-    /// `on_forced_receive`, and progress until `progress()` throws an `Exception`.
-    /// Returns the exception message, or `std::nullopt` if nothing was thrown within the
-    /// deadline. Uses a communicator of its own, since the failed exchange is destroyed
-    /// without having observed the completion of its send, which may abort its
-    /// communicator.
+    /// The outcome of `force_receive_until_progress_throws()` on this rank.
+    struct ForcedReceiveThrowResult {
+        /// Whether this rank received the forced message.
+        bool is_receiver{false};
+        /// The message of the exception thrown by `progress()` on the receiver, or
+        /// `std::nullopt` if nothing was thrown within the deadline.
+        std::optional<std::string> what;
+    };
+
+    /// Send one message from rank 0 to rank 1, whose receive buffer is forced and
+    /// handled by the given `on_forced_receive`, and progress rank 1 until `progress()`
+    /// throws an `Exception`.
+    ///
+    /// The exchange is one-directional, so no rank stops progressing while another
+    /// still depends on it: rank 0 progresses until its send has completed, while rank
+    /// 1 progresses until it throws, and then keeps progressing the communicator until
+    /// rank 0 acknowledges that its send has completed. Other ranks take no part. So
+    /// nothing is in flight when the exchanges are destroyed. As a
+    /// safety net, the exchanges use a communicator of their own, since destroying an
+    /// exchange with communication in flight may abort its communicator.
     template <typename Exception>
-    std::optional<std::string> force_receive_until_progress_throws(
+    ForcedReceiveThrowResult force_receive_until_progress_throws(
         OnForcedReceiveFn on_forced_receive
     ) {
         finish_and_wait();
@@ -164,11 +178,19 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
         exchange_comm = GlobalEnvironment->new_comm();
         EXPECT_NE(exchange_comm, nullptr);
         if (exchange_comm == nullptr) {
-            return std::nullopt;
+            return {};
         }
         // The ranks of the new communicator may differ from those of `comm`.
-        Rank const next_rank = (exchange_comm->rank() + 1) % exchange_comm->nranks();
+        Rank const rank = exchange_comm->rank();
+        constexpr Rank sender = 0;
+        constexpr Rank receiver = 1;
         constexpr std::size_t data_size = 64;
+        std::vector<Rank> peers;
+        if (rank == sender) {
+            peers = {receiver};
+        } else if (rank == receiver) {
+            peers = {sender};
+        }
 
         reset_exchange(
             [&](BufferResource*,
@@ -182,30 +204,72 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
             std::chrono::milliseconds{10},
             OpID{43},
             nullptr,
-            std::nullopt,
+            std::move(peers),
             std::move(on_forced_receive)
         );
         GlobalEnvironment->barrier();
 
-        comm_interface->send(create_test_message(next_rank, {0x01}, data_size));
-        // Progress until it throws. The deadline only exists to avoid a hang if
-        // progress() never throws, so it is far longer than the expected wait.
-        std::optional<std::string> what;
+        // The deadlines only exist to avoid a hang, so they are far longer than the
+        // expected wait.
+        ForcedReceiveThrowResult result{.is_receiver = rank == receiver};
         auto const deadline = Clock::now() + std::chrono::seconds{30};
-        while (!what.has_value() && Clock::now() < deadline) {
-            try {
-                comm_interface->progress();
-            } catch (Exception const& e) {
-                what = e.what();
+        // Tells the receiver that the send has completed. Not used by the exchange.
+        Tag const ack_tag{OpID{43}, 2};
+        auto const progress_until_complete = [&](auto& future) {
+            while (!exchange_comm->test(future) && Clock::now() < deadline) {
+                std::this_thread::yield();
             }
-            std::this_thread::yield();
+            EXPECT_TRUE(exchange_comm->test(future)) << "the ack did not complete";
+        };
+        if (rank == sender) {
+            // Retain the message, so its release shows that its payload send has
+            // completed, and progress until the metadata send has completed too. The
+            // receiver progresses meanwhile, so the send can complete also when it
+            // needs the receiver.
+            auto message = create_test_message(receiver, {0x01}, data_size);
+            comm_interface->send(
+                std::make_unique<MetadataPayloadExchange::Message>(
+                    receiver,
+                    message->release_metadata(),
+                    message->release_data(),
+                    MetadataPayloadExchange::AfterSend::RETAIN
+                )
+            );
+            std::size_t num_released{0};
+            while ((num_released == 0 || !comm_interface->is_idle())
+                   && Clock::now() < deadline)
+            {
+                comm_interface->progress();
+                num_released += comm_interface->release_sent().size();
+                std::this_thread::yield();
+            }
+            EXPECT_EQ(num_released, 1);
+            EXPECT_TRUE(comm_interface->is_idle()) << "the send did not complete";
+            auto ack = exchange_comm->send(
+                std::make_unique<std::vector<std::uint8_t>>(1), receiver, ack_tag
+            );
+            progress_until_complete(ack);
+        } else if (rank == receiver) {
+            while (!result.what.has_value() && Clock::now() < deadline) {
+                try {
+                    comm_interface->progress();
+                } catch (Exception const& e) {
+                    result.what = e.what();
+                }
+                std::this_thread::yield();
+            }
+            // The exchange is no longer progressed after the throw, so progress the
+            // communicator until the sender has seen its send complete, in case the
+            // send still needs the receiver, e.g. for a rendezvous acknowledgement.
+            auto ack = exchange_comm->recv_sync_host_data(
+                sender, ack_tag, std::make_unique<std::vector<std::uint8_t>>(1)
+            );
+            progress_until_complete(ack);
         }
-        // Every rank threw after its payload was received, so all sends have delivered
-        // their data and destroying the exchange and its send buffers is safe.
         GlobalEnvironment->barrier();
         comm_interface.reset();
         GlobalEnvironment->barrier();
-        return what;
+        return result;
     }
 
     void TearDown() override {
@@ -1808,7 +1872,7 @@ TEST_F(MetadataPayloadExchangeTest, ThrowingOnForcedReceivePropagatesFromProgres
         GTEST_SKIP() << "Test requires at least 2 ranks";
     }
     int num_calls{0};
-    auto const what = force_receive_until_progress_throws<std::runtime_error>(
+    auto const result = force_receive_until_progress_throws<std::runtime_error>(
         [&](BufferResource*,
             std::unique_ptr<Buffer>&& buffer) -> std::unique_ptr<Buffer> {
             ++num_calls;
@@ -1816,8 +1880,13 @@ TEST_F(MetadataPayloadExchangeTest, ThrowingOnForcedReceivePropagatesFromProgres
             throw std::runtime_error("forced receive failed");
         }
     );
-    ASSERT_TRUE(what.has_value()) << "progress() did not throw within the deadline";
-    EXPECT_EQ(*what, "forced receive failed");
+    if (!result.is_receiver) {
+        EXPECT_EQ(num_calls, 0);
+        return;
+    }
+    ASSERT_TRUE(result.what.has_value())
+        << "progress() did not throw within the deadline";
+    EXPECT_EQ(*result.what, "forced receive failed");
     EXPECT_EQ(num_calls, 1);
 }
 
@@ -1826,13 +1895,17 @@ TEST_F(MetadataPayloadExchangeTest, OnForcedReceiveReturningNullptrThrows) {
     if (comm->nranks() < 2) {
         GTEST_SKIP() << "Test requires at least 2 ranks";
     }
-    auto const what = force_receive_until_progress_throws<std::logic_error>(
+    auto const result = force_receive_until_progress_throws<std::logic_error>(
         [](BufferResource*, std::unique_ptr<Buffer>&&) -> std::unique_ptr<Buffer> {
             return nullptr;
         }
     );
-    ASSERT_TRUE(what.has_value()) << "progress() did not throw within the deadline";
-    EXPECT_THAT(*what, ::testing::HasSubstr("on_forced_receive returned nullptr"));
+    if (!result.is_receiver) {
+        return;
+    }
+    ASSERT_TRUE(result.what.has_value())
+        << "progress() did not throw within the deadline";
+    EXPECT_THAT(*result.what, ::testing::HasSubstr("on_forced_receive returned nullptr"));
 }
 
 TEST_F(MetadataPayloadExchangeTest, RejectsEmptyAllocator) {
