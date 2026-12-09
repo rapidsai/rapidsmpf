@@ -62,36 +62,22 @@ std::uint64_t BufferResource::record_reservation_event(
     return recording_->id;
 }
 
-void SpillRecorder::record(
-    ReservationContext owner,
-    MemoryType source,
-    MemoryType destination,
-    std::uint64_t bytes,
-    std::chrono::steady_clock::time_point start,
-    std::chrono::steady_clock::time_point end
-) const noexcept {
-    br_->record_spill(reason_, trigger_, owner, source, destination, bytes, start, end);
+void SpillRecorder::record(Move const& move) const noexcept {
+    br_->record_spill(reason_, trigger_, move);
 }
 
 void BufferResource::record_spill(
-    SpillReason reason,
-    ReservationContext trigger,
-    ReservationContext owner,
-    MemoryType source,
-    MemoryType destination,
-    std::uint64_t bytes,
-    std::chrono::steady_clock::time_point start,
-    std::chrono::steady_clock::time_point end
+    SpillReason reason, ReservationContext trigger, SpillRecorder::Move const& move
 ) noexcept {
-    if (bytes == 0 || !recording_enabled_.load(std::memory_order_acquire)) {
+    if (move.bytes == 0 || !recording_enabled_.load(std::memory_order_acquire)) {
         return;
     }
     auto const to_ns = [](std::chrono::steady_clock::time_point t) {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch())
             .count();
     };
-    auto const end_ns = to_ns(end);
-    auto const start_ns = std::min(to_ns(start), end_ns);
+    auto const end_ns = to_ns(move.end);
+    auto const start_ns = std::min(to_ns(move.start), end_ns);
     std::lock_guard lock(recording_mutex_);
     // A spill that ended before the session started belongs to an earlier session.
     if (!recording_ || end_ns < recording_->steady_time_anchor_ns) {
@@ -111,10 +97,10 @@ void BufferResource::record_spill(
              .end_ns = to_unix(end_ns),
              .reason = reason,
              .trigger = trigger,
-             .owner = owner,
-             .source_type = source,
-             .destination_type = destination,
-             .bytes = bytes}
+             .owner = move.owner,
+             .source_type = move.source_type,
+             .destination_type = move.destination_type,
+             .bytes = move.bytes}
         );
     } catch (...) {
         // Allocation failure while appending, dropped like a capped event.

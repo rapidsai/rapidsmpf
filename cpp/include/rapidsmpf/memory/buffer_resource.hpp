@@ -888,14 +888,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
 
     friend class SpillRecorder;
     void record_spill(
-        SpillReason reason,
-        ReservationContext trigger,
-        ReservationContext owner,
-        MemoryType source,
-        MemoryType destination,
-        std::uint64_t bytes,
-        std::chrono::steady_clock::time_point start,
-        std::chrono::steady_clock::time_point end
+        SpillReason reason, ReservationContext trigger, SpillRecorder::Move const& move
     ) noexcept;
 
     /** @brief Private constructor, use `create()` or `from_options()`. */

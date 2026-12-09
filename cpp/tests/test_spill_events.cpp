@@ -44,13 +44,13 @@ std::shared_ptr<BufferResource> make_resource(
 }
 
 void record(BufferResource& br, ReservationContext owner, std::uint64_t bytes = 8) {
-    SpillRecorder{br}.record(
-        owner,
-        MemoryType::DEVICE,
-        MemoryType::HOST,
-        bytes,
-        std::chrono::steady_clock::now()
-    );
+    SpillRecorder{br}.record({
+        .owner = owner,
+        .source_type = MemoryType::DEVICE,
+        .destination_type = MemoryType::HOST,
+        .bytes = bytes,
+        .start = std::chrono::steady_clock::now(),
+    });
 }
 
 // A spill function that records one move of `amount` bytes held by `holder`.
@@ -58,9 +58,13 @@ SpillManager::SpillFunction record_as(ReservationContext holder) {
     return [holder](
                std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
            ) -> std::size_t {
-        recorder.record(
-            holder, mem_type, MemoryType::HOST, amount, std::chrono::steady_clock::now()
-        );
+        recorder.record({
+            .owner = holder,
+            .source_type = mem_type,
+            .destination_type = MemoryType::HOST,
+            .bytes = amount,
+            .start = std::chrono::steady_clock::now(),
+        });
         return amount;
     };
 }
@@ -75,7 +79,13 @@ TEST(SpillEvents, RecorderStampsReasonAndTrigger) {
     EXPECT_EQ(recorder.reason(), SpillReason::DEVICE_RESERVATION);
     EXPECT_EQ(recorder.trigger(), trigger);
     auto const start = std::chrono::steady_clock::now();
-    recorder.record(owner, MemoryType::HOST, MemoryType::DISK, 16, start);
+    recorder.record({
+        .owner = owner,
+        .source_type = MemoryType::HOST,
+        .destination_type = MemoryType::DISK,
+        .bytes = 16,
+        .start = start,
+    });
     auto batch = br->stop_memory_event_recording();
     EXPECT_TRUE(batch.reservation_events.empty());
     ASSERT_EQ(batch.spill_events.size(), 2);
@@ -108,14 +118,18 @@ TEST(SpillEvents, RecorderWorksFromAnyThread) {
     br->start_memory_event_recording();
     SpillRecorder const recorder{*br, SpillReason::SHUFFLE_HEADROOM, trigger};
     std::thread([&] {
-        recorder.record(
-            {}, MemoryType::DEVICE, MemoryType::HOST, 8, std::chrono::steady_clock::now()
-        );
+        recorder.record({
+            .source_type = MemoryType::DEVICE,
+            .destination_type = MemoryType::HOST,
+            .bytes = 8,
+            .start = std::chrono::steady_clock::now(),
+        });
     }).join();
     auto batch = br->stop_memory_event_recording();
     ASSERT_EQ(batch.spill_events.size(), 1);
     EXPECT_EQ(batch.spill_events[0].reason, SpillReason::SHUFFLE_HEADROOM);
     EXPECT_EQ(batch.spill_events[0].trigger, trigger);
+    EXPECT_FALSE(batch.spill_events[0].owner.is_attributed());
 }
 
 TEST(SpillEvents, SpillManagerPassesCause) {
@@ -153,12 +167,18 @@ TEST(SpillEvents, TimestampsShareReservationAnchors) {
     br->start_memory_event_recording();
     auto reservation = br->reserve_or_fail(10, MemoryType::DEVICE);
     auto const start = std::chrono::steady_clock::now();
-    SpillRecorder{*br}.record({}, MemoryType::DEVICE, MemoryType::HOST, 10, start);
+    SpillRecorder{*br}.record({
+        .source_type = MemoryType::DEVICE,
+        .destination_type = MemoryType::HOST,
+        .bytes = 10,
+        .start = start,
+    });
     reservation.clear();
     auto batch = br->stop_memory_event_recording();
     ASSERT_EQ(batch.reservation_events.size(), 2);
     ASSERT_EQ(batch.spill_events.size(), 1);
     EXPECT_GE(batch.spill_events[0].start_ns, batch.reservation_events[0].timestamp_ns);
+    EXPECT_GE(batch.spill_events[0].end_ns, batch.spill_events[0].start_ns);
     EXPECT_LE(batch.spill_events[0].end_ns, batch.reservation_events[1].timestamp_ns);
 }
 
@@ -181,9 +201,20 @@ TEST(SpillEvents, SpillFromPriorSessionIsNotRecorded) {
     auto const end = std::chrono::steady_clock::now();
     auto const prior = br->stop_memory_event_recording();
     br->start_memory_event_recording();
-    SpillRecorder{*br}.record({}, MemoryType::DEVICE, MemoryType::HOST, 10, start, end);
+    SpillRecorder{*br}.record({
+        .source_type = MemoryType::DEVICE,
+        .destination_type = MemoryType::HOST,
+        .bytes = 10,
+        .start = start,
+        .end = end,
+    });
     // A spill that straddles the session start is kept.
-    SpillRecorder{*br}.record({}, MemoryType::DEVICE, MemoryType::HOST, 20, start);
+    SpillRecorder{*br}.record({
+        .source_type = MemoryType::DEVICE,
+        .destination_type = MemoryType::HOST,
+        .bytes = 20,
+        .start = start,
+    });
     auto const next = br->stop_memory_event_recording();
     EXPECT_TRUE(prior.spill_events.empty());
     ASSERT_EQ(next.spill_events.size(), 1);
@@ -259,13 +290,13 @@ TEST(SpillEvents, PeriodicSpillHasNoTrigger) {
             if (mem_type != MemoryType::DEVICE || spilled.exchange(true)) {
                 return 0;
             }
-            recorder.record(
-                holder,
-                mem_type,
-                MemoryType::HOST,
-                amount,
-                std::chrono::steady_clock::now()
-            );
+            recorder.record({
+                .owner = holder,
+                .source_type = mem_type,
+                .destination_type = MemoryType::HOST,
+                .bytes = amount,
+                .start = std::chrono::steady_clock::now(),
+            });
             return amount;
         },
         0

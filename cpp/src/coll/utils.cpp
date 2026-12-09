@@ -257,13 +257,13 @@ std::size_t PostBox::spill(
             throw;
         }
         chunk->attach_data_buffer(std::move(data));
-        recorder.record(
-            reservation_context,
-            mem_type,
-            reservation->mem_type(),
-            chunk->data_size(),
-            start
-        );
+        recorder.record({
+            .owner = reservation_context,
+            .source_type = mem_type,
+            .destination_type = reservation->mem_type(),
+            .bytes = chunk->data_size(),
+            .start = start,
+        });
         return chunk->data_size();
     };
     if (max_spillable < amount) {

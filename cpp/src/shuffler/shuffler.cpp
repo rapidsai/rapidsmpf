@@ -423,13 +423,13 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
                     SpillRecorder{
                         *br_, SpillReason::SHUFFLE_PLACEMENT, reservation_context_
                     }
-                        .record(
-                            reservation_context_,
-                            MemoryType::DEVICE,
-                            reservation->mem_type(),
-                            nbytes,
-                            start
-                        );
+                        .record({
+                            .owner = reservation_context_,
+                            .source_type = MemoryType::DEVICE,
+                            .destination_type = reservation->mem_type(),
+                            .bytes = nbytes,
+                            .start = start,
+                        });
                 } catch (...) {
                     try {
                         comm_->logger()->warn(

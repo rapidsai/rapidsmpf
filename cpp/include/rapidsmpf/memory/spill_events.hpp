@@ -120,6 +120,20 @@ class BufferResource;
  */
 class SpillRecorder {
   public:
+    /// @brief The part of a committed spill reported by the container that moved the
+    /// data, before converting its timestamps to Unix time.
+    struct Move {
+        /// The context of the container that held the data, or unattributed.
+        ReservationContext owner{};
+        MemoryType source_type;  ///< The memory type the data was released from.
+        MemoryType destination_type;  ///< The destination, distinct from the source.
+        std::uint64_t bytes;  ///< Payload bytes released from the source.
+        /// When the move began, after reserving the destination and before copying.
+        std::chrono::steady_clock::time_point start;
+        /// When the move committed. Defaults to the time this `Move` is initialized.
+        std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
+    };
+
     /**
      * @brief Create a recorder that records into the session of @p br.
      *
@@ -139,28 +153,15 @@ class SpillRecorder {
      * @brief Record a committed spill of buffered data.
      *
      * Called once per source memory type released by a successful eviction or
-     * placement. Does nothing if recording is disabled, @p bytes is zero, or @p end
-     * is before the current recording session started. A full event vector or a
-     * failed append is counted as a dropped spill event and never affects the spill
-     * itself.
+     * placement. Does nothing if recording is disabled, `move.bytes` is zero, or
+     * `move.end` is before the current recording session started. A full event vector
+     * or a failed append is counted as a dropped spill event and never affects the
+     * spill itself.
      *
-     * @param owner The context of the container that held the data.
-     * @param source The memory type the data was released from.
-     * @param destination The memory type the data was moved to, distinct from @p source.
-     * @param bytes The payload bytes released from @p source.
-     * @param start When the move began, i.e. right after the destination reservation
-     * succeeded and before the copy started.
-     * @param end When the move committed. A move that releases several source memory
-     * types records each of them with the same @p start and @p end.
+     * @param move The committed move. When a move releases several source memory
+     * types, report each of them with the same start and end times.
      */
-    void record(
-        ReservationContext owner,
-        MemoryType source,
-        MemoryType destination,
-        std::uint64_t bytes,
-        std::chrono::steady_clock::time_point start,
-        std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now()
-    ) const noexcept;
+    void record(Move const& move) const noexcept;
 
     /// @return The buffer resource whose session receives the events.
     [[nodiscard]] constexpr BufferResource& buffer_resource() const noexcept {

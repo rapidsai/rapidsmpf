@@ -149,14 +149,14 @@ std::size_t SpillableMessages::spill(
         if (source != res->mem_type()
             && old_cd.content_size(source) > new_cd.content_size(source))
         {
-            recorder.record(
-                item->reservation_context,
-                source,
-                res->mem_type(),
-                old_cd.content_size(source) - new_cd.content_size(source),
-                start,
-                end
-            );
+            recorder.record({
+                .owner = item->reservation_context,
+                .source_type = source,
+                .destination_type = res->mem_type(),
+                .bytes = old_cd.content_size(source) - new_cd.content_size(source),
+                .start = start,
+                .end = end,
+            });
         }
     }
 

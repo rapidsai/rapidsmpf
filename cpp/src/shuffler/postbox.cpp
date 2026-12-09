@@ -132,9 +132,13 @@ std::size_t ReceivedChunks::spill(
                 throw;
             }
             chunk.set_data_buffer(std::move(data));
-            recorder.record(
-                reservation_context, mem_type, reservation->mem_type(), size, start
-            );
+            recorder.record({
+                .owner = reservation_context,
+                .source_type = mem_type,
+                .destination_type = reservation->mem_type(),
+                .bytes = size,
+                .start = start,
+            });
             data_sizes_[mem_type] -= size;
             data_sizes_[chunk.data_memory_type()] += size;
             if ((total_spilled += size) >= amount) {

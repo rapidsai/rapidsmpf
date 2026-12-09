@@ -40,13 +40,13 @@ std::vector<PackedData> spill_partitions(
             auto const nbytes = data->size;
             auto const start = std::chrono::steady_clock::now();
             data = br->move(std::move(data), reservation);
-            recorder->record(
-                reservation_context,
-                MemoryType::DEVICE,
-                reservation.mem_type(),
-                nbytes,
-                start
-            );
+            recorder->record({
+                .owner = reservation_context,
+                .source_type = MemoryType::DEVICE,
+                .destination_type = reservation.mem_type(),
+                .bytes = nbytes,
+                .start = start,
+            });
         }
     }
     return std::move(partitions);
