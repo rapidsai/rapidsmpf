@@ -254,7 +254,8 @@ void Communicator::abort(std::string const& reason, bool terminate) noexcept {
     abort_state_->set(std::nullopt, std::move(reason_copy));
     if (terminate) {
         // Terminate right away: notifying the other ranks cooperatively first would let
-        // them unwind before the request to terminate arrives.
+        // them unwind before the request to terminate arrives. They may have been
+        // notified cooperatively before, e.g., by `throw_if_aborted()`.
         abort_notified_.store(true);
         notify_abort(reason, true);
         wait_abort_notifications();

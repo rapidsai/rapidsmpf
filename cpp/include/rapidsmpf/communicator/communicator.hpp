@@ -642,8 +642,11 @@ class Communicator {
      *
      * If `terminate` is true, the processes of all ranks are terminated instead,
      * without unwinding: `MPI_Abort()` with MPI, and every rank terminating upon
-     * receiving the abort message with UCXX. The other ranks are not notified
-     * cooperatively first, so that they don't start unwinding. This is a last resort,
+     * receiving the abort message with UCXX. `abort()` itself does not notify the other
+     * ranks cooperatively first, so that they don't start unwinding. They may have
+     * started already, though, if this rank aborted the communicator before and they
+     * were notified then, e.g., after destroying in-flight communication (see
+     * `throw_if_aborted()`). This is a last resort,
      * e.g., when other ranks may not be making progress.
      *
      * RapidsMPF never calls this itself: errors are reported to the caller as

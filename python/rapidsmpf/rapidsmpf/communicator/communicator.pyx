@@ -263,8 +263,11 @@ cdef class Communicator:
         terminate
             If True, terminate the processes of all ranks instead, without
             unwinding: ``MPI_Abort()`` with MPI, and every rank terminating upon
-            receiving the abort message with UCXX. The other ranks are not
-            notified cooperatively first, so that they don't start unwinding.
+            receiving the abort message with UCXX. ``abort()`` itself does
+            not notify the other ranks cooperatively first, so that they don't
+            start unwinding. They may have started already, though, if this
+            rank aborted the communicator before and they were notified then,
+            e.g., after destroying an operation with communication in flight.
             This is a last resort, e.g., when other ranks may not be making
             progress. Does not return.
         """
