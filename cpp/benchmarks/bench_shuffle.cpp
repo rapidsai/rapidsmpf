@@ -3,9 +3,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+/**
+ * Generates pre-partitioned `PackedData` chunks (raw bytes with a small metadata
+ * header) and shuffles them, validating the output. Input buffers are reserved up
+ * front in the memory type given by `-i` and are never spilled, so use `-i host` or
+ * `-i disk` to measure the minimum device memory the shuffler needs.
+ *
+ * Not to be confused with `libcudf_streaming_bench_shuffle`, which shuffles cudf
+ * tables (and has its own `-g` pre-partitioned mode with different flag meanings).
+ */
+
 #include <cstddef>
 #include <cstring>
 #include <iostream>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -51,8 +62,32 @@ struct ChunkHeader {
     std::uint8_t fill_byte{};
 
     [[nodiscard]] std::unique_ptr<std::vector<std::uint8_t>> to_metadata() const {
-        auto const* bytes = reinterpret_cast<std::uint8_t const*>(this);
-        return std::make_unique<std::vector<std::uint8_t>>(bytes, bytes + sizeof(*this));
+        // Copy into a zeroed buffer so struct padding bytes are never sent.
+        auto metadata = std::make_unique<std::vector<std::uint8_t>>(sizeof(*this), 0);
+        std::memcpy(
+            metadata->data() + offsetof(ChunkHeader, src_rank),
+            &src_rank,
+            sizeof(src_rank)
+        );
+        std::memcpy(
+            metadata->data() + offsetof(ChunkHeader, batch), &batch, sizeof(batch)
+        );
+        std::memcpy(
+            metadata->data() + offsetof(ChunkHeader, dest_partition),
+            &dest_partition,
+            sizeof(dest_partition)
+        );
+        std::memcpy(
+            metadata->data() + offsetof(ChunkHeader, payload_size),
+            &payload_size,
+            sizeof(payload_size)
+        );
+        std::memcpy(
+            metadata->data() + offsetof(ChunkHeader, fill_byte),
+            &fill_byte,
+            sizeof(fill_byte)
+        );
+        return metadata;
     }
 
     [[nodiscard]] static ChunkHeader from_metadata(
@@ -68,6 +103,8 @@ struct ChunkHeader {
         return header;
     }
 };
+
+static_assert(std::is_trivially_copyable_v<ChunkHeader>);
 
 class ArgumentParser {
   public:
@@ -152,7 +189,7 @@ class ArgumentParser {
                     }
                     break;
                 case 'r':
-                    parse_integer(num_runs, optarg);
+                    parse_integer(num_runs, optarg, 1);
                     break;
                 case 'w':
                     parse_integer(num_warmups, optarg);
@@ -257,17 +294,17 @@ void comm_barrier(std::shared_ptr<Communicator> const& comm, bool mpi_initialize
 ) {
     ChunkHeader const header{
         src_rank,
-        static_cast<std::uint32_t>(batch),
+        safe_cast<std::uint32_t>(batch),
         dest_partition,
         size,
         chunk_fill_byte(src_rank, batch, dest_partition),
     };
     auto metadata = header.to_metadata();
-    auto const* fill_byte = metadata->data() + offsetof(ChunkHeader, fill_byte);
+    auto const fill_byte = header.fill_byte;
     auto reservation = br.reserve_or_fail(size, args.input_memory_type);
     auto data = br.make_buffer(stream, std::move(reservation));
     if (data->mem_type() == MemoryType::DISK) {
-        auto const bytes = std::vector<std::uint8_t>(size, *fill_byte);
+        auto const bytes = std::vector<std::uint8_t>(size, fill_byte);
         auto const& disk_buffer = data->get_storage<Buffer::DiskBufferT>();
         auto const written = disk_buffer->disk_resource()->write(
             disk_buffer->path(), bytes.data(), bytes.size(), stream
@@ -280,10 +317,10 @@ void comm_barrier(std::shared_ptr<Communicator> const& comm, bool mpi_initialize
                                std::byte* ptr, cuda::stream_ref op_stream
                            ) {
             if (contains(Buffer::host_buffer_types, mem_type)) {
-                std::memset(ptr, *fill_byte, size);
+                std::memset(ptr, fill_byte, size);
             } else {
                 RAPIDSMPF_CUDA_TRY(
-                    cudaMemsetAsync(ptr, *fill_byte, size, op_stream.get())
+                    cudaMemsetAsync(ptr, fill_byte, size, op_stream.get())
                 );
             }
         });
@@ -315,26 +352,10 @@ void comm_barrier(std::shared_ptr<Communicator> const& comm, bool mpi_initialize
 }
 
 void validate_chunk(
-    PackedData&& packed,
-    Rank expected_src_rank,
-    std::uint64_t expected_batch,
-    PartID expected_dest_partition,
+    PackedData const& packed,
+    ChunkHeader const& header,
     std::uint64_t expected_payload_size
 ) {
-    auto const header = ChunkHeader::from_metadata(*packed.metadata);
-    RAPIDSMPF_EXPECTS(
-        header.src_rank == expected_src_rank,
-        "unexpected source rank in metadata",
-        std::runtime_error
-    );
-    RAPIDSMPF_EXPECTS(
-        header.batch == expected_batch, "unexpected batch in metadata", std::runtime_error
-    );
-    RAPIDSMPF_EXPECTS(
-        header.dest_partition == expected_dest_partition,
-        "unexpected destination partition in metadata",
-        std::runtime_error
-    );
     RAPIDSMPF_EXPECTS(
         header.payload_size == expected_payload_size,
         "unexpected payload size in metadata",
@@ -347,7 +368,7 @@ void validate_chunk(
     );
 
     auto const expected_fill =
-        chunk_fill_byte(expected_src_rank, expected_batch, expected_dest_partition);
+        chunk_fill_byte(header.src_rank, header.batch, header.dest_partition);
     RAPIDSMPF_EXPECTS(
         header.fill_byte == expected_fill,
         "unexpected fill byte in metadata",
@@ -430,9 +451,7 @@ void validate_extracted(
                 std::runtime_error
             );
             seen[key] = true;
-            validate_chunk(
-                std::move(packed), header.src_rank, header.batch, pid, args.payload_size
-            );
+            validate_chunk(packed, header, args.payload_size);
         }
     }
 }
@@ -444,6 +463,9 @@ Duration run_shuffle(
     BufferResource& br,
     std::vector<std::unordered_map<PartID, PackedData>>& batches
 ) {
+    // Make sure all ranks finished tearing down the previous run's shuffler (same
+    // op_id) before creating a new one.
+    comm_barrier(comm, mpi::is_initialized());
     Shuffler shuffler(comm, 0, total_num_partitions, &br, Shuffler::round_robin);
 
     comm_barrier(comm, mpi::is_initialized());
@@ -532,6 +554,20 @@ int main(int argc, char** argv) {
     );
     std::ignore = rmm::mr::set_current_device_resource(br->device_mr_adaptor());
 
+    if (!br->is_reservable(args.input_memory_type)) {
+        if (comm->rank() == 0) {
+            std::cerr << "Error: input memory type '" << args.input_memory_type
+                      << "' (-i) is not available. ";
+            if (args.input_memory_type == MemoryType::PINNED_HOST) {
+                std::cerr << "Set RAPIDSMPF_PINNED_MEMORY=true.";
+            } else if (args.input_memory_type == MemoryType::DISK) {
+                std::cerr << "Set RAPIDSMPF_DISK_SPILL_DIR to a writable directory.";
+            }
+            std::cerr << std::endl;
+        }
+        return 1;
+    }
+
     auto const total_num_partitions = safe_cast<PartID>(
         args.output_partitions_per_rank * static_cast<std::uint64_t>(comm->nranks())
     );
@@ -544,7 +580,7 @@ int main(int argc, char** argv) {
             cudaDeviceGetPCIBusId(pci_bus_id.data(), pci_bus_id.size(), cur_dev)
         );
         cudaDeviceProp properties;
-        RAPIDSMPF_CUDA_TRY(cudaGetDeviceProperties(&properties, 0));
+        RAPIDSMPF_CUDA_TRY(cudaGetDeviceProperties(&properties, cur_dev));
         ss << "Hardware setup: \n";
         ss << "  GPU (" << properties.name << "): \n";
         ss << "    Device number: " << cur_dev << "\n";

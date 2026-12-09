@@ -28,7 +28,7 @@ python "${TIMEOUT_TOOL_PATH}" 30 \
         RAPIDSMPF_SPILL_HOST_LIMIT=8KiB \
         RAPIDSMPF_PINNED_MEMORY=false \
         RAPIDSMPF_DISK_SPILL_DIR="${DISK_SPILL_DIR}" \
-    mpirun --map-by node --bind-to none -np 1 ./bench_shuffle -m cuda -n 4096 -o 2 -p 8 -i disk
+    mpirun --map-by node --bind-to none -np 2 ./bench_shuffle -m cuda -n 4096 -o 2 -p 8 -i disk
 if [[ -n "$(find "${DISK_SPILL_DIR}" -type f -print -quit)" ]]; then
   echo "Error: bench_shuffle left spill files under ${DISK_SPILL_DIR}"
   exit 1
