@@ -399,6 +399,12 @@ coro::task<void> MemoryReserveOrWait::periodic_memory_check() {
                         recheck_after_spill = true;
                     }
                 }
+                // Two reasons to keep waiting, and neither implies the other:
+                //  - A spill of `mem_type_` is running, whoever started it, and none
+                //    that completed has stalled.
+                //  - The round requested at this timeout has not been handled. That
+                //    includes the time before the spill thread takes it, when nothing
+                //    may be spilling yet, and a stall of another spill does not end it.
                 bool const headroom_pending = headroom_requester.is_pending();
                 bool const keep_waiting =
                     spillable
