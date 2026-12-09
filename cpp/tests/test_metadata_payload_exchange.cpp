@@ -7,9 +7,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -239,7 +242,8 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
     /// Create a buffer resource that can spill to disk under @p temp_dir.
     std::shared_ptr<BufferResource> make_disk_br(
         TempDir const& temp_dir,
-        std::int64_t disk_limit = std::numeric_limits<std::int64_t>::max()
+        std::int64_t disk_limit = std::numeric_limits<std::int64_t>::max(),
+        std::shared_ptr<Statistics> statistics = Statistics::disabled()
     ) {
         return BufferResource::create(
             *mr,
@@ -247,7 +251,7 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
             {{MemoryType::DISK, disk_limit}},
             std::nullopt,
             std::make_shared<StreamPool>(1),
-            Statistics::disabled(),
+            std::move(statistics),
             temp_dir.path()
         );
     }
@@ -1643,6 +1647,95 @@ TEST_F(MetadataPayloadExchangeTest, KeepsForcedReceiveInMemoryWhenDiskMoveDisabl
     EXPECT_EQ(received[0]->data()->mem_type(), MemoryType::DEVICE);
     verify_data_content(received[0]->data(), data_size);
     finish_and_wait();
+}
+
+// Without a disk resource, `MoveForcedReceiveToDisk` returns the payload unchanged.
+TEST_F(MetadataPayloadExchangeTest, MoveForcedReceiveToDiskWithoutDiskResource) {
+    constexpr std::size_t data_size = 64;
+    auto statistics = Statistics::create();
+    auto no_disk_br = BufferResource::create(
+        *mr,
+        PinnedMemoryDisabled,
+        {},
+        std::nullopt,
+        std::make_shared<StreamPool>(1),
+        statistics
+    );
+    ASSERT_EQ(no_disk_br->disk_resource(), nullptr);
+    auto buffer = create_test_message(comm->rank(), {}, data_size)->release_data();
+    auto const* const source = buffer.get();
+
+    auto ret = MoveForcedReceiveToDisk{}(no_disk_br.get(), std::move(buffer));
+    ASSERT_EQ(ret.get(), source);
+    EXPECT_EQ(ret->mem_type(), MemoryType::DEVICE);
+    verify_data_content(ret.get(), data_size);
+    EXPECT_FALSE(statistics->has_stat("metadata-payload-exchange-moved-to-disk"));
+}
+
+// Without disk space, `MoveForcedReceiveToDisk` returns the payload unchanged.
+TEST_F(MetadataPayloadExchangeTest, MoveForcedReceiveToDiskWithoutDiskSpace) {
+    constexpr std::size_t data_size = 64;
+    TempDir temp_dir;
+    auto statistics = Statistics::create();
+    auto disk_br = make_disk_br(temp_dir, 0, statistics);
+    auto buffer = create_test_message(comm->rank(), {}, data_size)->release_data();
+    auto const* const source = buffer.get();
+
+    auto ret = MoveForcedReceiveToDisk{}(disk_br.get(), std::move(buffer));
+    ASSERT_EQ(ret.get(), source);
+    EXPECT_EQ(ret->mem_type(), MemoryType::DEVICE);
+    verify_data_content(ret.get(), data_size);
+    EXPECT_FALSE(statistics->has_stat("metadata-payload-exchange-moved-to-disk"));
+}
+
+// With disk space, `MoveForcedReceiveToDisk` returns the payload moved to disk and
+// records the moved bytes.
+TEST_F(MetadataPayloadExchangeTest, MoveForcedReceiveToDiskMovesToDisk) {
+    constexpr std::size_t data_size = 64;
+    TempDir temp_dir;
+    auto statistics = Statistics::create();
+    auto disk_br =
+        make_disk_br(temp_dir, std::numeric_limits<std::int64_t>::max(), statistics);
+    auto buffer = create_test_message(comm->rank(), {}, data_size)->release_data();
+
+    auto on_disk = MoveForcedReceiveToDisk{}(disk_br.get(), std::move(buffer));
+    ASSERT_NE(on_disk, nullptr);
+    EXPECT_EQ(on_disk->mem_type(), MemoryType::DISK);
+    auto const stat = statistics->get_stat("metadata-payload-exchange-moved-to-disk");
+    EXPECT_EQ(stat.count(), 1);
+    EXPECT_EQ(stat.value(), data_size);
+
+    auto host_res = disk_br->reserve_or_fail(data_size, MemoryType::HOST);
+    auto in_memory = disk_br->move(std::move(on_disk), host_res);
+    in_memory->stream().sync();
+    verify_data_content(in_memory.get(), data_size);
+}
+
+// If the move to disk throws, `MoveForcedReceiveToDisk` leaves the payload intact.
+TEST_F(MetadataPayloadExchangeTest, MoveForcedReceiveToDiskKeepsPayloadIfMoveThrows) {
+    constexpr std::size_t data_size = 64;
+    TempDir temp_dir;
+    auto statistics = Statistics::create();
+    auto disk_br =
+        make_disk_br(temp_dir, std::numeric_limits<std::int64_t>::max(), statistics);
+    auto buffer = create_test_message(comm->rank(), {}, data_size)->release_data();
+    auto const* const source = buffer.get();
+
+    // The disk reservation succeeds, the copy then fails because the source is locked
+    // (`Buffer::data()` throws).
+    std::ignore = buffer->exclusive_data_access();
+    EXPECT_THROW(
+        std::ignore = MoveForcedReceiveToDisk{}(disk_br.get(), std::move(buffer)),
+        std::logic_error
+    );
+    // NOLINTNEXTLINE(bugprone-use-after-move)
+    ASSERT_EQ(buffer.get(), source);
+    EXPECT_EQ(buffer->mem_type(), MemoryType::DEVICE);
+    EXPECT_FALSE(statistics->has_stat("metadata-payload-exchange-moved-to-disk"));
+    // The file of the failed destination is removed.
+    EXPECT_TRUE(std::filesystem::is_empty(disk_br->disk_resource()->directory()));
+    buffer->unlock();
+    verify_data_content(buffer.get(), data_size);
 }
 
 // `on_forced_receive` is only called for payloads whose receive buffer was forced, and
