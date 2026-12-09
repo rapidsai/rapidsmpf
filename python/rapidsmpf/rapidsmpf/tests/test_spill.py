@@ -9,6 +9,7 @@ import pytest
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.buffer_resource import (
     BufferResource,
+    SpillCause,
     SpillReason,
     SpillRecorder,
 )
@@ -126,6 +127,8 @@ def test_python_spill_function_receives_recorder(
         br.spill_manager.remove_spill_function(fid)
 
     reserve, direct = recorders
+    assert reserve.cause.reason == SpillReason.DEVICE_RESERVATION
+    assert reserve.cause.trigger == requester
     assert reserve.reason == SpillReason.DEVICE_RESERVATION
     assert reserve.trigger == requester
     assert direct.reason == SpillReason.UNKNOWN
@@ -139,9 +142,9 @@ def test_spill_partitions_uses_recorder(
     br = BufferResource(device_mr, periodic_spill_check=None)
     requester = ReservationContextCreator().create()
     holder = ReservationContextCreator().create()
-    recorder = SpillRecorder(
-        br, reason=SpillReason.DEVICE_RESERVATION, trigger=requester
-    )
+    cause = SpillCause(reason=SpillReason.DEVICE_RESERVATION, trigger=requester)
+    recorder = SpillRecorder(br, cause=cause)
+    assert recorder.cause is cause
 
     br.start_memory_event_recording()
     spill_partitions(

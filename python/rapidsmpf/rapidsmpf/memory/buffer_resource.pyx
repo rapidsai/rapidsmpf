@@ -293,6 +293,41 @@ cdef class SpillEvent:
         )
 
 
+cdef class SpillCause:
+    """
+    Attribution shared by all moves made for one spill request.
+
+    Parameters
+    ----------
+    reason
+        Why the spill was requested. Defaults to ``SpillReason.UNKNOWN``.
+    trigger
+        Who requested the spill, or ``None`` if it is unattributed.
+    """
+
+    def __init__(self, *, SpillReason reason=SpillReason.UNKNOWN, trigger=None):
+        if self.trigger is not None:
+            raise RuntimeError("SpillCause is already initialized")
+        self._cause.reason = reason
+        self._cause.trigger = unwrap_reservation_context(trigger)
+        self.trigger = ReservationContext.from_cpp(self._cause.trigger)
+
+    @staticmethod
+    cdef SpillCause from_cpp(const cpp_SpillCause& cause):
+        cdef SpillCause ret = SpillCause.__new__(SpillCause)
+        ret._cause = cause
+        ret.trigger = ReservationContext.from_cpp(cause.trigger)
+        return ret
+
+    @property
+    def reason(self):
+        """Why the spill was requested."""
+        return self._cause.reason
+
+    def __repr__(self):
+        return f"SpillCause(reason={self.reason!r}, trigger={self.trigger})"
+
+
 cdef class SpillRecorder:
     """
     The cause of a spill request and where its spills are recorded.
@@ -307,29 +342,25 @@ cdef class SpillRecorder:
     br
         The buffer resource whose memory-event recording session receives the
         events.
-    reason
-        Why the recorded spills happen.
-    trigger
-        Who causes them, or ``None`` if no operator does.
+    cause
+        Attribution of the spill request. If ``None``, the reason is unknown
+        and the trigger is unattributed.
     """
 
     def __init__(
         self,
         BufferResource br not None,
         *,
-        SpillReason reason=SpillReason.UNKNOWN,
-        trigger=None,
+        SpillCause cause=None,
     ):
         if self._recorder != NULL:
             raise RuntimeError("SpillRecorder is already initialized")
-        cdef cpp_SpillCause cause
-        cause.reason = reason
-        cause.trigger = unwrap_reservation_context(trigger)
-        self.trigger = ReservationContext.from_cpp(cause.trigger)
+        self.cause = SpillCause() if cause is None else cause
         self._owner = br
-        self._owned_recorder = make_unique[cpp_SpillRecorder](deref(br.ptr()), cause)
+        self._owned_recorder = make_unique[cpp_SpillRecorder](
+            deref(br.ptr()), self.cause._cause
+        )
         self._recorder = self._owned_recorder.get()
-        self._reason = reason
 
     @staticmethod
     cdef SpillRecorder from_cpp(const cpp_SpillRecorder& recorder):
@@ -337,8 +368,7 @@ cdef class SpillRecorder:
         # metadata so it remains readable after the borrowed pointer expires.
         cdef SpillRecorder ret = SpillRecorder.__new__(SpillRecorder)
         ret._recorder = &recorder
-        ret._reason = recorder.reason()
-        ret.trigger = ReservationContext.from_cpp(recorder.trigger())
+        ret.cause = SpillCause.from_cpp(recorder.cause())
         return ret
 
     cdef const cpp_SpillRecorder* get_recorder(self) except NULL:
@@ -351,7 +381,12 @@ cdef class SpillRecorder:
     @property
     def reason(self):
         """Why the recorded spills happen."""
-        return self._reason
+        return self.cause.reason
+
+    @property
+    def trigger(self):
+        """Who requested the recorded spills."""
+        return self.cause.trigger
 
     def __repr__(self):
         return f"SpillRecorder(reason={self.reason!r}, trigger={self.trigger})"

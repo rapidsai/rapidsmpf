@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from rapidsmpf.memory.buffer import MemoryType
-from rapidsmpf.memory.buffer_resource import BufferResource, SpillReason
+from rapidsmpf.memory.buffer_resource import BufferResource, SpillCause, SpillReason
 from rapidsmpf.memory.reservation_events import ReservationContextCreator
 from rapidsmpf.memory.spill import spill_partitions
 from rapidsmpf.streaming.chunks.packed_data import PackedDataChunk
@@ -65,8 +65,11 @@ def test_spillable_messages_insert_records_owner(context: Context) -> None:
     assert not default.owner.is_attributed
 
 
+@pytest.mark.parametrize("direct", [False, True])
 def test_spill_function_forwards_recorder(
     device_mr: rmm.mr.CudaMemoryResource,
+    *,
+    direct: bool,
 ) -> None:
     br = BufferResource(device_mr, periodic_spill_check=None)
     requester = ReservationContextCreator().create()
@@ -85,9 +88,17 @@ def test_spill_function_forwards_recorder(
     fid = br.spill_manager.add_spill_function(spill, 0)
     br.start_memory_event_recording()
     try:
-        br.reserve_device_memory_and_spill(
-            1, allow_overbooking=True, reservation_context=requester
-        )
+        if direct:
+            br.spill_manager.spill(
+                1,
+                cause=SpillCause(
+                    reason=SpillReason.DEVICE_RESERVATION, trigger=requester
+                ),
+            )
+        else:
+            br.reserve_device_memory_and_spill(
+                1, allow_overbooking=True, reservation_context=requester
+            )
     finally:
         br.spill_manager.remove_spill_function(fid)
     batch = br.stop_memory_event_recording()

@@ -4,11 +4,17 @@
 from collections.abc import Callable
 
 from rapidsmpf.memory.buffer import MemoryType
-from rapidsmpf.memory.buffer_resource import SpillRecorder
+from rapidsmpf.memory.buffer_resource import SpillCause, SpillRecorder
 
 class SpillManager:
     def add_spill_function(
         self, func: Callable[[int, SpillRecorder], int], priority: int
     ) -> int: ...
     def remove_spill_function(self, function_id: int) -> None: ...
-    def spill(self, amount: int, mem_type: MemoryType | None = None) -> int: ...
+    def spill(
+        self,
+        amount: int,
+        mem_type: MemoryType | None = None,
+        *,
+        cause: SpillCause | None = None,
+    ) -> int: ...

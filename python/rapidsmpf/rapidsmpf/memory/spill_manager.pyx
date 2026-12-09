@@ -8,7 +8,8 @@ from rapidsmpf._detail.exception_handling cimport (
     CppExcept, ex_handler, throw_py_as_cpp_exception,
     translate_py_to_cpp_exception)
 from rapidsmpf.memory.buffer cimport MemoryType
-from rapidsmpf.memory.buffer_resource cimport (BufferResource, SpillRecorder,
+from rapidsmpf.memory.buffer_resource cimport (BufferResource, SpillCause,
+                                               SpillRecorder, cpp_SpillCause,
                                                cpp_SpillRecorder)
 
 import weakref
@@ -199,7 +200,13 @@ cdef class SpillManager:
             deref(self._handle).remove_spill_function(function_id)
         del self._spill_functions[function_id]
 
-    def spill(self, size_t amount, mem_type=None):
+    def spill(
+        self,
+        size_t amount,
+        mem_type=None,
+        *,
+        SpillCause cause=None,
+    ):
         """
         Initiates spilling to free up a specified amount of memory.
 
@@ -213,6 +220,9 @@ cdef class SpillManager:
             The amount of memory (in bytes) to spill.
         mem_type
             The memory type to spill from, ``MemoryType.DEVICE`` if not given.
+        cause
+            Attribution recorded with every move this request makes. If ``None``,
+            the reason is unknown and the trigger is unattributed.
 
         Raises
         ------
@@ -228,7 +238,10 @@ cdef class SpillManager:
         cdef MemoryType mt = (
             MemoryType.DEVICE if mem_type is None else <MemoryType?>mem_type
         )
+        cdef cpp_SpillCause cpp_cause
+        if cause is not None:
+            cpp_cause = cause._cause
         cdef size_t ret
         with nogil:
-            ret = deref(self._handle).spill(amount, mt)
+            ret = deref(self._handle).spill(amount, mt, cpp_cause)
         return ret
