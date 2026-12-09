@@ -78,11 +78,13 @@ SparseAlltoall::SparseAlltoall(
         comm_,
         op_id,
         std::vector<Rank>(peers.begin(), peers.end()),
-        communicator::HeadroomRequestingAllocator{reservation_context},
+        communicator::MetadataPayloadExchange::ReceiveBufferPolicy{
+            .allocate = communicator::HeadroomRequestingAllocator{reservation_context},
+            .on_forced_receive =
+                communicator::MoveForcedReceiveToDisk{reservation_context}
+        },
         br_->memory_reserve_timeout(),
-        br_,
-        communicator::RoutedMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
-        reservation_context
+        br_
     );
     // SparseAlltoall isn't movable, so the spill function can capture `this`.
     spill_function_id_ = br_->spill_manager().add_spill_function(

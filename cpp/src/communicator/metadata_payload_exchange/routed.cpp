@@ -13,21 +13,17 @@ RoutedMetadataPayloadExchange::RoutedMetadataPayloadExchange(
     std::shared_ptr<Communicator> comm,
     OpID op_id,
     std::vector<Rank> peers,
-    AllocateBufferFn allocate_buffer_fn,
+    ReceiveBufferPolicy receive_buffer_policy,
     Duration allocation_timeout,
-    BufferResource* br,
-    ForcedReceive forced_receive,
-    ReservationContext reservation_context
+    BufferResource* br
 )
     : tag_{std::make_unique<TagMetadataPayloadExchange>(
           std::move(comm),
           op_id,
           std::move(peers),
-          std::move(allocate_buffer_fn),
+          std::move(receive_buffer_policy),
           allocation_timeout,
-          br,
-          forced_receive,
-          reservation_context
+          br
       )} {}
 
 std::span<MemoryType const> RoutedMetadataPayloadExchange::sendable_memory_types(
