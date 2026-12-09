@@ -8,7 +8,7 @@ from cython cimport no_gc_clear
 from cython.operator cimport dereference as deref
 from libc.stdint cimport int64_t, uint64_t
 from libcpp cimport bool as bool_t
-from libcpp.memory cimport make_shared, shared_ptr, unique_ptr
+from libcpp.memory cimport make_shared, make_unique, shared_ptr, unique_ptr
 from libcpp.optional cimport optional
 from libcpp.pair cimport pair
 from libcpp.string cimport string
@@ -320,34 +320,38 @@ cdef class SpillRecorder:
         SpillReason reason=SpillReason.UNKNOWN,
         trigger=None,
     ):
-        self._br = br.ptr()
+        if self._recorder != NULL:
+            raise RuntimeError("SpillRecorder is already initialized")
+        cdef cpp_SpillCause cause
+        cause.reason = reason
+        cause.trigger = unwrap_reservation_context(trigger)
+        self.trigger = ReservationContext.from_cpp(cause.trigger)
         self._owner = br
-        self._cause.reason = reason
-        self._cause.trigger = unwrap_reservation_context(trigger)
-        self.trigger = ReservationContext.from_cpp(self._cause.trigger)
+        self._owned_recorder = make_unique[cpp_SpillRecorder](deref(br.ptr()), cause)
+        self._recorder = self._owned_recorder.get()
+        self._reason = reason
 
     @staticmethod
     cdef SpillRecorder from_cpp(const cpp_SpillRecorder& recorder):
-        # Non-owning reference to the buffer resource. Owning it would let a spill thread drop
-        # the last reference, destroying the buffer resource and its spill
-        # thread from that thread, which isn't allowed.
+        # The manager owns the recorder for the callback. Snapshot the Python
+        # metadata so it remains readable after the borrowed pointer expires.
         cdef SpillRecorder ret = SpillRecorder.__new__(SpillRecorder)
-        ret._br = &recorder.buffer_resource()
-        ret._cause = recorder.cause()
-        ret.trigger = ReservationContext.from_cpp(ret._cause.trigger)
+        ret._recorder = &recorder
+        ret._reason = recorder.reason()
+        ret.trigger = ReservationContext.from_cpp(recorder.trigger())
         return ret
 
-    cdef cpp_BufferResource* buffer_resource(self) except NULL:
-        if self._br == NULL:
+    cdef const cpp_SpillRecorder* get_recorder(self) except NULL:
+        if self._recorder == NULL:
             raise ValueError(
                 "SpillRecorder used after the spill function it was given to returned"
             )
-        return self._br
+        return self._recorder
 
     @property
     def reason(self):
         """Why the recorded spills happen."""
-        return self._cause.reason
+        return self._reason
 
     def __repr__(self):
         return f"SpillRecorder(reason={self.reason!r}, trigger={self.trigger})"

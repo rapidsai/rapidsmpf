@@ -11,6 +11,7 @@ import pytest
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.buffer_resource import BufferResource, SpillReason
 from rapidsmpf.memory.reservation_events import ReservationContextCreator
+from rapidsmpf.memory.spill import spill_partitions
 from rapidsmpf.streaming.chunks.packed_data import PackedDataChunk
 from rapidsmpf.streaming.coll.sparse_alltoall import SparseAlltoall
 from rapidsmpf.streaming.core.actor import define_actor, run_actor_network
@@ -97,8 +98,11 @@ def test_spill_function_forwards_recorder(
     assert event.owner == holder
 
 
+@pytest.mark.parametrize("callback_raises", [False, True])
 def test_spill_function_recorder_expires(
     device_mr: rmm.mr.CudaMemoryResource,
+    *,
+    callback_raises: bool,
 ) -> None:
     br = BufferResource(device_mr, periodic_spill_check=None)
     messages = SpillableMessages(br)
@@ -111,15 +115,57 @@ def test_spill_function_recorder_expires(
 
     def spill(amount: int, recorder: SpillRecorder) -> int:
         kept.append(recorder)
+        if callback_raises:
+            raise RuntimeError("spill callback failed")
         return 0
 
     fid = br.spill_manager.add_spill_function(spill, 0)
     try:
-        br.spill_manager.spill(1)
+        if callback_raises:
+            with pytest.raises(RuntimeError, match="spill callback failed"):
+                br.spill_manager.spill(1)
+        else:
+            br.spill_manager.spill(1)
     finally:
         br.spill_manager.remove_spill_function(fid)
     with pytest.raises(ValueError, match="SpillRecorder used after"):
         messages.spill(mid=mid, br=br, recorder=kept[0])
+
+    partitions = [generate_packed_data(10, 0, stream, br)]
+    with pytest.raises(ValueError, match="SpillRecorder used after"):
+        spill_partitions(partitions, br=br, recorder=kept[0])
+    # Validation failed before moving the inputs out of their Python wrappers.
+    assert len(spill_partitions(partitions, br=br)) == 1
+
+
+def test_spill_function_forwards_recorder_to_partitions(
+    device_mr: rmm.mr.CudaMemoryResource,
+) -> None:
+    br = BufferResource(device_mr, periodic_spill_check=None)
+    requester = ReservationContextCreator().create()
+    holder = ReservationContextCreator().create()
+    partitions = [generate_packed_data(10, 0, br.stream_pool.get_stream(), br)]
+
+    def spill(amount: int, recorder: SpillRecorder) -> int:
+        spilled = spill_partitions(
+            partitions, br=br, reservation_context=holder, recorder=recorder
+        )
+        assert len(spilled) == 1
+        return amount
+
+    br.set_memory_limit(MemoryType.DEVICE, 0)
+    fid = br.spill_manager.add_spill_function(spill, 0)
+    br.start_memory_event_recording()
+    try:
+        br.reserve_device_memory_and_spill(
+            1, allow_overbooking=True, reservation_context=requester
+        )
+    finally:
+        br.spill_manager.remove_spill_function(fid)
+    (event,) = br.stop_memory_event_recording().spill_events
+    assert event.reason == SpillReason.DEVICE_RESERVATION
+    assert event.trigger == requester
+    assert event.owner == holder
 
 
 def test_fanout_records_owner_on_outputs(context: Context) -> None:

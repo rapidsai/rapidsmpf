@@ -357,15 +357,11 @@ TEST(SpillEvents, SpillPartitionsUsesRecorder) {
     std::vector<PackedData> partitions;
     partitions.push_back(generate_packed_data(10, 0, stream, *br));
 
+    SpillRecorder const recorder{
+        *br, {.reason = SpillReason::DEVICE_RESERVATION, .trigger = trigger}
+    };
     br->start_memory_event_recording();
-    partitions = spill_partitions(
-        std::move(partitions),
-        br.get(),
-        owner,
-        SpillRecorder{
-            *br, {.reason = SpillReason::DEVICE_RESERVATION, .trigger = trigger}
-        }
-    );
+    partitions = spill_partitions(std::move(partitions), br.get(), owner, &recorder);
     auto batch = br->stop_memory_event_recording();
 
     ASSERT_EQ(batch.spill_events.size(), 1);

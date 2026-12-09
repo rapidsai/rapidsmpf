@@ -5,7 +5,6 @@
 #pragma once
 
 #include <cstdint>
-#include <optional>
 #include <vector>
 
 #include <rapidsmpf/memory/buffer_resource.hpp>
@@ -29,9 +28,9 @@ namespace rapidsmpf {
  * @param br Buffer resource used to reserve host memory and perform the move.
  * @param reservation_context Opaque telemetry attribution token for the spill
  * reservation, and the owner of the recorded spills.
- * @param recorder The recorder of the spill request this spill belongs to, e.g. the one
- * given to a spill function. If not given, the spills are recorded in the session of
- * @p br with `SpillReason::UNKNOWN` and @p reservation_context as their trigger.
+ * @param recorder The recorder of the spill request this spill belongs to, borrowed
+ * for this call. If null, the spills are recorded in the session of @p br with
+ * `SpillReason::UNKNOWN` and @p reservation_context as their trigger.
  *
  * @return A vector of `PackedData`, where each buffer resides in host memory.
  *
@@ -41,7 +40,7 @@ std::vector<PackedData> spill_partitions(
     std::vector<PackedData>&& partitions,
     BufferResource* br,
     ReservationContext reservation_context = {},
-    std::optional<SpillRecorder> recorder = std::nullopt
+    SpillRecorder const* recorder = nullptr
 );
 
 /**

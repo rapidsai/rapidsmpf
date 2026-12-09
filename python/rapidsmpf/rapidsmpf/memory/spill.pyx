@@ -10,7 +10,6 @@ from rapidsmpf._detail.exception_handling cimport ex_handler
 from rapidsmpf.memory.buffer_resource cimport (AllowOverbooking,
                                                BufferResource, SpillRecorder,
                                                cpp_BufferResource,
-                                               cpp_SpillCause,
                                                cpp_SpillRecorder)
 from rapidsmpf.memory.packed_data cimport (PackedData, cpp_PackedData,
                                            packed_data_vector_to_list)
@@ -34,14 +33,7 @@ cdef extern from "<rapidsmpf/memory/spill.hpp>" nogil:
             vector[cpp_PackedData] partitions,
             cpp_BufferResource* br,
             cpp_ReservationContext reservation_context,
-        ) except +ex_handler
-
-    cdef vector[cpp_PackedData] cpp_spill_partitions_recorded \
-        "rapidsmpf::spill_partitions"(
-            vector[cpp_PackedData] partitions,
-            cpp_BufferResource* br,
-            cpp_ReservationContext reservation_context,
-            cpp_SpillRecorder recorder,
+            const cpp_SpillRecorder* recorder,
         ) except +ex_handler
 
     cdef vector[cpp_PackedData] cpp_unspill_partitions \
@@ -98,30 +90,18 @@ def spill_partitions(
         If host memory reservation fails.
     """
     cdef cpp_BufferResource* _br = br.ptr()
-    cdef vector[cpp_PackedData] _partitions = _partitions_py_to_cpp(partitions)
-    cdef vector[cpp_PackedData] _ret
     cdef cpp_ReservationContext c_reservation_context = (
         unwrap_reservation_context(reservation_context)
     )
-    cdef cpp_BufferResource* recorder_br
-    cdef cpp_SpillCause cause
-    if recorder is None:
-        with nogil:
-            _ret = cpp_spill_partitions(
-                move(_partitions),
-                _br,
-                c_reservation_context,
-            )
-    else:
-        recorder_br = recorder.buffer_resource()
-        cause = recorder._cause
-        with nogil:
-            _ret = cpp_spill_partitions_recorded(
-                move(_partitions),
-                _br,
-                c_reservation_context,
-                cpp_SpillRecorder(deref(recorder_br), cause),
-            )
+    cdef const cpp_SpillRecorder* c_recorder = NULL
+    if recorder is not None:
+        c_recorder = recorder.get_recorder()
+    cdef vector[cpp_PackedData] _partitions = _partitions_py_to_cpp(partitions)
+    cdef vector[cpp_PackedData] _ret
+    with nogil:
+        _ret = cpp_spill_partitions(
+            move(_partitions), _br, c_reservation_context, c_recorder
+        )
     return packed_data_vector_to_list(move(_ret), br)
 
 

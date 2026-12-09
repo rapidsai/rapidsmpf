@@ -24,7 +24,7 @@ cdef object _call_python_spill_function(
     try:
         return func(amount, recorder)
     finally:
-        recorder._br = NULL
+        recorder._recorder = NULL
 
 
 cdef size_t cython_invoke_python_spill_function(

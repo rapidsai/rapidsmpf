@@ -19,7 +19,7 @@ std::vector<PackedData> spill_partitions(
     std::vector<PackedData>&& partitions,
     BufferResource* br,
     ReservationContext reservation_context,
-    std::optional<SpillRecorder> recorder
+    SpillRecorder const* recorder
 ) {
     // Sum the total size of all packed data in device memory.
     std::size_t device_size{0};
@@ -32,8 +32,10 @@ std::vector<PackedData> spill_partitions(
     auto reservation = br->reserve_or_fail(
         device_size, preference_lt(MemoryType::DEVICE, MEMORY_TYPES), reservation_context
     );
-    if (!recorder) {
-        recorder.emplace(*br, SpillCause{.trigger = reservation_context});
+    std::optional<SpillRecorder> local_recorder;
+    if (recorder == nullptr) {
+        recorder =
+            &local_recorder.emplace(*br, SpillCause{.trigger = reservation_context});
     }
     for (auto& [_, data] : partitions) {
         if (data->mem_type() == MemoryType::DEVICE) {
