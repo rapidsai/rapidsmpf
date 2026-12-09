@@ -86,11 +86,11 @@ namespace rapidsmpf::communicator {
  * A forced receive buffer may overbook memory. If
  * `ReceiveBufferPolicy::on_forced_receive` is set, it is called on the thread calling
  * `progress()` with the received payload of each message whose receive buffer was forced,
- * before the message is delivered, and returns the payload to deliver, for example a copy
- * in a lower memory type (see `MoveForcedReceiveToDisk`). `progress()` blocks while it
- * runs. Without it, the payload is delivered in the forced buffer. An exception thrown by
- * it propagates out of `progress()` and is a fatal, unrecoverable error, like one thrown
- * by the allocator.
+ * before the message is delivered, and returns the payload to deliver, for example the
+ * payload moved to a lower memory type (see `MoveForcedReceiveToDisk`). `progress()`
+ * blocks while it runs. Without it, the payload is delivered in the forced buffer. An
+ * exception thrown by it propagates out of `progress()` and is a fatal, unrecoverable
+ * error, like one thrown by the allocator.
  *
  * Only payloads in `sendable_memory_types()` of their destination can be sent.
  */
@@ -125,6 +125,10 @@ class MetadataPayloadExchange {
      *
      * A receive buffer is forced when it is allocated with
      * `AllocationMode::MUST_SUCCEED`, which may overbook memory.
+     *
+     * A policy is meant for a single exchange. Its functions may keep state, for example
+     * `HeadroomRequestingAllocator`, so don't share a policy, or copies of it, between
+     * exchanges.
      */
     struct ReceiveBufferPolicy {
         /**
@@ -140,8 +144,9 @@ class MetadataPayloadExchange {
          * and delivers the returned payload, which must not be `nullptr`. It may return
          * the payload unchanged or replace it, for example with the payload moved to
          * another memory type. It consumes `buffer` only on success: if it throws,
-         * `buffer` must be left intact. Throwing is a fatal, unrecoverable error for the
-         * exchange.
+         * `buffer` must be left intact. This is reserved for a later fallback, the
+         * exchange doesn't use it yet: throwing is a fatal, unrecoverable error for the
+         * exchange, and the buffer is destroyed during unwinding.
          *
          * If empty, the payload is delivered in the forced receive buffer.
          */

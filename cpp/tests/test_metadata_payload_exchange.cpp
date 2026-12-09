@@ -1716,7 +1716,6 @@ TEST_F(MetadataPayloadExchangeTest, ThrowingOnForcedReceivePropagatesFromProgres
     }
     int num_calls{0};
     auto const what = force_receive_until_progress_throws<std::runtime_error>(
-
         [&](BufferResource*,
             std::unique_ptr<Buffer>&& buffer) -> std::unique_ptr<Buffer> {
             ++num_calls;
