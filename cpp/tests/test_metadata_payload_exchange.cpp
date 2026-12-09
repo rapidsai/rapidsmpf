@@ -7,8 +7,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <optional>
+#include <stdexcept>
+#include <string>
+#include <tuple>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -35,6 +39,8 @@ using namespace rapidsmpf::communicator;
 
 using AllocationMode = MetadataPayloadExchange::AllocationMode;
 using AllocateBufferFn = MetadataPayloadExchange::AllocateBufferFn;
+using ReceiveBufferPolicy = MetadataPayloadExchange::ReceiveBufferPolicy;
+using OnForcedReceiveFn = MetadataPayloadExchange::OnForcedReceiveFn;
 
 class MetadataPayloadExchangeTest : public ::testing::Test {
   protected:
@@ -62,20 +68,16 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
         OpID op_id = OpID{42},
         BufferResource* exchange_br = nullptr,
         std::optional<std::vector<Rank>> peers = std::nullopt,
-        TagMetadataPayloadExchange::ForcedReceive forced_receive =
-            TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
-        ReservationContext reservation_context = {}
+        OnForcedReceiveFn on_forced_receive = MoveForcedReceiveToDisk{}
     ) {
         finish_and_wait();
         comm_interface = std::make_unique<TagMetadataPayloadExchange>(
             exchange_comm,
             op_id,
             peers.value_or(all_remote_ranks(*exchange_comm)),
-            std::move(allocate_fn),
+            ReceiveBufferPolicy{std::move(allocate_fn), std::move(on_forced_receive)},
             allocation_timeout,
-            exchange_br != nullptr ? exchange_br : br.get(),
-            forced_receive,
-            reservation_context
+            exchange_br != nullptr ? exchange_br : br.get()
         );
     }
 
@@ -147,6 +149,129 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
         return ret;
     }
 
+    /// The outcome of `force_receive_until_progress_throws()` on this rank.
+    struct ForcedReceiveThrowResult {
+        /// Whether this rank received the forced message.
+        bool is_receiver{false};
+        /// The message of the exception thrown by `progress()` on the receiver, or
+        /// `std::nullopt` if nothing was thrown within the deadline.
+        std::optional<std::string> what;
+    };
+
+    /// Send one message from rank 0 to rank 1, whose receive buffer is forced and
+    /// handled by the given `on_forced_receive`, and progress rank 1 until `progress()`
+    /// throws an `Exception`.
+    ///
+    /// The exchange is one-directional, so no rank stops progressing while another
+    /// still depends on it: rank 0 progresses until its send has completed, while rank
+    /// 1 progresses until it throws, and then keeps progressing the communicator until
+    /// rank 0 acknowledges that its send has completed. Other ranks take no part. So
+    /// nothing is in flight when the exchanges are destroyed. As a
+    /// safety net, the exchanges use a communicator of their own, since destroying an
+    /// exchange with communication in flight may abort its communicator.
+    template <typename Exception>
+    ForcedReceiveThrowResult force_receive_until_progress_throws(
+        OnForcedReceiveFn on_forced_receive
+    ) {
+        finish_and_wait();
+        comm_interface.reset();
+        exchange_comm = GlobalEnvironment->new_comm();
+        EXPECT_NE(exchange_comm, nullptr);
+        if (exchange_comm == nullptr) {
+            return {};
+        }
+        // The ranks of the new communicator may differ from those of `comm`.
+        Rank const rank = exchange_comm->rank();
+        constexpr Rank sender = 0;
+        constexpr Rank receiver = 1;
+        constexpr std::size_t data_size = 64;
+        std::vector<Rank> peers;
+        if (rank == sender) {
+            peers = {receiver};
+        } else if (rank == receiver) {
+            peers = {sender};
+        }
+
+        reset_exchange(
+            [&](BufferResource*,
+                std::size_t size,
+                AllocationMode mode) -> std::unique_ptr<Buffer> {
+                if (mode == AllocationMode::MAY_FAIL) {
+                    return nullptr;
+                }
+                return allocate_receive_buffer(size);
+            },
+            std::chrono::milliseconds{10},
+            OpID{43},
+            nullptr,
+            std::move(peers),
+            std::move(on_forced_receive)
+        );
+        GlobalEnvironment->barrier();
+
+        // The deadlines only exist to avoid a hang, so they are far longer than the
+        // expected wait.
+        ForcedReceiveThrowResult result{.is_receiver = rank == receiver};
+        auto const deadline = Clock::now() + std::chrono::seconds{30};
+        // Tells the receiver that the send has completed. Not used by the exchange.
+        Tag const ack_tag{OpID{43}, 2};
+        auto const progress_until_complete = [&](auto& future) {
+            while (!exchange_comm->test(future) && Clock::now() < deadline) {
+                std::this_thread::yield();
+            }
+            EXPECT_TRUE(exchange_comm->test(future)) << "the ack did not complete";
+        };
+        if (rank == sender) {
+            // Retain the message, so its release shows that its payload send has
+            // completed, and progress until the metadata send has completed too. The
+            // receiver progresses meanwhile, so the send can complete also when it
+            // needs the receiver.
+            auto message = create_test_message(receiver, {0x01}, data_size);
+            comm_interface->send(
+                std::make_unique<MetadataPayloadExchange::Message>(
+                    receiver,
+                    message->release_metadata(),
+                    message->release_data(),
+                    MetadataPayloadExchange::AfterSend::RETAIN
+                )
+            );
+            std::size_t num_released{0};
+            while ((num_released == 0 || !comm_interface->is_idle())
+                   && Clock::now() < deadline)
+            {
+                comm_interface->progress();
+                num_released += comm_interface->release_sent().size();
+                std::this_thread::yield();
+            }
+            EXPECT_EQ(num_released, 1);
+            EXPECT_TRUE(comm_interface->is_idle()) << "the send did not complete";
+            auto ack = exchange_comm->send(
+                std::make_unique<std::vector<std::uint8_t>>(1), receiver, ack_tag
+            );
+            progress_until_complete(ack);
+        } else if (rank == receiver) {
+            while (!result.what.has_value() && Clock::now() < deadline) {
+                try {
+                    comm_interface->progress();
+                } catch (Exception const& e) {
+                    result.what = e.what();
+                }
+                std::this_thread::yield();
+            }
+            // The exchange is no longer progressed after the throw, so progress the
+            // communicator until the sender has seen its send complete, in case the
+            // send still needs the receiver, e.g. for a rendezvous acknowledgement.
+            auto ack = exchange_comm->recv_sync_host_data(
+                sender, ack_tag, std::make_unique<std::vector<std::uint8_t>>(1)
+            );
+            progress_until_complete(ack);
+        }
+        GlobalEnvironment->barrier();
+        comm_interface.reset();
+        GlobalEnvironment->barrier();
+        return result;
+    }
+
     void TearDown() override {
         finish_and_wait();
         GlobalEnvironment->barrier();
@@ -181,7 +306,8 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
     /// Create a buffer resource that can spill to disk under @p temp_dir.
     std::shared_ptr<BufferResource> make_disk_br(
         TempDir const& temp_dir,
-        std::int64_t disk_limit = std::numeric_limits<std::int64_t>::max()
+        std::int64_t disk_limit = std::numeric_limits<std::int64_t>::max(),
+        std::shared_ptr<Statistics> statistics = Statistics::disabled()
     ) {
         return BufferResource::create(
             *mr,
@@ -189,7 +315,7 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
             {{MemoryType::DISK, disk_limit}},
             std::nullopt,
             std::make_shared<StreamPool>(1),
-            Statistics::disabled(),
+            std::move(statistics),
             temp_dir.path()
         );
     }
@@ -1233,8 +1359,7 @@ TEST_F(MetadataPayloadExchangeTest, MovesForcedReceiveToDiskWithReservationConte
         OpID{42},
         disk_br.get(),
         std::nullopt,
-        TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
-        context
+        MoveForcedReceiveToDisk{context}
     );
     GlobalEnvironment->barrier();
 
@@ -1332,14 +1457,16 @@ TEST_F(MetadataPayloadExchangeTest, AllRemoteRanks) {
 }
 
 TEST_F(MetadataPayloadExchangeTest, RejectsInvalidPeers) {
+    AllocateBufferFn const allocate_fn =
+        [this](BufferResource*, std::size_t size, AllocationMode) {
+            return allocate_receive_buffer(size);
+        };
     auto const make = [&](std::vector<Rank> peers) {
         return TagMetadataPayloadExchange(
             GlobalEnvironment->comm_,
             OpID{44},
             std::move(peers),
-            [this](BufferResource*, std::size_t size, AllocationMode) {
-                return allocate_receive_buffer(size);
-            },
+            ReceiveBufferPolicy{allocate_fn},
             std::chrono::hours{1},
             br.get()
         );
@@ -1574,7 +1701,7 @@ TEST_F(MetadataPayloadExchangeTest, KeepsForcedReceiveInMemoryWhenDiskMoveDisabl
         OpID{42},
         disk_br.get(),
         std::nullopt,
-        TagMetadataPayloadExchange::ForcedReceive::KEEP_IN_MEMORY
+        OnForcedReceiveFn{}
     );
     GlobalEnvironment->barrier();
 
@@ -1584,6 +1711,215 @@ TEST_F(MetadataPayloadExchangeTest, KeepsForcedReceiveInMemoryWhenDiskMoveDisabl
     EXPECT_EQ(received[0]->data()->mem_type(), MemoryType::DEVICE);
     verify_data_content(received[0]->data(), data_size);
     finish_and_wait();
+}
+
+// Without a disk resource, `MoveForcedReceiveToDisk` returns the payload unchanged.
+TEST_F(MetadataPayloadExchangeTest, MoveForcedReceiveToDiskWithoutDiskResource) {
+    constexpr std::size_t data_size = 64;
+    auto statistics = Statistics::create();
+    auto no_disk_br = BufferResource::create(
+        *mr,
+        PinnedMemoryDisabled,
+        {},
+        std::nullopt,
+        std::make_shared<StreamPool>(1),
+        statistics
+    );
+    ASSERT_EQ(no_disk_br->disk_resource(), nullptr);
+    auto buffer = create_test_message(comm->rank(), {}, data_size)->release_data();
+    auto const* const source = buffer.get();
+
+    auto ret = MoveForcedReceiveToDisk{}(no_disk_br.get(), std::move(buffer));
+    ASSERT_EQ(ret.get(), source);
+    EXPECT_EQ(ret->mem_type(), MemoryType::DEVICE);
+    verify_data_content(ret.get(), data_size);
+    EXPECT_FALSE(statistics->has_stat("metadata-payload-exchange-moved-to-disk"));
+}
+
+// Without disk space, `MoveForcedReceiveToDisk` returns the payload unchanged.
+TEST_F(MetadataPayloadExchangeTest, MoveForcedReceiveToDiskWithoutDiskSpace) {
+    constexpr std::size_t data_size = 64;
+    TempDir temp_dir;
+    auto statistics = Statistics::create();
+    auto disk_br = make_disk_br(temp_dir, 0, statistics);
+    auto buffer = create_test_message(comm->rank(), {}, data_size)->release_data();
+    auto const* const source = buffer.get();
+
+    auto ret = MoveForcedReceiveToDisk{}(disk_br.get(), std::move(buffer));
+    ASSERT_EQ(ret.get(), source);
+    EXPECT_EQ(ret->mem_type(), MemoryType::DEVICE);
+    verify_data_content(ret.get(), data_size);
+    EXPECT_FALSE(statistics->has_stat("metadata-payload-exchange-moved-to-disk"));
+}
+
+// With disk space, `MoveForcedReceiveToDisk` returns the payload moved to disk and
+// records the moved bytes.
+TEST_F(MetadataPayloadExchangeTest, MoveForcedReceiveToDiskMovesToDisk) {
+    constexpr std::size_t data_size = 64;
+    TempDir temp_dir;
+    auto statistics = Statistics::create();
+    auto disk_br =
+        make_disk_br(temp_dir, std::numeric_limits<std::int64_t>::max(), statistics);
+    auto buffer = create_test_message(comm->rank(), {}, data_size)->release_data();
+
+    auto on_disk = MoveForcedReceiveToDisk{}(disk_br.get(), std::move(buffer));
+    ASSERT_NE(on_disk, nullptr);
+    EXPECT_EQ(on_disk->mem_type(), MemoryType::DISK);
+    auto const stat = statistics->get_stat("metadata-payload-exchange-moved-to-disk");
+    EXPECT_EQ(stat.count(), 1);
+    EXPECT_EQ(stat.value(), data_size);
+
+    auto host_res = disk_br->reserve_or_fail(data_size, MemoryType::HOST);
+    auto in_memory = disk_br->move(std::move(on_disk), host_res);
+    in_memory->stream().sync();
+    verify_data_content(in_memory.get(), data_size);
+}
+
+// If the move to disk throws, `MoveForcedReceiveToDisk` leaves the payload intact.
+TEST_F(MetadataPayloadExchangeTest, MoveForcedReceiveToDiskKeepsPayloadIfMoveThrows) {
+    constexpr std::size_t data_size = 64;
+    TempDir temp_dir;
+    auto statistics = Statistics::create();
+    auto disk_br =
+        make_disk_br(temp_dir, std::numeric_limits<std::int64_t>::max(), statistics);
+    auto buffer = create_test_message(comm->rank(), {}, data_size)->release_data();
+    auto const* const source = buffer.get();
+
+    // The disk reservation succeeds, the copy then fails because the source is locked
+    // (`Buffer::data()` throws).
+    std::ignore = buffer->exclusive_data_access();
+    EXPECT_THROW(
+        std::ignore = MoveForcedReceiveToDisk{}(disk_br.get(), std::move(buffer)),
+        std::logic_error
+    );
+    // NOLINTNEXTLINE(bugprone-use-after-move)
+    ASSERT_EQ(buffer.get(), source);
+    EXPECT_EQ(buffer->mem_type(), MemoryType::DEVICE);
+    EXPECT_FALSE(statistics->has_stat("metadata-payload-exchange-moved-to-disk"));
+    // The file of the failed destination is removed.
+    EXPECT_TRUE(std::filesystem::is_empty(disk_br->disk_resource()->directory()));
+    buffer->unlock();
+    verify_data_content(buffer.get(), data_size);
+}
+
+// `on_forced_receive` is only called for payloads whose receive buffer was forced, and
+// the payload it returns is delivered.
+TEST_F(MetadataPayloadExchangeTest, CallsOnForcedReceiveOnlyForForcedReceives) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr int num_messages = 3;
+    constexpr std::size_t forced_size = 64;
+
+    // Only the first message has to wait for the timeout and is forced. The later
+    // messages wait behind it, but their allocations never fail, so they are never
+    // forced. `on_forced_receive` moves the forced payload to host memory.
+    std::vector<std::size_t> forced_sizes;
+    reset_exchange(
+        [&](BufferResource*,
+            std::size_t size,
+            AllocationMode mode) -> std::unique_ptr<Buffer> {
+            if (size == forced_size && mode == AllocationMode::MAY_FAIL) {
+                return nullptr;
+            }
+            return allocate_receive_buffer(size);
+        },
+        std::chrono::milliseconds{10},
+        OpID{42},
+        nullptr,
+        std::nullopt,
+        [&](BufferResource* exchange_br,
+            std::unique_ptr<Buffer>&& buffer) -> std::unique_ptr<Buffer> {
+            EXPECT_EQ(exchange_br, br.get());
+            forced_sizes.push_back(buffer->size);
+            auto res = exchange_br->reserve_or_fail(buffer->size, MemoryType::HOST);
+            return exchange_br->move(std::move(buffer), res);
+        }
+    );
+    GlobalEnvironment->barrier();
+
+    std::vector<std::unique_ptr<MetadataPayloadExchange::Message>> messages;
+    for (int i = 0; i < num_messages; ++i) {
+        messages.push_back(create_test_message(
+            next_rank,
+            {static_cast<std::uint8_t>(i)},
+            forced_size * safe_cast<std::size_t>(i + 1)
+        ));
+    }
+    comm_interface->send(std::move(messages));
+
+    auto received = receive(num_messages);
+    ASSERT_EQ(received.size(), num_messages);
+    EXPECT_EQ(forced_sizes, std::vector<std::size_t>{forced_size});
+    for (int i = 0; i < num_messages; ++i) {
+        EXPECT_EQ(received[i]->metadata(), std::vector{static_cast<std::uint8_t>(i)});
+        EXPECT_EQ(
+            received[i]->data()->mem_type(),
+            i == 0 ? MemoryType::HOST : MemoryType::DEVICE
+        );
+        received[i]->data()->stream().sync();
+        verify_data_content(
+            received[i]->data(), forced_size * safe_cast<std::size_t>(i + 1)
+        );
+    }
+    finish_and_wait();
+}
+
+// An exception thrown by `on_forced_receive` propagates out of `progress()`.
+TEST_F(MetadataPayloadExchangeTest, ThrowingOnForcedReceivePropagatesFromProgress) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    int num_calls{0};
+    auto const result = force_receive_until_progress_throws<std::runtime_error>(
+        [&](BufferResource*,
+            std::unique_ptr<Buffer>&& buffer) -> std::unique_ptr<Buffer> {
+            ++num_calls;
+            EXPECT_NE(buffer, nullptr);
+            throw std::runtime_error("forced receive failed");
+        }
+    );
+    if (!result.is_receiver) {
+        EXPECT_EQ(num_calls, 0);
+        return;
+    }
+    ASSERT_TRUE(result.what.has_value())
+        << "progress() did not throw within the deadline";
+    EXPECT_EQ(*result.what, "forced receive failed");
+    EXPECT_EQ(num_calls, 1);
+}
+
+// `on_forced_receive` must not return `nullptr`.
+TEST_F(MetadataPayloadExchangeTest, OnForcedReceiveReturningNullptrThrows) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    auto const result = force_receive_until_progress_throws<std::logic_error>(
+        [](BufferResource*, std::unique_ptr<Buffer>&&) -> std::unique_ptr<Buffer> {
+            return nullptr;
+        }
+    );
+    if (!result.is_receiver) {
+        return;
+    }
+    ASSERT_TRUE(result.what.has_value())
+        << "progress() did not throw within the deadline";
+    EXPECT_THAT(*result.what, ::testing::HasSubstr("on_forced_receive returned nullptr"));
+}
+
+TEST_F(MetadataPayloadExchangeTest, RejectsEmptyAllocator) {
+    EXPECT_THROW(
+        TagMetadataPayloadExchange(
+            GlobalEnvironment->comm_,
+            OpID{44},
+            all_remote_ranks(*comm),
+            ReceiveBufferPolicy{},
+            std::chrono::hours{1},
+            br.get()
+        ),
+        std::invalid_argument
+    );
 }
 
 TEST_F(MetadataPayloadExchangeTest, HeadroomRequestingAllocatorAllocates) {

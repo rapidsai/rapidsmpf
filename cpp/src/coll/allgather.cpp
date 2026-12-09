@@ -177,11 +177,11 @@ AllGather::AllGather(
         comm_,
         op_id,
         std::vector<Rank>(peers.begin(), peers.end()),
-        communicator::HeadroomRequestingAllocator{reservation_context},
+        communicator::MetadataPayloadExchange::ReceiveBufferPolicy{
+            .allocate = communicator::HeadroomRequestingAllocator{reservation_context}
+        },
         br_->memory_reserve_timeout(),
-        br_,
-        communicator::TagMetadataPayloadExchange::ForcedReceive::KEEP_IN_MEMORY,
-        reservation_context
+        br_
     );
     spill_function_id_ = br_->spill_manager().add_spill_function(
         [this](std::size_t amount, MemoryType mem_type) -> std::size_t {

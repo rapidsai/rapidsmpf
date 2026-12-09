@@ -170,8 +170,9 @@ class DiskBuffer {
      * @brief Release ownership of the backing file without deleting it.
      *
      * After this call the buffer has no backing file, `size()` is zero, and this buffer
-     * no longer deletes the file. The caller owns it. Returns an empty path if there is
-     * no backing file.
+     * no longer deletes the file. The caller owns it, but it stays in the disk
+     * resource's directory, which removes it when destroyed, unless the caller moves it
+     * out first. Returns an empty path if there is no backing file.
      *
      * @return Path of the released backing file.
      */
