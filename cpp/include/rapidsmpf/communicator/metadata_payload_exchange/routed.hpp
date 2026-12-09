@@ -51,9 +51,8 @@ namespace rapidsmpf::communicator {
  *
  * Receive buffers are allocated with `allocate_buffer_fn`, which is called on the
  * thread calling `progress()` and must not block or spill:
- * - Buffers are allocated in message order per peer. While a message from a peer waits
- *   for a buffer, later messages from that peer wait behind it. The order in which
- *   pending allocations of different peers are retried is unspecified.
+ * - The order in which receive buffers are allocated is unspecified. Only the delivery
+ *   order above is guaranteed.
  * - When called with `AllocationMode::MAY_FAIL`, the allocator may return `nullptr` to
  *   indicate that memory is not available right now. The message is kept and the
  *   allocation is retried on later calls to `progress()`. A message is never dropped
