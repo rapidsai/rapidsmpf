@@ -139,7 +139,9 @@ def test_spill_partitions_uses_recorder(
     br = BufferResource(device_mr, periodic_spill_check=None)
     requester = ReservationContextCreator().create()
     holder = ReservationContextCreator().create()
-    recorder = SpillRecorder(br, SpillReason.DEVICE_RESERVATION, requester)
+    recorder = SpillRecorder(
+        br, reason=SpillReason.DEVICE_RESERVATION, trigger=requester
+    )
 
     br.start_memory_event_recording()
     spill_partitions(

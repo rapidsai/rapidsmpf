@@ -316,6 +316,7 @@ cdef class SpillRecorder:
     def __init__(
         self,
         BufferResource br not None,
+        *,
         SpillReason reason=SpillReason.UNKNOWN,
         trigger=None,
     ):
