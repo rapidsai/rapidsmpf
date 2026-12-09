@@ -276,6 +276,12 @@ cdef class MemoryReserveOrWait:
     memory for it. This attempt may result in an empty reservation if the request still
     cannot be satisfied.
 
+    If the ``"memory_reserve_spill_on_timeout"`` option is true, a timeout first asks
+    the periodic spill thread for room for the smallest pending request and keeps
+    waiting until the spill thread has handled that request. Progress is forced if the
+    smallest pending request still doesn't fit, or after the same cap as for any spill
+    in flight.
+
     The timeout provides a global progress guarantee and does not apply to a specific
     reservation request. Instead, it bounds how long the system may go without
     satisfying any pending request.
@@ -284,7 +290,8 @@ cdef class MemoryReserveOrWait:
     ----------
     options
         Configuration options. The option ``"memory_reserve_timeout"`` controls the
-        global progress timeout.
+        global progress timeout, and ``"memory_reserve_spill_on_timeout"`` whether a
+        timeout first asks for a spill.
     mem_type
         The memory type for which reservations are requested.
     ctx
