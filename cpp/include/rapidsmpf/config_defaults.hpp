@@ -35,6 +35,7 @@ inline const std::unordered_map<std::string, std::string> DEFAULTS{
     {"num_streams", "16"},
     {"num_streaming_threads", "1"},
     {"memory_reserve_timeout", "100ms"},
+    {"memory_reserve_spill_on_timeout", "false"},
     {"allow_overbooking_by_default", "true"},
     {"max_reservation_events", "1000000"},
     {"log", "WARN"},
