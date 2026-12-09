@@ -247,8 +247,9 @@ Shuffler::Shuffler(
           op_id,
           all_remote_ranks(*comm_),
           communicator::MetadataPayloadExchange::ReceiveBufferPolicy{
-              communicator::HeadroomRequestingAllocator{reservation_context},
-              communicator::MoveForcedReceiveToDisk{reservation_context}
+              .allocate = communicator::HeadroomRequestingAllocator{reservation_context},
+              .on_forced_receive =
+                  communicator::MoveForcedReceiveToDisk{reservation_context}
           },
           br->memory_reserve_timeout(),
           br

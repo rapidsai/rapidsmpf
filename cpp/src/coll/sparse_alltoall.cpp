@@ -79,8 +79,9 @@ SparseAlltoall::SparseAlltoall(
         op_id,
         std::vector<Rank>(peers.begin(), peers.end()),
         communicator::MetadataPayloadExchange::ReceiveBufferPolicy{
-            communicator::HeadroomRequestingAllocator{reservation_context},
-            communicator::MoveForcedReceiveToDisk{reservation_context}
+            .allocate = communicator::HeadroomRequestingAllocator{reservation_context},
+            .on_forced_receive =
+                communicator::MoveForcedReceiveToDisk{reservation_context}
         },
         br_->memory_reserve_timeout(),
         br_
