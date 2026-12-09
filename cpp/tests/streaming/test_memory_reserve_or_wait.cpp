@@ -105,13 +105,15 @@ class StreamingMemoryReserveOrWait
         std::shared_ptr<Statistics> stats;
     };
 
-    StatsBufferResource make_br_with_stats(std::int64_t limit) {
+    StatsBufferResource make_br_with_stats(
+        std::int64_t limit, std::optional<Duration> periodic_spill_check = std::nullopt
+    ) {
         auto stats = Statistics::create();
         auto br_with_stats = BufferResource::create(
             mr_cuda,
             pinned_properties(mem_type()),
             {{mem_type(), limit}},
-            /* periodic_spill_check = */ std::nullopt,
+            periodic_spill_check,
             std::make_shared<StreamPool>(16),
             stats
         );
@@ -819,26 +821,24 @@ class BlockingSpill {
             [this](
                 std::size_t, MemoryType, rapidsmpf::SpillRecorder const&
             ) -> std::size_t {
+                std::size_t bytes_freed{0};
                 {
                     std::unique_lock lock(mutex_);
                     int const me = ++entered_;
                     cv_.notify_all();
                     cv_.wait(lock, [&] { return released_ >= me; });
+                    bytes_freed = frees_;
                 }
-                limit_ += safe_cast<std::int64_t>(frees_);
+                limit_ += safe_cast<std::int64_t>(bytes_freed);
                 br_->set_memory_limit(mem_type_, limit_);
-                return frees_;
+                return bytes_freed;
             },
             /* priority = */ 1
         );
     }
 
     ~BlockingSpill() {
-        {
-            std::lock_guard lock(mutex_);
-            released_ = std::numeric_limits<int>::max();
-        }
-        cv_.notify_all();
+        release_all();
         for (auto& spiller : spillers_) {
             spiller.join();
         }
@@ -864,21 +864,51 @@ class BlockingSpill {
         cv_.notify_all();
     }
 
+    /// @brief How much each spill frees from now on, including spills already held.
+    void set_frees(std::size_t frees) {
+        std::lock_guard lock(mutex_);
+        frees_ = frees;
+    }
+
+    /// @brief Let the oldest held spill finish and return once it has completed.
+    ///
+    /// Blocks rather than yields, which is safe since the spill completes on its own
+    /// thread. If it does not complete within a minute, the test fails and every held
+    /// spill is released, so the run can end.
+    void finish_one() {
+        auto& spill_manager = br_->spill_manager();
+        auto const generation = spill_manager.spill_generation(mem_type_);
+        release_one();
+        auto const deadline = Clock::now() + std::chrono::minutes{1};
+        while (spill_manager.spill_generation(mem_type_) == generation) {
+            if (Clock::now() > deadline) {
+                ADD_FAILURE() << "a released spill did not complete";
+                release_all();
+                return;
+            }
+            std::this_thread::yield();
+        }
+    }
+
     /// @brief Let the oldest held spill finish, then start the next one.
     ///
     /// Blocks rather than yields, so called from an actor on a single-threaded executor
     /// it keeps the admission loop from running until the next spill is in flight.
     void finish_one_and_start_next() {
-        auto& spill_manager = br_->spill_manager();
-        auto const generation = spill_manager.spill_generation(mem_type_);
-        release_one();
-        while (spill_manager.spill_generation(mem_type_) == generation) {
-            std::this_thread::yield();
-        }
+        finish_one();
         start();
     }
 
   private:
+    /// @brief Let every spill finish, also those started later.
+    void release_all() {
+        {
+            std::lock_guard lock(mutex_);
+            released_ = std::numeric_limits<int>::max();
+        }
+        cv_.notify_all();
+    }
+
     BufferResource* br_;
     MemoryType mem_type_;
     std::int64_t limit_{0};
@@ -985,6 +1015,87 @@ TEST_P(StreamingMemoryReserveOrWait, NoExtensionWhenNothingIsSpilling) {
     );
 }
 
+namespace {
+
+/// @brief Options with a timeout and `memory_reserve_spill_on_timeout` enabled.
+config::Options spill_on_timeout_options(std::string const& timeout) {
+    return config::Options(
+        {{"memory_reserve_timeout", config::OptionValue(timeout)},
+         {"memory_reserve_spill_on_timeout", config::OptionValue("true")}}
+    );
+}
+
+}  // namespace
+
+TEST_P(StreamingMemoryReserveOrWait, SpillOnTimeoutAdmitsTheRequest) {
+    // A periodic spill thread with a long period, so only the timeout's request
+    // spills. At the limit, its periodic checks find no deficit.
+    auto [br_stats, stats] =
+        make_br_with_stats(/* limit = */ 0,
+                           /* periodic_spill_check = */ std::chrono::hours{1});
+    MemoryReserveOrWait mrow{
+        spill_on_timeout_options("100ms"), mem_type(), ctx->executor(), br_stats
+    };
+    SpillTracker spills{
+        br_stats.get(), /* available = */ 0, /* spillable = */ 10, mem_type()
+    };
+
+    bool stalled{false};
+    std::vector<Actor> actors;
+    // Admitted with a full reservation rather than the zero-size timeout result.
+    actors.push_back(admitted_unless_stalled(mrow, 10, stalled));
+    run_actor_network(std::move(actors));
+    if (stalled) {
+        GTEST_SKIP() << "The run stalled until the spill wait cap, nothing to check";
+    }
+
+    // The timeout asked for room for the request, once.
+    EXPECT_EQ(spills.amounts(), std::vector<std::size_t>{10});
+    EXPECT_EQ(stats->get_stat(stat_name("wait-spill-rescued")).value(), 1.0);
+    EXPECT_EQ(stats->get_stat(stat_name("wait-timeout")).value(), 0.0);
+}
+
+TEST_P(
+    StreamingMemoryReserveOrWait, SpillOnTimeoutForcesProgressWhenTheSpillFreesNothing
+) {
+    auto [br_stats, stats] =
+        make_br_with_stats(/* limit = */ 0,
+                           /* periodic_spill_check = */ std::chrono::hours{1});
+    MemoryReserveOrWait mrow{
+        spill_on_timeout_options("10ms"), mem_type(), ctx->executor(), br_stats
+    };
+    // Nothing to spill.
+    SpillTracker spills{
+        br_stats.get(), /* available = */ 0, /* spillable = */ 0, mem_type()
+    };
+
+    // The spill completes without freeing anything, so the timeout forces progress
+    // with a zero-size reservation, as without the option.
+    std::vector<Actor> actors;
+    actors.push_back(waiter(mrow, 10, 0, 0));
+    run_actor_network(std::move(actors));
+
+    EXPECT_EQ(spills.amounts(), std::vector<std::size_t>{10});
+    EXPECT_EQ(stats->get_stat(stat_name("wait-timeout")).value(), 1.0);
+}
+
+TEST_P(StreamingMemoryReserveOrWait, SpillOnTimeoutWithoutSpillThreadForcesProgress) {
+    // No periodic spill thread, so the request for room is not recorded.
+    auto [br_stats, stats] = make_br_with_stats(/* limit = */ 0);
+    MemoryReserveOrWait mrow{
+        spill_on_timeout_options("10ms"), mem_type(), ctx->executor(), br_stats
+    };
+
+    std::vector<Actor> actors;
+    actors.push_back(waiter(mrow, 10, 0, 0));
+    run_actor_network(std::move(actors));
+
+    auto const extended = stats->get_stat(stat_name("wait-spill-extended"));
+    EXPECT_EQ(extended.count(), 1u);
+    EXPECT_EQ(extended.value(), 0.0);
+    EXPECT_EQ(stats->get_stat(stat_name("wait-timeout")).value(), 1.0);
+}
+
 TEST_P(StreamingMemoryReserveOrWait, AnUnproductiveSpillEndsTheExtensionForGood) {
     if (GetParam().num_threads != 1) {
         // The test holds the only executor thread to freeze the admission loop while it
@@ -1025,6 +1136,48 @@ TEST_P(StreamingMemoryReserveOrWait, AnUnproductiveSpillEndsTheExtensionForGood)
     run_actor_network(std::move(actors));
 
     EXPECT_EQ(stats->get_stat(stat_name("wait-spill-rescued")).value(), 0.0);
+}
+
+TEST_P(StreamingMemoryReserveOrWait, SpillOnTimeoutOutlastsAnUnproductiveSpill) {
+    // A periodic spill thread with a long period, so only the timeout's request
+    // spills. At the limit, its periodic checks find no deficit.
+    auto [br_stats, stats] =
+        make_br_with_stats(/* limit = */ 0,
+                           /* periodic_spill_check = */ std::chrono::hours{1});
+    MemoryReserveOrWait mrow{
+        spill_on_timeout_options("100ms"), mem_type(), ctx->executor(), br_stats
+    };
+
+    // An unrelated spill is in flight and will free nothing. The timeout's round runs
+    // after it, since spills run one at a time.
+    BlockingSpill spill{br_stats.get(), /* frees = */ 0, mem_type()};
+    spill.start();
+
+    bool stalled{false};
+    std::vector<Actor> actors;
+    // Admitted with a full reservation rather than the zero-size timeout result.
+    actors.push_back(admitted_unless_stalled(mrow, 10, stalled));
+    actors.push_back([](MemoryReserveOrWait& w, BlockingSpill& s) -> Actor {
+        // Past the deadline, the timeout has asked for room, and its round waits for
+        // the unrelated spill.
+        co_await until_checked_past_deadline(w);
+        s.finish_one();
+        // The unrelated spill freed nothing, which ends a wait on any other spill. The
+        // requested round is still pending, so the request keeps waiting for it.
+        s.set_frees(10);
+        co_await until_checked_again(w);
+        co_await until_checked_again(w);
+        EXPECT_EQ(w.size(), 1u);
+        // The requested round frees the room.
+        s.release_one();
+    }(mrow, spill));
+    run_actor_network(std::move(actors));
+    if (stalled) {
+        GTEST_SKIP() << "The run stalled until the spill wait cap, nothing to check";
+    }
+
+    EXPECT_EQ(stats->get_stat(stat_name("wait-spill-rescued")).value(), 1.0);
+    EXPECT_EQ(stats->get_stat(stat_name("wait-timeout")).value(), 0.0);
 }
 
 /// @brief Cross-type checks. Not parameterized, since they pick their own memory types.
