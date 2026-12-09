@@ -4,25 +4,36 @@
  */
 
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <span>
 #include <sstream>
+#include <stdexcept>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include <cuda/stream>
 
+#include <rmm/error.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 
 #include <rapidsmpf/communicator/mpi.hpp>
+#include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
+#include <rapidsmpf/memory/memory_type.hpp>
+#include <rapidsmpf/memory/packed_data.hpp>
+#include <rapidsmpf/memory/reservation_events.hpp>
 #include <rapidsmpf/memory/resource_types.hpp>
+#include <rapidsmpf/memory/spill.hpp>
 #include <rapidsmpf/rmm_resource_adaptor.hpp>
 #include <rapidsmpf/shuffler/shuffler.hpp>
 #include <rapidsmpf/statistics.hpp>
@@ -65,6 +76,32 @@ std::unique_ptr<Buffer> zeros(
  */
 std::int64_t reserved_bytes(BufferResource const& br, MemoryType mem_type) {
     return br.memory_available(mem_type) - br.memory_available_for_reservation(mem_type);
+}
+
+TEST(BufferResource, MoveDefaultConstructedDeviceBuffer) {
+    StreamPool stream_pool{1};
+    auto stream = stream_pool.get_stream();
+    auto br = BufferResource::create(rmm::mr::get_current_device_resource_ref());
+
+    auto buffer = br->move(std::make_unique<rmm::device_buffer>(), stream);
+
+    EXPECT_EQ(buffer->size, 0U);
+    EXPECT_EQ(buffer->stream().get(), stream.get());
+    EXPECT_NO_THROW(buffer->latest_write_event().host_wait());
+}
+
+TEST(BufferResource, InvalidStreamThrows) {
+    cuda::stream_ref const invalid{cuda::invalid_stream};
+    auto br = BufferResource::create(rmm::mr::get_current_device_resource_ref());
+
+    auto [reservation, _] = br->reserve(MemoryType::DEVICE, 0, AllowOverbooking::YES);
+    EXPECT_THROW(
+        std::ignore = br->make_buffer(0, invalid, reservation), std::invalid_argument
+    );
+    EXPECT_THROW(
+        std::ignore = br->move(std::make_unique<rmm::device_buffer>(), invalid),
+        std::invalid_argument
+    );
 }
 
 TEST(BufferResource, ReservationOverbooking) {
@@ -272,7 +309,74 @@ TEST(BufferResource, HostMemoryAvailabilityTracksLiveAllocations) {
     EXPECT_EQ(br->memory_available(MemoryType::HOST), 10_KiB);
 }
 
+TEST(BufferResource, MemoryAvailableForReservationOfAllTypes) {
+    auto br = BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(),
+        PinnedMemoryDisabled,
+        {{MemoryType::DEVICE, 10_KiB}, {MemoryType::HOST, 20_KiB}},
+        std::nullopt
+    );
+    auto device_res = br->reserve_or_fail(4_KiB, MemoryType::DEVICE);
+    auto [host_res, host_overbooking] =
+        br->reserve(MemoryType::HOST, 30_KiB, AllowOverbooking::YES);
+    ASSERT_EQ(host_overbooking, 10_KiB);
+
+    auto const available = br->memory_available_for_reservation();
+    EXPECT_EQ(available[MemoryType::DEVICE], 6_KiB);
+    EXPECT_EQ(available[MemoryType::HOST], -safe_cast<std::int64_t>(10_KiB));
+    // Types that are not reservable report zero.
+    EXPECT_TRUE(br->is_reservable(MemoryType::DEVICE));
+    EXPECT_TRUE(br->is_reservable(MemoryType::HOST));
+    EXPECT_FALSE(br->is_reservable(MemoryType::PINNED_HOST));
+    EXPECT_FALSE(br->is_reservable(MemoryType::DISK));
+    EXPECT_EQ(available[MemoryType::PINNED_HOST], 0);
+    EXPECT_EQ(available[MemoryType::DISK], 0);
+    for (auto mem_type : MEMORY_TYPES) {
+        EXPECT_EQ(available[mem_type], br->memory_available_for_reservation(mem_type));
+    }
+}
+
+TEST(BufferResource, SpillPartitionsToDiskWhenHostIsExhausted) {
+    TempDir temp_dir;
+    auto br = create_br(temp_dir.path(), 0);
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    constexpr std::size_t size = 4_KiB;
+
+    std::vector<PackedData> partitions;
+    auto res = br->reserve_or_fail(size, MemoryType::DEVICE);
+    partitions.emplace_back(
+        std::make_unique<std::vector<std::uint8_t>>(std::size_t{1}, std::uint8_t{0}),
+        zeros(*br, size, stream, res)
+    );
+
+    // Pinned is disabled and host has no room, so the device data must go to disk.
+    partitions = spill_partitions(std::move(partitions), br.get());
+    ASSERT_EQ(partitions.size(), 1);
+    EXPECT_EQ(partitions[0].data->mem_type(), MemoryType::DISK);
+}
+
+TEST(BufferResource, SpillPartitionsFailsWithoutAnyTargetWithRoom) {
+    auto br = create_br(std::nullopt, 0);
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    constexpr std::size_t size = 4_KiB;
+
+    std::vector<PackedData> partitions;
+    auto res = br->reserve_or_fail(size, MemoryType::DEVICE);
+    partitions.emplace_back(
+        std::make_unique<std::vector<std::uint8_t>>(std::size_t{1}, std::uint8_t{0}),
+        zeros(*br, size, stream, res)
+    );
+    EXPECT_THROW(
+        std::ignore = spill_partitions(std::move(partitions), br.get()),
+        std::runtime_error
+    );
+}
+
 TEST(BufferResource, RejectsZeroPinnedMaxPoolSize) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory not supported on this system";
+    }
+
     rmm::mr::cuda_memory_resource cuda_mr;
     EXPECT_THROW(
         std::ignore = BufferResource::create(
@@ -389,6 +493,280 @@ TEST(BufferResource, AllocStatistics) {
     // timing stats should have the same count as bytes stats.
     EXPECT_EQ(stats->get_stat("alloc-device-time").count(), 2u);
     EXPECT_EQ(stats->get_stat("alloc-host-time").count(), 1u);
+}
+
+TEST(PackedData, MovedFromIsEmpty) {
+    auto br = create_br();
+    auto stream = br->stream_pool()->get_stream();
+    auto packed = generate_packed_data(1024, 7, stream, *br);
+    auto moved = std::move(packed);
+
+    EXPECT_TRUE(packed.empty());
+    validate_packed_data(std::move(moved), 1024, 7, stream, *br);
+}
+
+TEST(BufferResource, EnsureMemoryTypeKeepsBufferInAcceptedType) {
+    auto br = BufferResource::create(rmm::mr::get_current_device_resource_ref());
+    cuda::stream_ref stream{cudaStreamLegacy};
+    std::vector<std::uint8_t> metadata{1};
+    std::vector<std::uint8_t> payload{10, 20, 30};
+    auto data = create_packed_data(metadata, payload, stream, br.get()).data;
+    auto const* ptr = data.get();
+    auto ret = br->ensure_memory_type(std::move(data), ADDRESSABLE_MEMORY_TYPES);
+    EXPECT_EQ(ret.get(), ptr);
+}
+
+TEST(BufferResource, EnsureMemoryTypeRejectsInvalidArguments) {
+    auto br = BufferResource::create(rmm::mr::get_current_device_resource_ref());
+    cuda::stream_ref stream{cudaStreamLegacy};
+    std::vector<std::uint8_t> metadata{1};
+    std::vector<std::uint8_t> payload{10, 20, 30};
+    EXPECT_THROW(
+        std::ignore = br->ensure_memory_type(nullptr, ADDRESSABLE_MEMORY_TYPES),
+        std::invalid_argument
+    );
+    auto data = create_packed_data(metadata, payload, stream, br.get()).data;
+    EXPECT_THROW(
+        std::ignore =
+            br->ensure_memory_type(std::move(data), std::span<MemoryType const>{}),
+        std::invalid_argument
+    );
+}
+
+TEST(BufferResource, EnsureMemoryTypeKeepsSourceIfMoveFails) {
+    auto br = create_br();
+    auto stream = br->stream_pool()->get_stream();
+    constexpr std::size_t n_elements = 1024;
+    auto packed = generate_packed_data(n_elements, 7, stream, *br);
+    auto& data = packed.data;
+    auto const* const source = data.get();
+
+    // Locking the source makes the copy to HOST fail after its allocation succeeds.
+    stream.sync();
+    std::ignore = data->exclusive_data_access();
+    constexpr std::array accepted{MemoryType::HOST};
+    EXPECT_THROW(
+        std::ignore = br->ensure_memory_type(std::move(data), accepted), std::logic_error
+    );
+
+    // `ensure_memory_type()` still refers to the caller's unique_ptr, so it can preserve
+    // the source just like the underlying `move()`.
+    ASSERT_EQ(data.get(), source);
+    EXPECT_EQ(data->mem_type(), MemoryType::DEVICE);
+    data->unlock();
+    validate_packed_data(std::move(packed), n_elements, 7, stream, *br);
+}
+
+TEST(BufferResource, EnsureMemoryTypeTriesInReverseOrder) {
+    TempDir temp_dir;
+    auto br = create_br(temp_dir.path());
+    cuda::stream_ref stream{cudaStreamLegacy};
+    std::vector<std::uint8_t> metadata{1};
+    std::vector<std::uint8_t> payload{10, 20, 30};
+    auto make_disk_data = [&] {
+        return move_to_disk(create_packed_data(metadata, payload, stream, br.get()), *br)
+            .data;
+    };
+
+    // Host memory is tried first, even though device memory fits.
+    auto ret = br->ensure_memory_type(make_disk_data(), ADDRESSABLE_MEMORY_TYPES);
+    EXPECT_EQ(ret->mem_type(), MemoryType::HOST);
+
+    // Without host memory, device memory is next. Pinned memory is disabled.
+    br->set_memory_limit(MemoryType::HOST, 0);
+    ret = br->ensure_memory_type(make_disk_data(), ADDRESSABLE_MEMORY_TYPES);
+    EXPECT_EQ(ret->mem_type(), MemoryType::DEVICE);
+
+    // Without any memory, the last memory type is overbooked.
+    br->set_memory_limit(MemoryType::DEVICE, 0);
+    ret = br->ensure_memory_type(make_disk_data(), ADDRESSABLE_MEMORY_TYPES);
+    EXPECT_EQ(ret->mem_type(), MemoryType::HOST);
+    ret->stream().sync();
+    auto host_res =
+        br->reserve(MemoryType::HOST, payload.size(), AllowOverbooking::YES).first;
+    EXPECT_EQ(
+        br->move_to_host_buffer(std::move(ret), host_res)->copy_to_uint8_vector(), payload
+    );
+}
+
+TEST(BufferResource, EnsureMemoryTypeRecordsReservationContext) {
+    auto const context = ReservationContextCreator{}.create();
+    TempDir temp_dir;
+    auto br = create_br(temp_dir.path());
+    cuda::stream_ref stream{cudaStreamLegacy};
+    std::vector<std::uint8_t> metadata{1};
+    std::vector<std::uint8_t> payload{10, 20, 30};
+    auto make_disk_data = [&] {
+        return move_to_disk(create_packed_data(metadata, payload, stream, br.get()), *br)
+            .data;
+    };
+    auto check_events = [&](ReservationEventBatch const& batch, MemoryType mem_type) {
+        ASSERT_FALSE(batch.events.empty());
+        EXPECT_EQ(batch.dropped_event_count, 0);
+        for (auto const& event : batch.events) {
+            EXPECT_EQ(event.reservation_context, context);
+            EXPECT_EQ(event.memory_type, mem_type);
+        }
+    };
+
+    // The data is created first, since that makes reservations without a context.
+    auto data = make_disk_data();
+    br->start_reservation_event_recording();
+    auto ret = br->ensure_memory_type(std::move(data), ADDRESSABLE_MEMORY_TYPES, context);
+    ASSERT_EQ(ret->mem_type(), MemoryType::HOST);
+    check_events(br->stop_reservation_event_recording(), MemoryType::HOST);
+
+    // The overbooking fallback carries the context too.
+    br->set_memory_limit(MemoryType::DEVICE, 0);
+    br->set_memory_limit(MemoryType::HOST, 0);
+    data = make_disk_data();
+    br->start_reservation_event_recording();
+    ret = br->ensure_memory_type(std::move(data), ADDRESSABLE_MEMORY_TYPES, context);
+    ASSERT_EQ(ret->mem_type(), MemoryType::HOST);
+    check_events(br->stop_reservation_event_recording(), MemoryType::HOST);
+}
+
+TEST(BufferResource, EnsureMemoryTypeThrowsWithoutOverbooking) {
+    TempDir temp_dir;
+    auto br = create_br(temp_dir.path(), std::nullopt, AllowOverbooking::NO);
+    cuda::stream_ref stream{cudaStreamLegacy};
+    std::vector<std::uint8_t> metadata{1};
+    std::vector<std::uint8_t> payload{10, 20, 30};
+    auto data =
+        move_to_disk(create_packed_data(metadata, payload, stream, br.get()), *br).data;
+    br->set_memory_limit(MemoryType::DEVICE, 0);
+    br->set_memory_limit(MemoryType::HOST, 0);
+    EXPECT_THROW(
+        std::ignore = br->ensure_memory_type(std::move(data), ADDRESSABLE_MEMORY_TYPES),
+        reservation_error
+    );
+}
+
+TEST(BufferResource, EnsureMemoryTypeUsesPinnedWhenHostIsFull) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory not supported on this system";
+    }
+    TempDir temp_dir;
+    auto br = BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(),
+        PinnedPoolProperties{},
+        {{MemoryType::HOST, 0}},
+        std::nullopt,
+        std::make_shared<StreamPool>(1),
+        Statistics::disabled(),
+        temp_dir.path()
+    );
+    cuda::stream_ref stream{cudaStreamLegacy};
+    std::vector<std::uint8_t> metadata{1};
+    std::vector<std::uint8_t> payload{10, 20, 30};
+    auto data =
+        move_to_disk(create_packed_data(metadata, payload, stream, br.get()), *br).data;
+    auto ret = br->ensure_memory_type(std::move(data), ADDRESSABLE_MEMORY_TYPES);
+    EXPECT_EQ(ret->mem_type(), MemoryType::PINNED_HOST);
+}
+
+TEST(BufferResource, MoveKeepsTheSourceIfTheAllocationFails) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory not supported on this system";
+    }
+    constexpr std::size_t n_elements = exceeds_capped_pinned_pool / sizeof(int);
+    constexpr std::size_t size = n_elements * sizeof(int);
+    auto br = create_br_with_capped_pinned_pool();
+    auto stream = br->stream_pool()->get_stream();
+    auto packed = generate_packed_data(n_elements, 7, stream, *br);
+    auto& data = packed.data;
+    auto const* const source = data.get();
+
+    // The reservation succeeds, while the allocation should fail. Skip if this platform
+    // rounds the configured pool cap high enough to serve it.
+    auto pinned_res = br->reserve_or_fail(size, MemoryType::PINNED_HOST);
+    try {
+        data = br->move(std::move(data), pinned_res);
+        GTEST_SKIP() << "the capped pinned pool served " << size << " bytes";
+    } catch (cuda::cuda_error const&) {
+    }
+
+    // The caller still owns the unchanged source, and the reservation is untouched.
+    ASSERT_EQ(data.get(), source);
+    EXPECT_EQ(data->mem_type(), MemoryType::DEVICE);
+    EXPECT_EQ(data->size, size);
+    EXPECT_EQ(pinned_res.size(), size);
+
+    // So the move can be retried elsewhere, with the data intact.
+    auto host_res = br->reserve_or_fail(size, MemoryType::HOST);
+    data = br->move(std::move(data), host_res);
+    EXPECT_EQ(data->mem_type(), MemoryType::HOST);
+    data->latest_write_event().host_wait();
+    auto const* bytes = reinterpret_cast<std::uint8_t const*>(data->data());
+    EXPECT_TRUE(std::ranges::equal(*packed.metadata, std::span{bytes, size}));
+}
+
+TEST(BufferResource, MoveKeepsTheSourceIfTheDeviceAllocationFails) {
+    constexpr std::size_t size = 4_KiB;
+    rmm::mr::limiting_resource_adaptor limited_mr{
+        rmm::mr::get_current_device_resource_ref(), 0
+    };
+    auto br = BufferResource::create(limited_mr, PinnedMemoryDisabled);
+    auto stream = br->stream_pool()->get_stream();
+    auto host_res = br->reserve_or_fail(size, MemoryType::HOST);
+    auto data = br->make_buffer(size, stream, host_res);
+    auto const* const source = data.get();
+    auto device_res = br->reserve_or_fail(size, MemoryType::DEVICE);
+
+    EXPECT_THROW(std::ignore = br->move(std::move(data), device_res), rmm::out_of_memory);
+    ASSERT_EQ(data.get(), source);
+    EXPECT_EQ(data->mem_type(), MemoryType::HOST);
+    EXPECT_EQ(device_res.size(), size);
+}
+
+TEST(BufferResource, MoveKeepsTheSourceIfTheDiskAllocationFails) {
+    constexpr std::size_t size = 4_KiB;
+    TempDir temp_dir;
+    auto br = create_br(temp_dir.path());
+    auto stream = br->stream_pool()->get_stream();
+    auto [device_res, _] = br->reserve(MemoryType::DEVICE, size, AllowOverbooking::YES);
+    auto data = br->make_buffer(size, stream, device_res);
+    auto const* const source = data.get();
+    auto disk_res = br->reserve_or_fail(size, MemoryType::DISK);
+
+    // DiskResource creates one unique per-process directory under `temp_dir`. Removing
+    // it makes the destination's mkstemp fail before the source is touched.
+    auto const spill_dir = std::filesystem::directory_iterator{temp_dir.path()}->path();
+    ASSERT_TRUE(std::filesystem::remove(spill_dir));
+    EXPECT_THROW(std::ignore = br->move(std::move(data), disk_res), std::runtime_error);
+    ASSERT_EQ(data.get(), source);
+    EXPECT_EQ(data->mem_type(), MemoryType::DEVICE);
+    EXPECT_EQ(disk_res.size(), size);
+}
+
+TEST(BufferResource, MoveKeepsTheSourceAndReservationIfTheCopyFails) {
+    auto br = create_br();
+    auto stream = br->stream_pool()->get_stream();
+    constexpr std::size_t n_elements = 1024;
+    constexpr std::size_t size = n_elements * sizeof(int);
+    auto packed = generate_packed_data(n_elements, 7, stream, *br);
+    auto& data = packed.data;
+    auto const* const source = data.get();
+
+    // The allocation in HOST succeeds, the copy then fails because the source is
+    // locked (`Buffer::data()` throws).
+    auto host_res = br->reserve_or_fail(size, MemoryType::HOST);
+    auto const host_reserved = reserved_bytes(*br, MemoryType::HOST);
+    std::ignore = data->exclusive_data_access();
+    EXPECT_THROW(std::ignore = br->move(std::move(data), host_res), std::logic_error);
+
+    // The caller still owns the source, and the reservation is unchanged.
+    ASSERT_EQ(data.get(), source);
+    EXPECT_EQ(data->mem_type(), MemoryType::DEVICE);
+    EXPECT_EQ(host_res.size(), size);
+    EXPECT_EQ(reserved_bytes(*br, MemoryType::HOST), host_reserved);
+
+    // So the same reservation can be used to retry.
+    data->unlock();
+    data = br->move(std::move(data), host_res);
+    EXPECT_EQ(data->mem_type(), MemoryType::HOST);
+    EXPECT_EQ(host_res.size(), 0);
+    validate_packed_data(std::move(packed), n_elements, 7, stream, *br);
 }
 
 class BufferResourceReserveOrFailTest : public ::testing::Test {
@@ -909,6 +1287,7 @@ TEST(BufferResource, PinnedMrKeepsBufferResourceAlive) {
     auto br = BufferResource::create(
         rmm::mr::get_current_device_resource_ref(), PinnedPoolProperties{}
     );
+    EXPECT_TRUE(br->is_reservable(MemoryType::PINNED_HOST));
     std::weak_ptr<BufferResource> weak_br = br;
     auto stream = cuda::stream_ref{cudaStreamLegacy};
 
@@ -1026,17 +1405,6 @@ TEST(BufferResourceDisk, MoveThroughDiskReservation) {
     );
 }
 
-TEST(BufferResourceDisk, BufferCopyRejectsDiskToDisk) {
-    TempDir disk_dir;
-    auto br = make_br_with_disk(disk_dir);
-    auto stream = cuda::stream_ref{cudaStreamLegacy};
-    auto disk_a = br->make_buffer(stream, br->reserve_or_fail(64, MemoryType::DISK));
-    auto disk_b = br->make_buffer(stream, br->reserve_or_fail(64, MemoryType::DISK));
-    EXPECT_THROW(
-        buffer_copy(br->statistics(), *disk_a, *disk_b, 64), std::invalid_argument
-    );
-}
-
 TEST(BufferResource, DeviceMrIsAddressableByMemoryRecorder) {
     constexpr std::size_t kAllocBytes = 1_MiB;
 
@@ -1138,6 +1506,68 @@ TEST_P(BufferResourceDiskCopyTest, DiskBufferCopyRoundTripWithOffsets) {
     auto destination = make_buffer(source->size);
     buffer_copy(br_->statistics(), *destination, *disk_buffer, source->size, 0, offset);
     EXPECT_EQ(copy_to_uint8_vector(*destination), expected);
+}
+
+TEST_P(BufferResourceDiskCopyTest, DiskToDiskCopyWithOffsets) {
+    constexpr std::size_t src_offset = 17;
+    constexpr std::size_t dst_offset = 5;
+    constexpr std::size_t size = 1024;
+    auto source = make_buffer(size + src_offset);
+    auto const pattern = fill_pattern(*source, source->size);
+
+    auto disk_a = make_disk_backed_buffer(source->size);
+    buffer_copy(br_->statistics(), *disk_a, *source, source->size);
+    auto disk_b = make_disk_backed_buffer(size + dst_offset);
+    buffer_copy(br_->statistics(), *disk_b, *disk_a, size, dst_offset, src_offset);
+
+    auto destination = make_buffer(size);
+    buffer_copy(br_->statistics(), *destination, *disk_b, size, 0, dst_offset);
+    EXPECT_EQ(
+        copy_to_uint8_vector(*destination),
+        std::vector<std::uint8_t>(
+            pattern.begin() + src_offset, pattern.begin() + src_offset + size
+        )
+    );
+}
+
+TEST_P(BufferResourceDiskCopyTest, DiskToDiskCopyPreservesBytesOutsideRange) {
+    constexpr std::size_t size = 256;
+    constexpr std::size_t dst_offset = 100;
+    auto src_host = make_buffer(size);
+    auto const src_pattern = fill_pattern(*src_host, size);
+    auto dst_host = make_buffer(size * 2);
+    auto const dst_pattern = fill_pattern(*dst_host, size * 2);
+
+    auto disk_a = make_disk_backed_buffer(size);
+    buffer_copy(br_->statistics(), *disk_a, *src_host, size);
+    auto disk_b = make_disk_backed_buffer(size * 2);
+    buffer_copy(br_->statistics(), *disk_b, *dst_host, size * 2);
+
+    buffer_copy(br_->statistics(), *disk_b, *disk_a, size, dst_offset, 0);
+
+    auto readback = make_buffer(size * 2);
+    buffer_copy(br_->statistics(), *readback, *disk_b, size * 2);
+    auto expected = dst_pattern;
+    std::ranges::copy(src_pattern, expected.begin() + dst_offset);
+    EXPECT_EQ(copy_to_uint8_vector(*readback), expected);
+}
+
+TEST_P(BufferResourceDiskCopyTest, DiskToDiskCopyRejectsSourceRangePastFileSize) {
+    constexpr std::size_t size = 128;
+    auto source = make_buffer(size);
+    fill_pattern(*source, size);
+    auto disk_a = make_disk_backed_buffer(size);
+    buffer_copy(br_->statistics(), *disk_a, *source, size);
+    auto disk_b = make_disk_backed_buffer(size);
+
+    EXPECT_THROW(
+        buffer_copy(br_->statistics(), *disk_b, *disk_a, 2, 0, size - 1),
+        std::invalid_argument
+    );
+    EXPECT_THROW(
+        buffer_copy(br_->statistics(), *disk_b, *disk_a, size + 1, 0, 0),
+        std::invalid_argument
+    );
 }
 
 TEST_P(BufferResourceDiskCopyTest, DiskBufferCopyRejectsOutOfBoundsOffsets) {
@@ -1382,4 +1812,71 @@ TEST_F(BufferSpillStatistics, NotRecordedWhenEnabledMidInterval) {
     EXPECT_THROW(
         std::ignore = disabled_stats->get_stat("buffer-spilled-time"), std::out_of_range
     );
+}
+
+TEST(BufferResource, TryReserve) {
+    auto br = BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(),
+        PinnedMemoryDisabled,
+        {{MemoryType::DEVICE, 10_KiB}, {MemoryType::HOST, 10_KiB}}
+    );
+
+    // Falls back to the next memory type with room.
+    auto dev = br->try_reserve(8_KiB, MemoryType::DEVICE);
+    ASSERT_TRUE(dev.has_value());
+    EXPECT_EQ(dev->mem_type(), MemoryType::DEVICE);
+    auto host = br->try_reserve(8_KiB, std::array{MemoryType::DEVICE, MemoryType::HOST});
+    ASSERT_TRUE(host.has_value());
+    EXPECT_EQ(host->mem_type(), MemoryType::HOST);
+
+    // Returns nothing, instead of throwing, when no memory type has room.
+    EXPECT_FALSE(br->try_reserve(8_KiB, std::array{MemoryType::DEVICE, MemoryType::HOST})
+                     .has_value());
+    EXPECT_THROW(
+        std::ignore =
+            br->reserve_or_fail(8_KiB, std::array{MemoryType::DEVICE, MemoryType::HOST}),
+        std::runtime_error
+    );
+
+    // Memory types without a backing resource are skipped.
+    EXPECT_FALSE(br->try_reserve(1_KiB, MemoryType::PINNED_HOST).has_value());
+    EXPECT_FALSE(br->try_reserve(1_KiB, MemoryType::DISK).has_value());
+}
+
+TEST(BufferResource, ReservationPolicyDefaults) {
+    auto const defaults =
+        BufferResource::create(rmm::mr::get_current_device_resource_ref());
+    EXPECT_DOUBLE_EQ(defaults->memory_reserve_timeout().count(), 0.1);
+    EXPECT_EQ(defaults->allow_overbooking_by_default(), AllowOverbooking::YES);
+
+    auto const from_empty_options = BufferResource::from_options(
+        rmm::mr::get_current_device_resource_ref(), config::Options{}
+    );
+    EXPECT_DOUBLE_EQ(from_empty_options->memory_reserve_timeout().count(), 0.1);
+    EXPECT_EQ(from_empty_options->allow_overbooking_by_default(), AllowOverbooking::YES);
+}
+
+TEST(BufferResource, ReservationPolicyFromOptions) {
+    auto const br = BufferResource::from_options(
+        rmm::mr::get_current_device_resource_ref(),
+        config::Options{std::unordered_map<std::string, std::string>{
+            {"memory_reserve_timeout", "250ms"}, {"allow_overbooking_by_default", "false"}
+        }}
+    );
+    EXPECT_DOUBLE_EQ(br->memory_reserve_timeout().count(), 0.25);
+    EXPECT_EQ(br->allow_overbooking_by_default(), AllowOverbooking::NO);
+
+    auto const created = BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(),
+        PinnedMemoryDisabled,
+        {},
+        std::nullopt,
+        std::make_shared<StreamPool>(1),
+        Statistics::disabled(),
+        std::nullopt,
+        std::chrono::seconds{2},
+        AllowOverbooking::NO
+    );
+    EXPECT_DOUBLE_EQ(created->memory_reserve_timeout().count(), 2.0);
+    EXPECT_EQ(created->allow_overbooking_by_default(), AllowOverbooking::NO);
 }

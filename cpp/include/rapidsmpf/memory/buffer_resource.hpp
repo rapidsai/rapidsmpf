@@ -14,8 +14,10 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <cuda/memory_resource>
 #include <cuda/stream>
@@ -27,7 +29,9 @@
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/host_memory_resource.hpp>
 #include <rapidsmpf/memory/memory_reservation.hpp>
+#include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/memory/pinned_memory_resource.hpp>
+#include <rapidsmpf/memory/reservation_events.hpp>
 #include <rapidsmpf/memory/resource_types.hpp>
 #include <rapidsmpf/memory/spill_manager.hpp>
 #include <rapidsmpf/rmm_resource_adaptor.hpp>
@@ -171,6 +175,14 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * @param spill_directory Directory for disk files. When set, a
      * `DiskResource` is created with an exclusively owned subdirectory under this
      * path. `std::nullopt` disables disk I/O.
+     * @param memory_reserve_timeout Progress timeout for memory reservation requests.
+     * See `memory_reserve_timeout_from_options()`.
+     * @param allow_overbooking_by_default Overbooking policy for reservation requests
+     * that don't specify one. See `allow_overbooking_by_default_from_options()`.
+     * @param max_reservation_events Maximum number of reservation event records
+     * retained between drains while recording. Further events are dropped and counted
+     * in `ReservationEventBatch::dropped_event_count`. See
+     * `max_reservation_events_from_options()`.
      * @return A newly constructed `BufferResource` owned by `std::shared_ptr`.
      * @throws std::runtime_error if `pinned_pool_properties` has a value but pinned
      * host memory is not supported on this system.
@@ -182,7 +194,10 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
         std::optional<Duration> periodic_spill_check = std::chrono::milliseconds{1},
         std::shared_ptr<StreamPool> stream_pool = std::make_shared<StreamPool>(16),
         std::shared_ptr<Statistics> statistics = Statistics::disabled(),
-        std::optional<std::filesystem::path> spill_directory = std::nullopt
+        std::optional<std::filesystem::path> spill_directory = std::nullopt,
+        Duration memory_reserve_timeout = std::chrono::milliseconds{100},
+        AllowOverbooking allow_overbooking_by_default = AllowOverbooking::YES,
+        std::size_t max_reservation_events = 1000000
     );
 
     /**
@@ -293,9 +308,23 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * @note Lifetime semantics are identical to `device_mr()`. See its
      * `@par CCCL lifetime semantics` section for details. In brief, the returned
      * `resource_ref` is non-owning. Promote it to a `cuda::mr::any_host_resource` to
-     * extend the `BufferResource` lifetime.
+     * extend the `BufferResource` lifetime. To obtain an owning `HostMemoryResource`
+     * handle, use `cuda::mr::resource_cast<rapidsmpf::HostMemoryResource>` on the
+     * returned ref and copy the result.
      */
     [[nodiscard]] cuda::mr::host_resource_ref host_mr() noexcept;
+
+    /**
+     * @brief Access the concrete host memory resource.
+     *
+     * `BufferResource` tracks host allocations through its internal
+     * `HostMemoryResource`. This exposes it directly, e.g. to query allocation
+     * statistics via `current_allocated()`.
+     *
+     * @return Reference to the internal `HostMemoryResource`. The reference is valid
+     * for as long as this `BufferResource` is alive.
+     */
+    [[nodiscard]] HostMemoryResource& host_mr_adaptor() noexcept;
 
     /**
      * @brief Get the RMM pinned host memory resource.
@@ -320,6 +349,18 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     [[nodiscard]] std::optional<PinnedMemoryResource> try_pinned_mr() const;
 
     /**
+     * @brief Whether this buffer resource can reserve memory of a given type.
+     *
+     * `MemoryType::DEVICE` and `MemoryType::HOST` are always reservable,
+     * `MemoryType::PINNED_HOST` only when a pinned memory resource is available, and
+     * `MemoryType::DISK` only when a disk resource is available. Fixed at construction.
+     *
+     * @param mem_type The memory type to query.
+     * @return True if @p mem_type has a backing resource.
+     */
+    [[nodiscard]] bool is_reservable(MemoryType mem_type) const noexcept;
+
+    /**
      * @brief Returns the currently available memory for a given memory type, in bytes.
      *
      * Computed as `limit - allocated`, where `allocated` is reported by the
@@ -331,6 +372,14 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * @return The available memory in bytes.
      */
     [[nodiscard]] std::int64_t memory_available(MemoryType mem_type) const noexcept;
+
+    /**
+     * @brief Return the configured limit for a memory type.
+     *
+     * @param mem_type The memory type to query.
+     * @return The exact signed configured byte limit.
+     */
+    [[nodiscard]] std::int64_t memory_limit(MemoryType mem_type) const noexcept;
 
     /**
      * @brief Updates the memory limit for a given memory type at runtime.
@@ -349,6 +398,40 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     void set_memory_limit(MemoryType mem_type, std::int64_t limit) noexcept;
 
     /**
+     * @brief Start a new reservation event recording session.
+     *
+     * Recording is disabled by default.
+     * While enabled, recording serializes event appends with a per-resource mutex.
+     * Events are retained until they are drained or recording is stopped, but at most
+     * `max_reservation_events()` are retained at a time. Once that many are held,
+     * further events are dropped and counted in
+     * `ReservationEventBatch::dropped_event_count` until the next drain frees space.
+     *
+     * @throws std::logic_error if recording is already active.
+     */
+    void start_reservation_event_recording();
+
+    /**
+     * @brief Atomically detach and return the events recorded so far.
+     *
+     * Recording remains active. Returns an empty batch if recording is disabled
+     * or no events have occurred since the previous drain.
+     *
+     * @returns The events recorded since the previous drain.
+     */
+    [[nodiscard]] ReservationEventBatch drain_reservation_events();
+
+    /**
+     * @brief Disable recording and atomically return the final event batch.
+     *
+     * Once this method returns, no producer can append to the stopped session.
+     * Calling it while recording is disabled returns an empty batch.
+     *
+     * @returns The final events recorded by the stopped session.
+     */
+    [[nodiscard]] ReservationEventBatch stop_reservation_event_recording();
+
+    /**
      * @brief Returns the memory available to a new reservation, in bytes.
      *
      * A snapshot of `memory_available(mem_type)` minus the outstanding reservations
@@ -360,6 +443,18 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     [[nodiscard]] std::int64_t memory_available_for_reservation(
         MemoryType mem_type
     ) const;
+
+    /**
+     * @brief Returns the memory available to a new reservation for every memory type,
+     * in bytes.
+     *
+     * Like `memory_available_for_reservation(MemoryType)`, but the outstanding
+     * reservations of all memory types are read under a single lock, so the values are
+     * consistent with each other. Memory types that are not reservable report zero.
+     *
+     * @return The memory available for reservation of every memory type.
+     */
+    [[nodiscard]] PerMemoryType<std::int64_t> memory_available_for_reservation() const;
 
     /**
      * @brief Reserve an amount of the specified memory type.
@@ -376,6 +471,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * @param mem_type The target memory type.
      * @param size The number of bytes to reserve.
      * @param allow_overbooking Whether overbooking is allowed.
+     * @param reservation_context Opaque telemetry attribution token.
      * @return A pair containing the reservation and the amount of overbooking. On success
      * the size of the reservation always equals `size` and on failure the size always
      * equals zero (a zero-sized reservation never fails).
@@ -386,7 +482,10 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * no disk resource is available.
      */
     std::pair<MemoryReservation, std::size_t> reserve(
-        MemoryType mem_type, std::size_t size, AllowOverbooking allow_overbooking
+        MemoryType mem_type,
+        std::size_t size,
+        AllowOverbooking allow_overbooking,
+        ReservationContext reservation_context = {}
     );
 
     /**
@@ -401,14 +500,64 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * @param allow_overbooking Whether to allow overbooking. If false, ensures enough
      * memory is freed to satisfy the reservation; otherwise, allows overbooking even
      * if spilling was insufficient.
+     * @param reservation_context Opaque telemetry attribution token.
      * @return The memory reservation.
      *
      * @throws rapidsmpf::reservation_error if allow_overbooking is false and the buffer
      * resource cannot reserve and spill enough device memory.
      */
     MemoryReservation reserve_device_memory_and_spill(
-        std::size_t size, AllowOverbooking allow_overbooking
+        std::size_t size,
+        AllowOverbooking allow_overbooking,
+        ReservationContext reservation_context = {}
     );
+
+    /**
+     * @brief Try to make a memory reservation based on the given order of memory types.
+     *
+     * The function attempts to reserve memory by iterating over @p mem_types in the given
+     * order of preference. For each memory type, it requests a reservation without
+     * overbooking. Memory types without a backing resource are skipped.
+     *
+     * @param size The size of the buffer to allocate.
+     * @param mem_types Range of memory types to try to reserve memory from.
+     * @param reservation_context Opaque telemetry attribution token.
+     * @return A memory reservation, or `std::nullopt` if no memory type can satisfy the
+     * request.
+     */
+    template <std::ranges::input_range Range>
+        requires std::convertible_to<std::ranges::range_value_t<Range>, MemoryType>
+    [[nodiscard]] std::optional<MemoryReservation> try_reserve(
+        std::size_t size, Range mem_types, ReservationContext reservation_context = {}
+    ) {
+        // try to reserve memory from the given order
+        for (auto const& mem_type : mem_types) {
+            if (!is_reservable(mem_type)) {
+                continue;
+            }
+            auto [res, _] =
+                reserve(mem_type, size, AllowOverbooking::NO, reservation_context);
+            if (res.size() == size) {
+                return std::move(res);
+            }
+        }
+        return std::nullopt;
+    }
+
+    /**
+     * @brief Try to make a memory reservation.
+     *
+     * @param size The size of the buffer to allocate.
+     * @param mem_type The memory type to try to reserve memory from.
+     * @param reservation_context Opaque telemetry attribution token.
+     * @return A memory reservation, or `std::nullopt` if the request cannot be
+     * satisfied.
+     */
+    [[nodiscard]] std::optional<MemoryReservation> try_reserve(
+        std::size_t size, MemoryType mem_type, ReservationContext reservation_context = {}
+    ) {
+        return try_reserve(size, std::ranges::single_view{mem_type}, reservation_context);
+    }
 
     /**
      * @brief Make a memory reservation or fail based on the given order of memory types.
@@ -419,27 +568,18 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      *
      * @param size The size of the buffer to allocate.
      * @param mem_types Range of memory types to try to reserve memory from.
+     * @param reservation_context Opaque telemetry attribution token.
      * @return A memory reservation.
      *
      * @throws std::runtime_error if no memory reservation was made.
      */
     template <std::ranges::input_range Range>
         requires std::convertible_to<std::ranges::range_value_t<Range>, MemoryType>
-    [[nodiscard]] MemoryReservation reserve_or_fail(std::size_t size, Range mem_types) {
-        // try to reserve memory from the given order
-        for (auto const& mem_type : mem_types) {
-            if (mem_type == MemoryType::DISK && disk_resource_ == nullptr) {
-                continue;
-            }
-            if (mem_type == MemoryType::PINNED_HOST && !pinned_mr_.has_value()) {
-                // Pinned host memory is only available if the memory resource is
-                // available.
-                continue;
-            }
-            auto [res, _] = reserve(mem_type, size, AllowOverbooking::NO);
-            if (res.size() == size) {
-                return std::move(res);
-            }
+    [[nodiscard]] MemoryReservation reserve_or_fail(
+        std::size_t size, Range mem_types, ReservationContext reservation_context = {}
+    ) {
+        if (auto res = try_reserve(size, std::move(mem_types), reservation_context)) {
+            return std::move(*res);
         }
         RAPIDSMPF_FAIL("failed to reserve memory", std::runtime_error);
     }
@@ -449,14 +589,17 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      *
      * @param size The size of the buffer to allocate.
      * @param mem_type The memory type to try to reserve memory from.
+     * @param reservation_context Opaque telemetry attribution token.
      * @return A memory reservation.
      *
      * @throws std::runtime_error if no memory reservation was made.
      */
     [[nodiscard]] MemoryReservation reserve_or_fail(
-        std::size_t size, MemoryType mem_type
+        std::size_t size, MemoryType mem_type, ReservationContext reservation_context = {}
     ) {
-        return reserve_or_fail(size, std::ranges::single_view{mem_type});
+        return reserve_or_fail(
+            size, std::ranges::single_view{mem_type}, reservation_context
+        );
     }
 
     /**
@@ -476,13 +619,19 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     /**
      * @brief Allocate a buffer of the specified memory type by the reservation.
      *
+     * The returned Buffer is stream-ordered on @p stream, for host memory types too:
+     * its latest write is recorded on @p stream, so a new host buffer may need its
+     * stream synchronized before host access (`exclusive_data_access()` throws until
+     * `is_latest_write_done()` is `true`).
+     *
      * @param size The size of the buffer in bytes.
-     * @param stream CUDA stream to use for device allocations.
+     * @param stream CUDA stream the new Buffer is allocated and stream-ordered on.
      * @param reservation The reservation to use for memory allocations.
      * @return A unique pointer to the allocated Buffer.
      *
      * @throws std::invalid_argument if the memory type does not match the reservation.
      * @throws rapidsmpf::reservation_error if `size` exceeds the size of the reservation.
+     * @throws std::invalid_argument if @p stream is `cuda::invalid_stream`.
      */
     std::unique_ptr<Buffer> make_buffer(
         std::size_t size, cuda::stream_ref stream, MemoryReservation& reservation
@@ -494,9 +643,16 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * This overload allocates a buffer that matches the full size and memory type
      * of the provided reservation. The reservation is consumed by the call.
      *
-     * @param stream CUDA stream to use for device allocations.
+     * The returned Buffer is stream-ordered on @p stream, for host memory types too:
+     * its latest write is recorded on @p stream, so a new host buffer may need its
+     * stream synchronized before host access (`exclusive_data_access()` throws until
+     * `is_latest_write_done()` is `true`).
+     *
+     * @param stream CUDA stream the new Buffer is allocated and stream-ordered on.
      * @param reservation The memory reservation to consume for the allocation.
      * @return A unique pointer to the allocated Buffer.
+     *
+     * @throws std::invalid_argument if @p stream is `cuda::invalid_stream`.
      */
     std::unique_ptr<Buffer> make_buffer(
         cuda::stream_ref stream, MemoryReservation&& reservation
@@ -512,9 +668,10 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * the Buffer is created with `MemoryType::PINNED_HOST`; otherwise it is
      * created with `MemoryType::DEVICE`.
      *
-     * If @p stream differs from the device buffer's current stream:
-     *   - @p stream is synchronized with the device buffer's current stream, and
-     *   - the device buffer's current stream is updated to @p stream.
+     * @p stream is ordered after any work pending on the device buffer's current
+     * stream, and the device buffer's stream is updated to @p stream. If @p data is
+     * empty (e.g. a default-constructed `rmm::device_buffer`, which has no stream), it
+     * owns no memory, so no synchronization is performed.
      *
      * @param data Unique pointer to the device or pinned host buffer.
      * @param stream CUDA stream associated with the new Buffer. Use or synchronize with
@@ -524,7 +681,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * @return Unique pointer to the resulting Buffer.
      *
      * @throws std::invalid_argument If @p spill_token is set and @p data is not
-     * host-accessible.
+     * host-accessible, or if @p stream is `cuda::invalid_stream`.
      */
     std::unique_ptr<Buffer> move(
         std::unique_ptr<rmm::device_buffer> data,
@@ -538,15 +695,48 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * If the Buffer already resides in the target memory type, a cheap move is performed.
      * Otherwise, the Buffer is copied to the target memory using its own CUDA stream.
      *
-     * @param buffer Buffer to move.
-     * @param reservation Memory reservation used if a copy is required.
+     * @param buffer Buffer to move. Only consumed on success: if the move throws, e.g.
+     * because the allocation in the target memory type or the copy fails, @p buffer and
+     * @p reservation are left unchanged, so the caller still owns the data and can retry
+     * with the same reservation. This guarantee requires passing a caller-owned
+     * `unique_ptr`; a temporary still compiles, but is destroyed when the call throws.
+     * @param reservation Memory reservation used if a copy is required. Consumed only
+     * once the copy has been issued successfully.
      * @return Unique pointer to the resulting Buffer.
      *
      * @throws rapidsmpf::reservation_error If the allocation size exceeds the
      * reservation.
      */
     std::unique_ptr<Buffer> move(
-        std::unique_ptr<Buffer> buffer, MemoryReservation& reservation
+        std::unique_ptr<Buffer>&& buffer, MemoryReservation& reservation
+    );
+
+    /**
+     * @brief Move a buffer into one of @p accepted, unless it is already in one of them.
+     *
+     * The memory types are tried in reverse order of @p accepted without overbooking.
+     * If none of them fits, the last memory type is overbooked if
+     * `allow_overbooking_by_default()` allows it. The move may block the calling
+     * thread.
+     *
+     * @param buffer The buffer. Must not be `nullptr`. Only consumed on success, so a
+     * caller-owned `unique_ptr` is unchanged if the move throws. A temporary still
+     * compiles, but is destroyed when the call throws.
+     * @param accepted The accepted memory types in decreasing order of preference.
+     * Must not be empty.
+     * @param reservation_context Opaque telemetry attribution token for the
+     * reservation made if the buffer has to be moved.
+     * @return @p buffer, unchanged if it is already in one of @p accepted, otherwise
+     * moved into one of them.
+     *
+     * @throws std::invalid_argument If @p buffer is `nullptr` or @p accepted is empty.
+     * @throws rapidsmpf::reservation_error If @p buffer must be moved, none of
+     * @p accepted fits, and overbooking is not allowed.
+     */
+    [[nodiscard]] std::unique_ptr<Buffer> ensure_memory_type(
+        std::unique_ptr<Buffer>&& buffer,
+        std::span<MemoryType const> accepted,
+        ReservationContext reservation_context = {}
     );
 
     /**
@@ -619,7 +809,64 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
         return disk_resource_;
     }
 
+    /**
+     * @brief Progress timeout for memory reservation requests.
+     *
+     * The longest time a component waiting for memory may go without any of its
+     * pending reservations being satisfied before it forces progress. See the
+     * `memory_reserve_timeout` option.
+     *
+     * @return The timeout.
+     */
+    [[nodiscard]] Duration memory_reserve_timeout() const noexcept {
+        return memory_reserve_timeout_;
+    }
+
+    /**
+     * @brief Overbooking policy for reservation requests that don't specify one.
+     *
+     * Decides whether forcing progress after `memory_reserve_timeout()` may overbook
+     * memory. See the `allow_overbooking_by_default` option.
+     *
+     * @return The overbooking policy.
+     */
+    [[nodiscard]] AllowOverbooking allow_overbooking_by_default() const noexcept {
+        return allow_overbooking_by_default_;
+    }
+
+    /**
+     * @brief Maximum number of reservation event records retained between drains.
+     *
+     * See the `max_reservation_events` option.
+     *
+     * @return The maximum number of retained events.
+     */
+    [[nodiscard]] std::size_t max_reservation_events() const noexcept {
+        return max_reservation_events_;
+    }
+
   private:
+    /**
+     * @brief Allocate a buffer of @p mem_type without consuming any reservation.
+     *
+     * Records the allocation statistics. The caller is responsible for the
+     * reservation, see `make_buffer()` and `move()`.
+     *
+     * @param size The size of the buffer in bytes.
+     * @param stream CUDA stream the new Buffer is allocated and stream-ordered on.
+     * @param mem_type The memory type to allocate.
+     * @return The new buffer.
+     */
+    std::unique_ptr<Buffer> allocate(
+        std::size_t size, cuda::stream_ref stream, MemoryType mem_type
+    );
+
+    std::uint64_t record_reservation_event(
+        ReservationContext reservation_context,
+        MemoryType memory_type,
+        std::int64_t byte_delta,
+        std::uint64_t expected_session = 0
+    ) noexcept;
     /** @brief Private constructor, use `create()` or `from_options()`. */
     BufferResource(
         cuda::mr::any_device_resource device_mr,
@@ -628,7 +875,10 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
         std::optional<Duration> periodic_spill_check,
         std::shared_ptr<StreamPool> stream_pool,
         std::shared_ptr<Statistics> statistics,
-        std::shared_ptr<DiskResource> disk_resource
+        std::shared_ptr<DiskResource> disk_resource,
+        Duration memory_reserve_timeout,
+        AllowOverbooking allow_overbooking_by_default,
+        std::size_t max_reservation_events
     );
 
     mutable std::mutex mutex_;
@@ -638,10 +888,18 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     std::shared_ptr<DiskResource> disk_resource_;
     std::array<std::atomic<std::int64_t>, MEMORY_TYPES.size()> memory_limits_;
     // Zero initialized reserved counters.
-    std::array<std::size_t, MEMORY_TYPES.size()> memory_reserved_ = {};
+    PerMemoryType<std::size_t> memory_reserved_{};
     std::shared_ptr<StreamPool> stream_pool_;
     SpillManager spill_manager_;
     std::shared_ptr<Statistics> statistics_;
+    Duration memory_reserve_timeout_;
+    AllowOverbooking allow_overbooking_by_default_;
+    std::size_t max_reservation_events_;
+
+    std::optional<detail::RecordingSession> recording_;
+    std::mutex recording_mutex_;
+    std::atomic<bool> recording_enabled_{false};
+    std::uint64_t next_recording_session_id_{1};
 };
 
 static_assert(StatisticsProvider<BufferResource>);
@@ -690,6 +948,32 @@ std::optional<Duration> periodic_spill_check_from_options(config::Options option
  * not take an explicit CUDA stream.
  */
 std::shared_ptr<StreamPool> stream_pool_from_options(config::Options options);
+
+/**
+ * @brief Get the `memory_reserve_timeout` parameter from configuration options.
+ *
+ * @param options Configuration options.
+ * @return The progress timeout for memory reservation requests.
+ */
+Duration memory_reserve_timeout_from_options(config::Options options);
+
+/**
+ * @brief Get the `allow_overbooking_by_default` parameter from configuration options.
+ *
+ * @param options Configuration options.
+ * @return The overbooking policy for reservation requests that don't specify one.
+ */
+AllowOverbooking allow_overbooking_by_default_from_options(config::Options options);
+
+/**
+ * @brief Get the `max_reservation_events` parameter from configuration options.
+ *
+ * @param options Configuration options.
+ * @return The maximum number of reservation event records retained between drains.
+ *
+ * @throws std::invalid_argument If the value is negative or cannot be parsed.
+ */
+std::size_t max_reservation_events_from_options(config::Options options);
 
 
 }  // namespace rapidsmpf

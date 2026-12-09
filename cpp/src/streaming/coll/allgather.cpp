@@ -12,21 +12,30 @@
 namespace rapidsmpf::streaming {
 
 AllGather::AllGather(
-    std::shared_ptr<Context> ctx, std::shared_ptr<Communicator> comm, OpID op_id
+    std::shared_ptr<Context> ctx,
+    std::shared_ptr<Communicator> comm,
+    OpID op_id,
+    ReservationContext reservation_context
 )
     : ctx_{std::move(ctx)},
-      gatherer_{coll::AllGather(std::move(comm), op_id, ctx_->br().get(), [this]() {
-          // Schedule waiters to resume on the executor.
-          // This doesn't resume the frame immediately so we don't have to track
-          // completion of this callback with a task_group.
-          event_.set(ctx_->executor()->get());
-      })} {}
+      gatherer_{coll::AllGather(
+          std::move(comm),
+          op_id,
+          ctx_->br().get(),
+          [this]() {
+              // Schedule waiters to resume on the executor.
+              // This doesn't resume the frame immediately so we don't have to track
+              // completion of this callback with a task_group.
+              event_.set(ctx_->executor()->get());
+          },
+          reservation_context
+      )} {}
 
 AllGather::~AllGather() noexcept {
     RAPIDSMPF_EXPECTS_FATAL(
         event_.is_set(),
-        "~AllGather: not all notification tasks complete, did you forget to await "
-        "this->extract_all() or to this->insert_finished()?"
+        "~AllGather: allgather not complete. Call insert_finished() and await wait() "
+        "or extract_all() before destruction, or await aclose() in Python."
     );
 }
 
@@ -46,6 +55,13 @@ void AllGather::insert_finished() {
     gatherer_.insert_finished();
 }
 
+coro::task<void> AllGather::wait() {
+    co_await event_;
+    // The event is also set when the allgather fails; the underlying `wait()` then
+    // returns immediately, rethrowing the error.
+    gatherer_.wait();
+}
+
 coro::task<std::vector<PackedData>> AllGather::extract_all(AllGather::Ordered ordered) {
     // Wait until we're notified that everything is done.
     co_await event_;
@@ -60,11 +76,12 @@ Actor allgather(
     std::shared_ptr<Channel> ch_in,
     std::shared_ptr<Channel> ch_out,
     OpID op_id,
-    AllGather::Ordered ordered
+    AllGather::Ordered ordered,
+    ReservationContext reservation_context
 ) {
     ShutdownAtExit c{ch_in, ch_out};
     co_await ctx->executor()->schedule();
-    auto gatherer = AllGather(ctx, std::move(comm), op_id);
+    auto gatherer = AllGather(ctx, std::move(comm), op_id, reservation_context);
     while (true) {
         auto msg = co_await ch_in->receive();
         if (msg.empty()) {

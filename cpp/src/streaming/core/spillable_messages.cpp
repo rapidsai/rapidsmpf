@@ -3,14 +3,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <ranges>
+
 #include <rapidsmpf/streaming/core/spillable_messages.hpp>
 
 namespace rapidsmpf::streaming {
 
 SpillableMessages::MessageId SpillableMessages::insert(Message&& message) {
+    return insert(std::move(message), default_reservation_context_);
+}
+
+SpillableMessages::MessageId SpillableMessages::insert(
+    Message&& message, ReservationContext reservation_context
+) {
     std::lock_guard<std::mutex> lock(global_mutex_);
     content_descriptions_.insert({counter_, message.content_description()});
-    items_.insert({counter_, std::make_shared<Item>(std::move(message))});
+    items_.insert(
+        {counter_, std::make_shared<Item>(std::move(message), reservation_context)}
+    );
     return counter_++;
 }
 
@@ -22,7 +32,26 @@ Message SpillableMessages::extract(MessageId mid) {
 
     // If the item is being spilled, we block here until the spilling is done.
     std::unique_lock item_lock(item->mutex);
+    if (item->spill_error) {
+        std::rethrow_exception(item->spill_error);
+    }
     return std::exchange(item->message, std::nullopt).value();
+}
+
+void SpillableMessages::discard(MessageId mid) noexcept {
+    std::unique_lock global_lock(global_mutex_);
+    auto node = items_.extract(mid);
+    content_descriptions_.erase(mid);
+    global_lock.unlock();
+
+    if (node) {
+        auto& item = node.mapped();
+        std::unique_lock item_lock(item->mutex);
+        // A spill or copy may already hold this item. Taking the payload out leaves
+        // them an empty message, and it is destroyed below, after the locks are released.
+        auto doomed = std::exchange(item->message, std::nullopt);
+        item_lock.unlock();
+    }
 }
 
 Message SpillableMessages::copy(MessageId mid, MemoryReservation& reservation) {
@@ -45,10 +74,15 @@ Message SpillableMessages::copy(MessageId mid, MemoryReservation& reservation) {
         "message not found " + std::to_string(mid),
         std::out_of_range
     );
+    if (item->spill_error) {
+        std::rethrow_exception(item->spill_error);
+    }
     return item->message->copy(reservation);
 }
 
-std::size_t SpillableMessages::spill(MessageId mid, BufferResource* br) const {
+std::size_t SpillableMessages::spill(
+    MessageId mid, BufferResource* br, MemoryType mem_type
+) const {
     // Find item, if it exist.
     std::unique_lock global_lock(global_mutex_);
     auto item_it = items_.find(mid);
@@ -64,21 +98,44 @@ std::size_t SpillableMessages::spill(MessageId mid, BufferResource* br) const {
     if (!item_lock.owns_lock()) {
         return 0;
     }
-    if (!item->message.has_value()) {
+    if (!item->message.has_value() || item->spill_error) {
         return 0;
     }
 
     // Ensure the item still contains something to spill.
     auto& msg = item->message.value();
     auto const old_cd = msg.content_description();
-    if (!old_cd.spillable() || old_cd.content_size(MemoryType::DEVICE) == 0) {
+    if (!old_cd.spillable() || old_cd.content_size(mem_type) == 0) {
         return 0;
     }
 
     // Spill item in-place.
-    auto res = br->reserve_or_fail(msg.copy_cost(), SPILL_TARGET_MEMORY_TYPES);
-    item->message = msg.move(res);
-    auto const new_cd = item->message.value().content_description();
+    auto res = br->try_reserve(
+        msg.copy_cost(), preference_lt(mem_type, MEMORY_TYPES), item->reservation_context
+    );
+    if (!res) {
+        return 0;  // No target has room, leave the message where it is.
+    }
+    ContentDescription new_cd;
+    try {
+        item->message = msg.move(*res);
+        new_cd = item->message.value().content_description();
+    } catch (...) {
+        if (!msg.empty()) {
+            throw;  // Failed before the move started, the message is intact.
+        }
+        // `Message::move()` has reset the message, so its payload is lost. Record the
+        // error for `extract()` and `copy()`, and describe the message as empty so that
+        // it is not picked for spilling again.
+        item->spill_error = std::current_exception();
+        item_lock.unlock();
+        std::scoped_lock lock(global_lock);
+        if (auto it = content_descriptions_.find(mid); it != content_descriptions_.end())
+        {
+            it->second = ContentDescription{};
+        }
+        throw;
+    }
     item_lock.unlock();
 
     // Update the content descriptions only if `mid` still exists.
@@ -89,7 +146,32 @@ std::size_t SpillableMessages::spill(MessageId mid, BufferResource* br) const {
     if (auto it = content_descriptions_.find(mid); it != content_descriptions_.end()) {
         it->second = new_cd;
     }
-    return old_cd.content_size(MemoryType::DEVICE);
+    return old_cd.content_size(mem_type);
+}
+
+std::size_t SpillableMessages::try_spill(
+    BufferResource* br, std::size_t amount, MemoryType mem_type
+) const {
+    // Recall that std::map is sorted by key, so iteration follows the order in which
+    // messages were inserted.
+    std::map<MessageId, ContentDescription> cds = get_content_descriptions();
+
+    // Spill messages from `range` until the target amount is reached.
+    auto spill_range = [&](auto&& range) {
+        std::size_t total_spilled = 0;
+        for (auto const& [id, cd] : range) {
+            if (total_spilled >= amount) {
+                break;
+            }
+            if (cd.spillable() && cd.content_size(mem_type) > 0) {
+                total_spilled += spill(id, br, mem_type);
+            }
+        }
+        return total_spilled;
+    };
+    return spill_order_ == SpillOrder::EARLIEST_FIRST
+               ? spill_range(cds)
+               : spill_range(cds | std::views::reverse);
 }
 
 std::map<SpillableMessages::MessageId, ContentDescription>

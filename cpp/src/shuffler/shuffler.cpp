@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <ranges>
@@ -17,6 +18,8 @@
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
+#include <rapidsmpf/detail/progress_error.hpp>
+#include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
@@ -133,7 +136,11 @@ class Shuffler::Progress {
 
             for (auto&& message : completed_messages) {
                 auto chunk = detail::Chunk::deserialize(
-                    message->metadata(), shuffler_.br_, false, message->release_data()
+                    message->metadata(),
+                    shuffler_.br_,
+                    false,
+                    message->release_data(),
+                    shuffler_.reservation_context_
                 );
 
                 RAPIDSMPF_EXPECTS(
@@ -151,31 +158,33 @@ class Shuffler::Progress {
             }
         }
 
+        // `insert_finished()` runs concurrently with this function, so read
+        // `locally_finished_` once. All control chunks from `insert_finished()` are
+        // inserted, into `to_send_` or `received_`, before the flag is set.
+        bool const locally_finished =
+            shuffler_.locally_finished_.load(std::memory_order_acquire);
+
         // Signal the MPE that no more messages will be sent once all application
         // messages have been flushed from to_send_ into the MPE.
-        if (!mpe_finish_called_
-            && shuffler_.locally_finished_.load(std::memory_order_acquire)
-            && shuffler_.to_send_.empty())
-        {
+        if (locally_finished && shuffler_.to_send_.empty()) {
             shuffler_.mpe_->finish();
-            mpe_finish_called_ = true;
         }
 
-        // There are no messages to be posted, or waiting to be completed.
-        bool const containers_empty =
-            shuffler_.mpe_->is_idle() && shuffler_.to_send_.empty();
+        // The MPE is finished and idle, and nothing is left to send.
+        bool const exchange_drained = shuffler_.mpe_->is_finished()
+                                      && shuffler_.mpe_->is_idle()
+                                      && shuffler_.to_send_.empty();
         // We've inserted a finish message and we've received everything we expect.
         bool const is_finished =
-            shuffler_.locally_finished_.load(std::memory_order_acquire)
-            && shuffler_.finish_counter_.all_finished();
-        // Finished and shuffler is no longer active.
-        bool const is_done = !shuffler_.active_.load(std::memory_order_acquire)
-                             && is_finished && containers_empty;
-        // Signal can_extract_ when all chunks have been received and all internal
-        // containers are drained. If we own no partitions we "can-extract" immediately,
-        // but we only wake a waiter once we've drained internal containers so that we can
-        // reuse the op_id for a subsequent shuffle.
-        if (!shuffler_.can_extract_ && is_finished && containers_empty) {
+            locally_finished && shuffler_.finish_counter_.all_finished();
+        // The shuffle is complete on this rank and no further message for this op_id
+        // can arrive.
+        bool const is_done = is_finished && exchange_drained;
+        // Signal can_extract_ when all chunks have been received and the exchange is
+        // drained. If we own no partitions we "can-extract" immediately, but we only
+        // wake a waiter once the exchange is drained so that we can reuse the op_id for
+        // a subsequent shuffle.
+        if (!shuffler_.can_extract_ && is_done) {
             {
                 std::lock_guard lock(shuffler_.mutex_);
                 shuffler_.can_extract_ = true;
@@ -191,7 +200,6 @@ class Shuffler::Progress {
 
   private:
     Shuffler& shuffler_;
-    bool mpe_finish_called_{false};
 
 #if RAPIDSMPF_VERBOSE_INFO
     std::int64_t p_iters = 0;  ///< Number of progress iterations (for NVTX)
@@ -219,28 +227,31 @@ Shuffler::Shuffler(
     BufferResource* br,
     FinishedCallback&& finished_callback,
     PartitionOwner partition_owner_fn,
-    std::unique_ptr<communicator::MetadataPayloadExchange> mpe
+    ReservationContext reservation_context
 )
     : total_num_partitions{total_num_partitions},
       partition_owner{std::move(partition_owner_fn)},
-      br_{br},
+      br_{[br] {
+          RAPIDSMPF_EXPECTS(br != nullptr, "the buffer resource pointer cannot be NULL");
+          return br;
+      }()},
+      reservation_context_{reservation_context},
       to_send_{},
       received_{safe_cast<std::size_t>(total_num_partitions)},
-      comm_{std::move(comm)},
-      mpe_{
-          mpe ? std::move(mpe)
-              : std::make_unique<communicator::TagMetadataPayloadExchange>(
-                    comm_,
-                    op_id,
-                    [this](std::size_t size) -> std::unique_ptr<Buffer> {
-                        return br_->make_buffer(
-                            br_->stream_pool()->get_stream(),
-                            br_->reserve_or_fail(size, ADDRESSABLE_MEMORY_TYPES)
-                        );
-                    },
-                    comm_->progress_thread()->statistics()
-                )
-      },
+      comm_{[&comm] {
+          RAPIDSMPF_EXPECTS(comm != nullptr, "the communicator pointer cannot be NULL");
+          return std::move(comm);
+      }()},
+      mpe_{std::make_unique<communicator::TagMetadataPayloadExchange>(
+          comm_,
+          op_id,
+          all_remote_ranks(*comm_),
+          communicator::HeadroomRequestingAllocator{reservation_context},
+          br->memory_reserve_timeout(),
+          br,
+          communicator::TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
+          reservation_context
+      )},
       local_partitions_{local_partitions(comm_, total_num_partitions, partition_owner)},
       finish_counter_{comm_->nranks(), safe_cast<PartID>(local_partitions_.size())},
       outbound_chunk_counter_(safe_cast<std::size_t>(comm_->nranks()), 0),
@@ -248,24 +259,44 @@ Shuffler::Shuffler(
     RAPIDSMPF_EXPECTS(
         total_num_partitions > 0, "number of partitions must be strictly positive"
     );
-    RAPIDSMPF_EXPECTS(comm_ != nullptr, "the communicator pointer cannot be NULL");
-    RAPIDSMPF_EXPECTS(br_ != nullptr, "the buffer resource pointer cannot be NULL");
+
+    // Register a spill function that spill buffers in this shuffler.
+    // Note, the spill function can use `this` because a Shuffler isn't movable.
+    spill_function_id_ = br_->spill_manager().add_spill_function(
+        [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
+            return spill(amount, mem_type);
+        },
+        /* priority = */ 0
+    );
 
     // We need to register the progress function with the progress thread, but
     // that cannot be done in the constructor's initializer list because the
     // Shuffler isn't fully constructed yet.
     // NB: this only works because `Shuffler` is not movable, otherwise if moved,
     // `this` will become invalid.
-    progress_thread_function_id_ = comm_->progress_thread()->add_function(
-        [progress = std::make_shared<Progress>(*this)]() { return (*progress)(); }
-    );
-
-    // Register a spill function that spill buffers in this shuffler.
-    // Note, the spill function can use `this` because a Shuffler isn't movable.
-    spill_function_id_ = br_->spill_manager().add_spill_function(
-        [this](std::size_t amount) -> std::size_t { return spill(amount); },
-        /* priority = */ 0
-    );
+    // Register the progress function last, so that nothing can fail after it is
+    // registered. Otherwise, rolling back the constructor would have to remove it
+    // again, and removing it hangs.
+    try {
+        progress_thread_function_id_ = comm_->progress_thread()->add_function(
+            [progress = std::make_shared<Progress>(*this)]() { return (*progress)(); },
+            [this](std::exception_ptr error) {
+                rapidsmpf::detail::report_progress_error(
+                    std::move(error),
+                    mutex_,
+                    cv_,
+                    [this] { return can_extract_; },
+                    error_,
+                    finished_callback_,
+                    *comm_->logger(),
+                    "shuffle"
+                );
+            }
+        );
+    } catch (...) {
+        br_->spill_manager().remove_spill_function(spill_function_id_);
+        throw;
+    }
 }
 
 std::span<PartID const> Shuffler::local_partitions() const {
@@ -277,10 +308,15 @@ Shuffler::~Shuffler() {
 }
 
 void Shuffler::shutdown() {
-    RAPIDSMPF_EXPECTS_FATAL(
-        locally_finished_.load(std::memory_order_acquire),
-        "Destroying shuffler without `insert_finished()`"
-    );
+    {
+        // After a failure the caller may legitimately give up before
+        // `insert_finished()`.
+        std::lock_guard lock(mutex_);
+        RAPIDSMPF_EXPECTS_FATAL(
+            locally_finished_.load(std::memory_order_acquire) || error_ != nullptr,
+            "Destroying shuffler without `insert_finished()`"
+        );
+    }
     bool expected = true;
     if (active_.compare_exchange_strong(expected, false)) {
         auto& log = comm_->logger();
@@ -310,6 +346,14 @@ void Shuffler::insert_into_received(detail::Chunk&& chunk) {
 
 void Shuffler::insert(detail::Chunk&& chunk) {
     Rank dst_rank = partition_owner(comm_, chunk.part_id(), total_num_partitions);
+    // Validate before counting the chunk, so a rejected chunk isn't announced to its
+    // destination in `insert_finished()`.
+    RAPIDSMPF_EXPECTS(
+        dst_rank == comm_->rank() || !chunk.is_data_buffer_set()
+            || contains(mpe_->sendable_memory_types(dst_rank), chunk.data_memory_type()),
+        "data for another rank is not in a sendable memory type",
+        std::logic_error
+    );
     if (!chunk.is_control_message()) {
         std::atomic_ref(outbound_chunk_counter_[safe_cast<std::size_t>(dst_rank)])
             .fetch_add(1, std::memory_order_relaxed);
@@ -329,10 +373,25 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
         !locally_finished_.load(std::memory_order_acquire),
         "Can't insert after locally indicating finished"
     );
-    // Insert each chunk into the inbox.
-    for (auto& [pid, packed_data] : chunks) {
+    // Insert each chunk into the inbox. Erase entries as they are consumed, so if a
+    // later one throws, the caller can retry the map without duplicating earlier chunks
+    // or dereferencing their moved-from PackedData.
+    for (auto it = chunks.begin(); it != chunks.end();) {
+        auto& [pid, packed_data] = *it;
         if (packed_data.empty()) {  // skip empty packed data
+            it = chunks.erase(it);
             continue;
+        }
+
+        // Data for another rank must be in a memory type that can be sent to it.
+        Rank const dst_rank = partition_owner(comm_, pid, total_num_partitions);
+        bool const is_remote = dst_rank != comm_->rank();
+        if (is_remote) {
+            packed_data.data = br_->ensure_memory_type(
+                std::move(packed_data.data),
+                mpe_->sendable_memory_types(dst_rank),
+                reservation_context_
+            );
         }
 
         // Check if we should spill the chunk before inserting into the inbox.
@@ -340,19 +399,59 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
         if (headroom < 0 && packed_data.data
             && packed_data.data->mem_type() == MemoryType::DEVICE)
         {
-            auto reservation =
-                br_->reserve_or_fail(packed_data.data->size, SPILL_TARGET_MEMORY_TYPES);
+            // A chunk for another rank may only spill to memory types it can be sent
+            // from. A local chunk may spill anywhere, including disk.
+            auto const spill_targets = preference_lt(
+                MemoryType::DEVICE,
+                is_remote ? mpe_->sendable_memory_types(dst_rank)
+                          : std::span<MemoryType const>{MEMORY_TYPES}
+            );
+            auto reservation = br_->try_reserve(
+                packed_data.data->size, spill_targets, reservation_context_
+            );
             auto chunk = create_chunk(pid, std::move(packed_data));
-            // Spill the new chunk before inserting.
-            chunk.set_data_buffer(br_->move(chunk.release_data_buffer(), reservation));
+            // Spill the new chunk before inserting. This is opportunistic: if no target
+            // has room or the move fails, insert the intact chunk on the device.
+            if (reservation) {
+                auto data = chunk.release_data_buffer();
+                try {
+                    data = br_->move(std::move(data), *reservation);
+                } catch (...) {
+                    try {
+                        comm_->logger()->warn(
+                            "opportunistic spill while inserting partition ",
+                            pid,
+                            " failed; keeping it in device memory: ",
+                            rapidsmpf::detail::exception_message(std::current_exception())
+                        );
+                    } catch (...) {
+                        // Reporting is best effort under memory pressure.
+                    }
+                }
+                chunk.set_data_buffer(std::move(data));
+            }
             insert(std::move(chunk));
         } else {
             insert(create_chunk(pid, std::move(packed_data)));
         }
+        it = chunks.erase(it);
     }
 
-    // Spill if current available device memory is still negative.
-    br_->spill_manager().spill_to_make_headroom(0);
+    // Spill if current available device memory is still negative. All chunks have been
+    // inserted at this point, so this is best effort: propagating an error would make a
+    // caller retry and insert them twice.
+    try {
+        std::ignore = br_->spill_manager().spill_to_make_headroom(0);
+    } catch (...) {
+        try {
+            comm_->logger()->warn(
+                "post-insert spill failed: ",
+                rapidsmpf::detail::exception_message(std::current_exception())
+            );
+        } catch (...) {
+            // Reporting is best effort under memory pressure.
+        }
+    }
 }
 
 void Shuffler::insert_finished() {
@@ -383,6 +482,12 @@ void Shuffler::insert_finished() {
 
 std::vector<PackedData> Shuffler::extract(PartID pid) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
+    {
+        std::lock_guard lock(mutex_);
+        if (error_) {
+            std::rethrow_exception(error_);
+        }
+    }
 
     // Quick return if the partition is empty.
     if (received_.is_empty(pid)) {
@@ -404,39 +509,36 @@ std::vector<PackedData> Shuffler::extract(PartID pid) {
 }
 
 bool Shuffler::finished() const {
+    {
+        std::lock_guard lock(mutex_);
+        if (error_) {
+            std::rethrow_exception(error_);
+        }
+    }
     return finish_counter_.all_finished() && received_.empty();
 }
 
 void Shuffler::wait(std::optional<std::chrono::milliseconds> timeout) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
     std::unique_lock lock(mutex_);
+    auto const ready = [&] { return can_extract_ || error_ != nullptr; };
     if (timeout.has_value()) {
         RAPIDSMPF_EXPECTS(
-            cv_.wait_for(lock, *timeout, [&] { return can_extract_; }),
+            cv_.wait_for(lock, *timeout, ready),
             "wait timeout reached",
             std::runtime_error
         );
     } else {
-        cv_.wait(lock, [&] { return can_extract_; });
+        cv_.wait(lock, ready);
+    }
+    if (error_) {
+        std::rethrow_exception(error_);
     }
 }
 
-std::size_t Shuffler::spill(std::optional<std::size_t> amount) {
+std::size_t Shuffler::spill(std::size_t amount, MemoryType mem_type) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
-    std::size_t spill_need{0};
-    if (amount.has_value()) {
-        spill_need = amount.value();
-    } else {
-        std::int64_t const headroom = br_->memory_available(MemoryType::DEVICE);
-        if (headroom < 0) {
-            spill_need = safe_cast<std::size_t>(std::abs(headroom));
-        }
-    }
-    std::size_t spilled{0};
-    if (spill_need > 0) {
-        spilled = received_.spill(br_, spill_need);
-    }
-    return spilled;
+    return received_.spill(br_, amount, mem_type, reservation_context_);
 }
 
 detail::ChunkID Shuffler::get_new_cid() {

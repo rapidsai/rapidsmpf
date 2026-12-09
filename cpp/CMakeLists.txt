@@ -5,7 +5,7 @@
 # cmake-format: on
 # =================================================================================
 
-cmake_minimum_required(VERSION 4.0 FATAL_ERROR)
+cmake_minimum_required(VERSION 4.3 FATAL_ERROR)
 
 include(../cmake/rapids_config.cmake)
 include(rapids-cmake)
@@ -200,6 +200,7 @@ add_library(
   src/memory/memory_reservation.cpp
   src/memory/memory_type.cpp
   src/memory/pinned_memory_resource.cpp
+  src/memory/reservation_events.cpp
   src/memory/scoped_memory_record.cpp
   src/memory/spill.cpp
   src/memory/spill_manager.cpp
@@ -207,6 +208,7 @@ add_library(
   src/disk/disk_buffer.cpp
   src/pausable_thread_loop.cpp
   src/progress_thread.cpp
+  src/rank_topology.cpp
   src/rmm_resource_adaptor.cpp
   src/rrun/rrun.cpp
   src/shuffler/chunk.cpp

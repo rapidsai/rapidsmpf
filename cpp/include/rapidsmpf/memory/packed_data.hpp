@@ -65,10 +65,13 @@ struct PackedData {
     /**
      * @brief Check if the packed data is empty.
      *
+     * A moved-from `PackedData` is empty.
+     *
      * @return True if the packed data is empty, false otherwise.
      */
-    [[nodiscard]] bool empty() const {
-        return metadata->empty() && data->size == 0;
+    [[nodiscard]] bool empty() const noexcept {
+        return (metadata == nullptr || metadata->empty())
+               && (data == nullptr || data->size == 0);
     }
 
     /**

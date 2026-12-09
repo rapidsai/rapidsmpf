@@ -18,6 +18,7 @@
 #include <rapidsmpf/streaming/chunks/packed_data.hpp>
 #include <rapidsmpf/streaming/core/spillable_messages.hpp>
 
+#include "../utils.hpp"
 #include "base_streaming_fixture.hpp"
 
 using namespace rapidsmpf;
@@ -125,6 +126,110 @@ TEST_F(StreamingSpillableMessages, InsertSpillExtract) {
     EXPECT_EQ(msg.get<int>(), 3);
     EXPECT_THROW(std::ignore = msgs.extract(mid2), std::out_of_range);
     EXPECT_TRUE(msgs.get_content_descriptions().empty());
+}
+
+TEST_F(StreamingSpillableMessages, SpillUsesMessageReservationContext) {
+    SpillableMessages msgs;
+    auto const context = ReservationContextCreator{}.create();
+    auto mid = msgs.insert(
+        create_int_msg(1, 2, MemoryType::DEVICE, ContentDescription::Spillable::YES),
+        context
+    );
+
+    br->start_reservation_event_recording();
+    EXPECT_EQ(msgs.spill(mid, br.get()), sizeof(int));
+    auto batch = br->stop_reservation_event_recording();
+
+    ASSERT_FALSE(batch.events.empty());
+    EXPECT_EQ(batch.dropped_event_count, 0);
+    std::int64_t delta_sum = 0;
+    for (auto const& event : batch.events) {
+        EXPECT_EQ(event.reservation_context, context);
+        delta_sum += event.byte_delta;
+    }
+    EXPECT_EQ(delta_sum, 0);
+}
+
+TEST_F(StreamingSpillableMessages, SpillWithoutReservation) {
+    SpillableMessages msgs;
+    auto mid = msgs.insert(
+        create_int_msg(1, 42, MemoryType::DEVICE, ContentDescription::Spillable::YES)
+    );
+
+    br->set_memory_limit(MemoryType::HOST, 0);
+    EXPECT_EQ(msgs.spill(mid, br.get()), 0);
+    EXPECT_EQ(
+        msgs.get_content_description(mid).content_size(MemoryType::DEVICE), sizeof(int)
+    );
+
+    br->set_memory_limit(MemoryType::HOST, sizeof(int));
+    EXPECT_EQ(msgs.spill(mid, br.get()), sizeof(int));
+    EXPECT_EQ(msgs.extract(mid).get<int>(), 42);
+}
+
+TEST_F(StreamingSpillableMessages, DiskSpill) {
+    TempDir disk_dir;
+    auto disk_br = create_br(disk_dir.path(), 0);  // No host room, so spill goes to disk.
+    constexpr std::size_t n_elements = 64;
+    constexpr std::size_t size = n_elements * sizeof(int);
+
+    SpillableMessages msgs;
+    auto mid = msgs.insert(to_message(
+        0,
+        std::make_unique<PackedData>(
+            generate_packed_data(n_elements, 0, stream, *disk_br)
+        )
+    ));
+    EXPECT_EQ(msgs.spill(mid, disk_br.get()), size);
+    EXPECT_EQ(msgs.get_content_description(mid).content_size(MemoryType::DISK), size);
+
+    // Extraction returns the message in its current (disk) memory tier.
+    auto spilled = msgs.extract(mid).release<PackedData>();
+    EXPECT_EQ(spilled.data->mem_type(), MemoryType::DISK);
+    validate_packed_data(std::move(spilled), n_elements, 0, stream, *disk_br);
+}
+
+TEST_F(StreamingSpillableMessages, SpillFromHostToDisk) {
+    TempDir disk_dir;
+    auto disk_br = create_br(disk_dir.path());
+    constexpr std::size_t n_elements = 64;
+    constexpr std::size_t size = n_elements * sizeof(int);
+
+    SpillableMessages msgs;
+    auto mid = msgs.insert(to_message(
+        0,
+        std::make_unique<PackedData>(
+            generate_packed_data(n_elements, 0, stream, *disk_br, MemoryType::HOST)
+        )
+    ));
+
+    // Nothing on the device.
+    EXPECT_EQ(msgs.spill(mid, disk_br.get()), 0);
+    EXPECT_EQ(msgs.spill(mid, disk_br.get(), MemoryType::HOST), size);
+    EXPECT_EQ(msgs.get_content_description(mid).content_size(MemoryType::DISK), size);
+    // DISK has no spill target.
+    EXPECT_EQ(msgs.spill(mid, disk_br.get(), MemoryType::DISK), 0);
+
+    auto spilled = msgs.extract(mid).release<PackedData>();
+    EXPECT_EQ(spilled.data->mem_type(), MemoryType::DISK);
+    validate_packed_data(std::move(spilled), n_elements, 0, stream, *disk_br);
+}
+
+TEST_F(StreamingSpillableMessages, SpillToFullTargetIsPartial) {
+    // The host limit is zero and there is no disk, so the message has nowhere to go.
+    auto no_room_br = create_br(std::nullopt, 0);
+    constexpr std::size_t n_elements = 64;
+
+    SpillableMessages msgs;
+    auto mid = msgs.insert(to_message(
+        0,
+        std::make_unique<PackedData>(
+            generate_packed_data(n_elements, 0, stream, *no_room_br)
+        )
+    ));
+    std::size_t spilled{1};
+    EXPECT_NO_THROW(spilled = msgs.spill(mid, no_room_br.get()));
+    EXPECT_EQ(spilled, 0);
 }
 
 TEST_F(StreamingSpillableMessages, MultiThreadedRandomInsertSpillExtract) {
@@ -235,7 +340,8 @@ TEST_F(StreamingSpillableMessages, SpillInFlightMessages) {
                 co_await ctx->executor()->schedule();
                 for (int j = 0; j < msgs_per_producer; ++j) {
                     spilled_expect.fetch_add(
-                        ctx->br()->spill_manager().spill(1024), std::memory_order_relaxed
+                        ctx->br()->spill_manager().spill(1024, MemoryType::DEVICE),
+                        std::memory_order_relaxed
                     );
 
                     auto msg = co_await ch_in->receive();
@@ -378,4 +484,115 @@ TEST_F(StreamingSpillableMessages, SpillingPackedDataIsTracked) {
     std::ignore = tracked_br->move(std::move(spilled.data), back);
     ASSERT_TRUE(stats->has_stat("buffer-spilled-time"));
     EXPECT_EQ(stats->get_stat("buffer-spilled-time").count(), 1);
+}
+
+TEST_F(StreamingSpillableMessages, FailedSpillIsReportedByExtract) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory not supported on this system";
+    }
+    // PINNED_HOST is the first spill target, and its allocation fails.
+    auto capped_br = create_br_with_capped_pinned_pool();
+    constexpr std::size_t size = exceeds_capped_pinned_pool;
+    auto [res, _] = capped_br->reserve(MemoryType::DEVICE, size, AllowOverbooking::YES);
+    auto packed = std::make_unique<PackedData>(
+        std::make_unique<std::vector<std::uint8_t>>(1),
+        capped_br->make_buffer(size, stream, res)
+    );
+
+    SpillableMessages msgs;
+    auto mid = msgs.insert(to_message(0, std::move(packed)));
+    try {
+        std::ignore = msgs.spill(mid, capped_br.get());
+        GTEST_SKIP() << "the capped pinned pool served " << size << " bytes";
+    } catch (cuda::cuda_error const&) {
+    }
+
+    // `Message::move()` lost the payload. The message is not spilled again, and
+    // extracting it reports the failure instead of returning an empty message.
+    EXPECT_EQ(msgs.get_content_description(mid).content_size(MemoryType::DEVICE), 0);
+    EXPECT_EQ(msgs.spill(mid, capped_br.get()), 0);
+    EXPECT_THROW(std::ignore = msgs.extract(mid), std::runtime_error);
+    EXPECT_THROW(std::ignore = msgs.extract(mid), std::out_of_range);  // Removed.
+}
+
+TEST_F(StreamingSpillableMessages, DiscardAfterFailedSpill) {
+    SpillableMessages msgs;
+    auto cd = ContentDescription{
+        {{MemoryType::DEVICE, sizeof(int)}}, ContentDescription::Spillable::YES
+    };
+    auto mid = msgs.insert(
+        Message{
+            0,
+            std::make_unique<int>(42),
+            cd,
+            Message::Callbacks{.move = [](Message&&, MemoryReservation&) -> Message {
+                throw std::runtime_error("move failed");
+            }}
+        }
+    );
+    EXPECT_THROW(std::ignore = msgs.spill(mid, br.get()), std::runtime_error);
+    EXPECT_NO_THROW(msgs.discard(mid));
+    EXPECT_TRUE(msgs.get_content_descriptions().empty());
+    EXPECT_NO_THROW(msgs.discard(mid));
+    EXPECT_THROW(std::ignore = msgs.extract(mid), std::out_of_range);
+}
+
+TEST_F(StreamingSpillableMessages, SpillThatFailsBeforeMovingKeepsTheMessage) {
+    // Without a move callback, `Message::move()` throws before touching the message.
+    auto cd = ContentDescription{
+        {{MemoryType::DEVICE, sizeof(int)}}, ContentDescription::Spillable::YES
+    };
+    SpillableMessages msgs;
+    auto mid = msgs.insert(Message{0, std::make_unique<int>(42), cd, {}});
+    EXPECT_THROW(std::ignore = msgs.spill(mid, br.get()), std::invalid_argument);
+    EXPECT_EQ(msgs.extract(mid).get<int>(), 42);
+}
+
+class StreamingSpillableMessagesWithSpillOrder
+    : public StreamingSpillableMessages,
+      public ::testing::WithParamInterface<SpillableMessages::SpillOrder> {};
+
+INSTANTIATE_TEST_SUITE_P(
+    SpillOrder,
+    StreamingSpillableMessagesWithSpillOrder,
+    ::testing::Values(
+        SpillableMessages::SpillOrder::EARLIEST_FIRST,
+        SpillableMessages::SpillOrder::LATEST_FIRST
+    ),
+    [](testing::TestParamInfo<SpillableMessages::SpillOrder> const& info) {
+        return info.param == SpillableMessages::SpillOrder::EARLIEST_FIRST
+                   ? "EarliestFirst"
+                   : "LatestFirst";
+    }
+);
+
+TEST_P(StreamingSpillableMessagesWithSpillOrder, Spill) {
+    auto const order = GetParam();
+    constexpr int num_msgs = 3;
+
+    SpillableMessages msgs{order};
+    std::vector<SpillableMessages::MessageId> ids;
+    for (int i = 0; i < num_msgs; ++i) {
+        ids.push_back(msgs.insert(
+            create_int_msg(i, i, MemoryType::DEVICE, ContentDescription::Spillable::YES)
+        ));
+    }
+
+    // Spilling one message's worth must stop after a single message.
+    EXPECT_EQ(msgs.try_spill(br.get(), sizeof(int), MemoryType::DEVICE), sizeof(int));
+
+    auto const cds = msgs.get_content_descriptions();
+    bool const earliest = order == SpillableMessages::SpillOrder::EARLIEST_FIRST;
+    auto device_size = [&](auto mid) {
+        return cds.at(mid).content_size(MemoryType::DEVICE);
+    };
+    EXPECT_EQ(device_size(ids.front()), earliest ? 0 : sizeof(int));
+    EXPECT_EQ(device_size(ids[1]), sizeof(int));
+    EXPECT_EQ(device_size(ids.back()), earliest ? sizeof(int) : 0);
+
+    // Spilling more than what remains spills everything else.
+    EXPECT_EQ(
+        msgs.try_spill(br.get(), 100 * sizeof(int), MemoryType::DEVICE),
+        (num_msgs - 1) * sizeof(int)
+    );
 }

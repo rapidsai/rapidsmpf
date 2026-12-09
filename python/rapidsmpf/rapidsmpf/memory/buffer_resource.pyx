@@ -1,13 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+import pathlib
+
 from cython cimport no_gc_clear
 from cython.operator cimport dereference as deref
-from libc.stdint cimport int64_t
+from libc.stdint cimport int64_t, uint64_t
 from libcpp cimport bool as bool_t
 from libcpp.memory cimport make_shared, shared_ptr, unique_ptr
 from libcpp.optional cimport optional
 from libcpp.pair cimport pair
+from libcpp.string cimport string
 from libcpp.unordered_map cimport unordered_map
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
@@ -25,6 +29,9 @@ from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from rapidsmpf._detail.memory_resource cimport (any_device_resource,
                                                 to_device_resource_ref)
 from rapidsmpf.memory.buffer cimport Buffer, cpp_Buffer
+from rapidsmpf.memory.reservation_events cimport (ReservationContext,
+                                                  cpp_ReservationContext,
+                                                  unwrap_reservation_context)
 
 
 cdef extern from *:
@@ -49,7 +56,10 @@ cdef extern from *:
         any_device_resource&
     ) except +ex_handler
 
+
 from rapidsmpf._detail.exception_handling cimport ex_handler
+from rapidsmpf.memory.host_memory_resource cimport (HostMemoryResource,
+                                                    cpp_HostMemoryResource)
 from rapidsmpf.memory.memory_reservation cimport MemoryReservation
 from rapidsmpf.memory.pinned_memory_resource cimport (
     PinnedMemoryResource, cpp_PinnedMemoryResource, cpp_PinnedPoolProperties,
@@ -62,16 +72,29 @@ from rapidsmpf.statistics cimport Statistics
 cdef extern from * nogil:
     """
     namespace {
+    // Copy the `HostMemoryResource` behind `br->host_mr()`. The copy promotes the
+    // resource's back-reference, so the result keeps `br` alive.
+    std::optional<rapidsmpf::HostMemoryResource>
+    cpp_br_host_mr(rapidsmpf::BufferResource& br) {
+        auto ref = br.host_mr();
+        // `host_mr()` always wraps a `HostMemoryResource`, so the cast cannot fail;
+        // the check is purely defensive.
+        auto* mr = cuda::mr::resource_cast<rapidsmpf::HostMemoryResource>(&ref);
+        RAPIDSMPF_EXPECTS(mr != nullptr, "host_mr() is not a HostMemoryResource");
+        return *mr;
+    }
+
     std::pair<std::unique_ptr<rapidsmpf::MemoryReservation>, std::size_t>
     cpp_br_reserve(
         std::shared_ptr<rapidsmpf::BufferResource> br,
         rapidsmpf::MemoryType mem_type,
         size_t size,
-        bool allow_overbooking
+        bool allow_overbooking,
+        rapidsmpf::ReservationContext reservation_context
     ) {
         auto ab = allow_overbooking ? rapidsmpf::AllowOverbooking::YES
                                     :rapidsmpf::AllowOverbooking::NO;
-        auto [res, ob] = br->reserve(mem_type, size, ab);
+        auto [res, ob] = br->reserve(mem_type, size, ab, reservation_context);
         return {std::make_unique<rapidsmpf::MemoryReservation>(std::move(res)), ob};
     }
 
@@ -79,12 +102,13 @@ cdef extern from * nogil:
     cpp_br_reserve_device_memory_and_spill(
         std::shared_ptr<rapidsmpf::BufferResource> br,
         size_t size,
-        bool allow_overbooking
+        bool allow_overbooking,
+        rapidsmpf::ReservationContext reservation_context
     ) {
         auto ab = allow_overbooking ? rapidsmpf::AllowOverbooking::YES
                                     :rapidsmpf::AllowOverbooking::NO;
         return std::make_unique<rapidsmpf::MemoryReservation>(
-            br->reserve_device_memory_and_spill(size, ab)
+            br->reserve_device_memory_and_spill(size, ab, reservation_context)
         );
     }
 
@@ -92,30 +116,137 @@ cdef extern from * nogil:
     cpp_br_reserve_or_fail(
         std::shared_ptr<rapidsmpf::BufferResource> br,
         size_t size,
-        std::vector<rapidsmpf::MemoryType> mem_types
+        std::vector<rapidsmpf::MemoryType> mem_types,
+        rapidsmpf::ReservationContext reservation_context
     ) {
         return std::make_unique<rapidsmpf::MemoryReservation>(
-            br->reserve_or_fail(size, mem_types)
+            br->reserve_or_fail(size, mem_types, reservation_context)
         );
     }
+
     }  // namespace
     """
+    optional[cpp_HostMemoryResource] cpp_br_host_mr(
+        cpp_BufferResource&
+    ) except +ex_handler
     pair[unique_ptr[cpp_MemoryReservation], size_t] cpp_br_reserve(
         shared_ptr[cpp_BufferResource],
         MemoryType,
         size_t,
         bool_t,
+        cpp_ReservationContext,
     ) except +ex_handler
     unique_ptr[cpp_MemoryReservation] cpp_br_reserve_device_memory_and_spill(
         shared_ptr[cpp_BufferResource],
         size_t,
         bool_t,
+        cpp_ReservationContext,
     ) except +ex_handler
     unique_ptr[cpp_MemoryReservation] cpp_br_reserve_or_fail(
         shared_ptr[cpp_BufferResource],
         size_t,
         vector[MemoryType],
+        cpp_ReservationContext,
     ) except +ex_handler
+
+
+cdef class ReservationEvent:
+    """
+    A change in reserved bytes recorded by a ``BufferResource``.
+
+    Parameters
+    ----------
+    timestamp_ns
+        Non-decreasing Unix timestamp in nanoseconds.
+    reservation_context
+        Opaque attribution token passed when the reservation was made.
+    memory_type
+        Memory type of the reservation.
+    byte_delta
+        Change in reserved bytes: positive on reserve, negative on release.
+    """
+
+    def __init__(
+        self,
+        *,
+        int64_t timestamp_ns,
+        ReservationContext reservation_context,
+        MemoryType memory_type,
+        int64_t byte_delta,
+    ):
+        self.timestamp_ns = timestamp_ns
+        self.reservation_context = reservation_context
+        self._memory_type = memory_type
+        self.byte_delta = byte_delta
+
+    @property
+    def memory_type(self):
+        """Memory type of the reservation."""
+        return self._memory_type
+
+    def __eq__(self, other):
+        if not isinstance(other, ReservationEvent):
+            return NotImplemented
+        cdef ReservationEvent o = other
+        return (
+            self.timestamp_ns == o.timestamp_ns
+            and self.reservation_context == o.reservation_context
+            and self._memory_type == o._memory_type
+            and self.byte_delta == o.byte_delta
+        )
+
+    def __repr__(self):
+        return (
+            f"ReservationEvent(timestamp_ns={self.timestamp_ns}, "
+            f"reservation_context={self.reservation_context}, "
+            f"memory_type={self.memory_type!r}, byte_delta={self.byte_delta})"
+        )
+
+
+cdef class ReservationEventBatch:
+    """
+    Reservation events returned by draining or stopping a recording session.
+
+    Parameters
+    ----------
+    events
+        Recorded events, in recording order.
+    dropped_event_count
+        Number of events that could not be recorded.
+    """
+
+    def __init__(self, *, list events, uint64_t dropped_event_count=0):
+        self.events = events
+        self.dropped_event_count = dropped_event_count
+
+    def __repr__(self):
+        return (
+            f"ReservationEventBatch(events=<{len(self.events)} events>, "
+            f"dropped_event_count={self.dropped_event_count})"
+        )
+
+
+cdef ReservationEventBatch _reservation_event_batch_from_cpp(
+    const cpp_ReservationEventBatch& batch
+):
+    cdef list events = []
+    cdef ReservationEvent event
+    cdef size_t index
+    for index in range(batch.events.size()):
+        event = ReservationEvent.__new__(ReservationEvent)
+        event.timestamp_ns = batch.events[index].timestamp_ns
+        event.reservation_context = ReservationContext.from_cpp(
+            batch.events[index].reservation_context
+        )
+        event._memory_type = batch.events[index].memory_type
+        event.byte_delta = batch.events[index].byte_delta
+        events.append(event)
+    cdef ReservationEventBatch result = ReservationEventBatch.__new__(
+        ReservationEventBatch
+    )
+    result.events = events
+    result.dropped_event_count = batch.dropped_event_count
+    return result
 
 
 @no_gc_clear
@@ -159,6 +290,22 @@ cdef class BufferResource:
     statistics
         The statistics instance to use. If None, a disabled statistics instance
         will be created.
+    spill_directory
+        Directory for disk spilling, as a ``str`` or ``os.PathLike``. When set,
+        disk spilling is enabled and spill files are written to a uniquely named
+        subdirectory ``<spill_directory>/<pid>-XXXXXX`` owned by this buffer
+        resource (see :attr:`spill_directory`). If None, disk spilling is disabled.
+    memory_reserve_timeout
+        Progress timeout for memory reservation requests, in seconds. See the
+        ``memory_reserve_timeout`` configuration option.
+    allow_overbooking_by_default
+        Whether reservation requests that don't specify an overbooking policy may
+        overbook memory. See the ``allow_overbooking_by_default`` configuration option.
+    max_reservation_events
+        Maximum number of reservation event records retained between drains while
+        recording. Further events are dropped and counted in
+        ``ReservationEventBatch.dropped_event_count``. See the
+        ``max_reservation_events`` configuration option.
 
     Notes
     -----
@@ -182,7 +329,13 @@ cdef class BufferResource:
         periodic_spill_check = 1e-3,
         CudaStreamPool stream_pool = None,
         statistics = None,
+        spill_directory = None,
+        memory_reserve_timeout = 0.1,
+        allow_overbooking_by_default = True,
+        max_reservation_events = 1_000_000,
     ):
+        if max_reservation_events < 0:
+            raise ValueError("max_reservation_events must not be negative")
         cdef unordered_map[MemoryType, int64_t] _mem_limits
         if memory_limits is not None:
             for mem_type, limit in memory_limits.items():
@@ -231,6 +384,16 @@ cdef class BufferResource:
             if pinned_pool_properties.numa_id is not None:
                 _props.numa_id = <int>pinned_pool_properties.numa_id
             cpp_pinned_pool = _props
+        cdef cpp_Duration cpp_memory_reserve_timeout = cpp_Duration(
+            memory_reserve_timeout
+        )
+        cdef AllowOverbooking cpp_allow_overbooking = (
+            AllowOverbooking.YES if allow_overbooking_by_default else AllowOverbooking.NO
+        )
+        cdef size_t cpp_max_reservation_events = <size_t>max_reservation_events
+        cdef optional[cpp_path] cpp_spill_directory
+        if spill_directory is not None:
+            cpp_spill_directory = cpp_path(<string>os.fsencode(spill_directory))
         with nogil:
             # TODO: Replace this RMM pool with a cuda-python stream pool once a suitable
             # one is available with all the necessary CCCL interop.
@@ -241,6 +404,10 @@ cdef class BufferResource:
                 period,
                 make_shared[cpp_StreamPool](stream_pool.c_obj),
                 stats_handle,
+                cpp_spill_directory,
+                cpp_memory_reserve_timeout,
+                cpp_allow_overbooking,
+                cpp_max_reservation_events,
             )
         self.spill_manager = SpillManager._create(self)
 
@@ -277,17 +444,15 @@ cdef class BufferResource:
 
         # Derive the pinned pool configuration from the options; an empty optional
         # means pinned host memory is disabled.
-        cdef optional[cpp_PinnedPoolProperties] props = \
-            pinned_pool_properties_from_options(options._handle)
-        pinned_pool_properties = None
-        if props.has_value():
-            pinned_pool_properties = create_pinned_pool_properties_from_cpp(
-                props.value()
-            )
-
+        cdef optional[cpp_PinnedPoolProperties] props
         cdef unordered_map[MemoryType, int64_t] limits
         with nogil:
+            props = pinned_pool_properties_from_options(options._handle)
             limits = cpp_memory_limits_from_options(options._handle, props)
+        pinned_pool_properties = (
+            create_pinned_pool_properties_from_cpp(props.value())
+            if props.has_value() else None
+        )
         memory_limits = {kv.first: kv.second for kv in limits}
 
         return cls(
@@ -297,6 +462,12 @@ cdef class BufferResource:
             periodic_spill_check=periodic_spill_check_from_options(options),
             stream_pool=stream_pool_from_options(options),
             statistics=statistics,
+            spill_directory=spill_dir_from_options(options),
+            memory_reserve_timeout=memory_reserve_timeout_from_options(options),
+            allow_overbooking_by_default=allow_overbooking_by_default_from_options(
+                options
+            ),
+            max_reservation_events=max_reservation_events_from_options(options),
         )
 
     def __dealloc__(self):
@@ -343,9 +514,10 @@ cdef class BufferResource:
         -------
         The tracked device memory resource.
         """
-        return OwningDeviceMemoryResource._create(
-            any_device_resource(deref(self._handle).device_mr())
-        )
+        cdef optional[any_device_resource] mr
+        with nogil:
+            mr = any_device_resource(deref(self._handle).device_mr())
+        return OwningDeviceMemoryResource._create(mr.value())
 
     cpdef RmmResourceAdaptor device_mr_adaptor(self):
         """
@@ -368,6 +540,23 @@ cdef class BufferResource:
         return RmmResourceAdaptor._from_cpp(deref(self._handle).device_mr_adaptor())
 
     @property
+    def host_mr(self):
+        """
+        The tracked memory resource used for pageable host memory allocations.
+
+        The returned handle holds shared ownership of this ``BufferResource``,
+        keeping it alive for as long as the handle (or any copy of it) lives.
+
+        Returns
+        -------
+        The pageable host memory resource.
+        """
+        cdef optional[cpp_HostMemoryResource] mr
+        with nogil:
+            mr = cpp_br_host_mr(deref(self._handle))
+        return HostMemoryResource.from_handle(mr.value())
+
+    @property
     def pinned_mr(self):
         """
         The memory resource used for pinned host memory allocations.
@@ -383,9 +572,60 @@ cdef class BufferResource:
         cdef optional[cpp_PinnedMemoryResource] opt
         with nogil:
             opt = deref(self._handle).try_pinned_mr()
-        if not opt.has_value():
+        return PinnedMemoryResource.from_handle(opt) if opt.has_value() else None
+
+    @property
+    def spill_directory(self):
+        """
+        The directory owned by this buffer resource for disk spilling.
+
+        This is a uniquely named subdirectory ``<spill_directory>/<pid>-XXXXXX``
+        of the ``spill_directory`` given at construction.
+
+        Returns
+        -------
+        The spill directory path, or None if disk spilling is disabled.
+        """
+        cdef shared_ptr[cpp_DiskResource] disk = deref(self._handle).disk_resource()
+        if disk.get() == NULL:
             return None
-        return PinnedMemoryResource.from_handle(opt)
+        return pathlib.Path(os.fsdecode(deref(disk).directory().string()))
+
+    @property
+    def memory_reserve_timeout(self):
+        """
+        Progress timeout for memory reservation requests.
+
+        Returns
+        -------
+        The timeout in seconds.
+        """
+        return deref(self._handle).memory_reserve_timeout().count()
+
+    @property
+    def allow_overbooking_by_default(self):
+        """
+        Overbooking policy for reservation requests that don't specify one.
+
+        Returns
+        -------
+        True if such requests may overbook memory, otherwise False.
+        """
+        return (
+            deref(self._handle).allow_overbooking_by_default()
+            == AllowOverbooking.YES
+        )
+
+    @property
+    def max_reservation_events(self):
+        """
+        Maximum number of reservation event records retained between drains.
+
+        Returns
+        -------
+        The maximum number of retained events.
+        """
+        return deref(self._handle).max_reservation_events()
 
     def memory_available_for_reservation(self, MemoryType mem_type):
         """
@@ -408,6 +648,28 @@ cdef class BufferResource:
             ret = deref(self._handle).memory_available_for_reservation(mem_type)
         return ret
 
+    def is_reservable(self, MemoryType mem_type):
+        """
+        Whether this buffer resource can reserve memory of the given type.
+
+        ``DEVICE`` and ``HOST`` are always reservable, ``PINNED_HOST`` only when
+        a pinned memory resource is available, and ``DISK`` only when a disk
+        resource is available.
+
+        Parameters
+        ----------
+        mem_type
+            The memory type to query.
+
+        Returns
+        -------
+        True if the memory type has a backing resource.
+        """
+        cdef bool_t ret
+        with nogil:
+            ret = deref(self._handle).is_reservable(mem_type)
+        return ret
+
     def memory_available(self, MemoryType mem_type):
         """
         Get the current available memory of the specified memory type.
@@ -415,6 +677,13 @@ cdef class BufferResource:
         cdef int64_t ret
         with nogil:
             ret = deref(self._handle).memory_available(mem_type)
+        return ret
+
+    def memory_limit(self, MemoryType mem_type):
+        """Get the configured byte limit for the specified memory type."""
+        cdef int64_t ret
+        with nogil:
+            ret = deref(self._handle).memory_limit(mem_type)
         return ret
 
     def set_memory_limit(self, MemoryType mem_type, int64_t limit):
@@ -440,7 +709,44 @@ cdef class BufferResource:
         with nogil:
             deref(self._handle).set_memory_limit(mem_type, limit)
 
-    def reserve(self, MemoryType mem_type, size_t size, *, bool_t allow_overbooking):
+    def start_reservation_event_recording(self):
+        """
+        Start a reservation event recording session.
+
+        Recording serializes event appends on this buffer resource. Events are retained
+        without a fixed size limit until recording is drained or stopped.
+        """
+        with nogil:
+            deref(self._handle).start_reservation_event_recording()
+
+    def drain_reservation_events(self):
+        """
+        Atomically return events recorded so far while keeping recording active.
+
+        Returns
+        -------
+        A ``ReservationEventBatch`` with the recorded events.
+        """
+        cdef cpp_ReservationEventBatch batch
+        with nogil:
+            batch = deref(self._handle).drain_reservation_events()
+        return _reservation_event_batch_from_cpp(batch)
+
+    def stop_reservation_event_recording(self):
+        """Disable recording and return the final ``ReservationEventBatch``."""
+        cdef cpp_ReservationEventBatch batch
+        with nogil:
+            batch = deref(self._handle).stop_reservation_event_recording()
+        return _reservation_event_batch_from_cpp(batch)
+
+    def reserve(
+        self,
+        MemoryType mem_type,
+        size_t size,
+        *,
+        bool_t allow_overbooking,
+        ReservationContext reservation_context=None,
+    ):
         """
         Reserve an amount of the specified memory type.
 
@@ -463,6 +769,8 @@ cdef class BufferResource:
             The number of bytes to reserve.
         allow_overbooking
             Whether overbooking is permitted.
+        reservation_context
+            Optional telemetry attribution token for the reservation.
 
         Returns
         -------
@@ -473,12 +781,25 @@ cdef class BufferResource:
         """
         check_reservation_size(size)
         cdef pair[unique_ptr[cpp_MemoryReservation], size_t] ret
+        cdef cpp_ReservationContext c_reservation_context = (
+            unwrap_reservation_context(reservation_context)
+        )
         with nogil:
-            ret = cpp_br_reserve(self._handle, mem_type, size, allow_overbooking)
+            ret = cpp_br_reserve(
+                self._handle,
+                mem_type,
+                size,
+                allow_overbooking,
+                c_reservation_context,
+            )
         return MemoryReservation.from_handle(move(ret.first), self), ret.second
 
     def reserve_device_memory_and_spill(
-        self, size_t size, *, bool_t allow_overbooking
+        self,
+        size_t size,
+        *,
+        bool_t allow_overbooking,
+        ReservationContext reservation_context=None,
     ):
         """
         Reserve device memory and spill if necessary.
@@ -496,6 +817,8 @@ cdef class BufferResource:
             Whether to allow overbooking. If false, ensures enough memory is freed
             to satisfy the reservation. If true, the reservation may succeed even
             if spilling was insufficient.
+        reservation_context
+            Optional telemetry attribution token for the reservation.
 
         Returns
         -------
@@ -509,13 +832,22 @@ cdef class BufferResource:
         """
         check_reservation_size(size)
         cdef unique_ptr[cpp_MemoryReservation] ret
+        cdef cpp_ReservationContext c_reservation_context = (
+            unwrap_reservation_context(reservation_context)
+        )
         with nogil:
             ret = cpp_br_reserve_device_memory_and_spill(
-                self._handle, size, allow_overbooking
+                self._handle, size, allow_overbooking, c_reservation_context
             )
         return MemoryReservation.from_handle(move(ret), self)
 
-    def reserve_or_fail(self, size_t size, list mem_types):
+    def reserve_or_fail(
+        self,
+        size_t size,
+        list mem_types,
+        *,
+        ReservationContext reservation_context=None,
+    ):
         """
         Make a memory reservation or fail based on the given order of memory types.
 
@@ -531,6 +863,8 @@ cdef class BufferResource:
         mem_types
             List of :class:`~.MemoryType` values specifying the order of preference
             in which memory types are tried.
+        reservation_context
+            Optional telemetry attribution token for the reservation.
 
         Returns
         -------
@@ -547,8 +881,13 @@ cdef class BufferResource:
         for mt in mem_types:
             cpp_mem_types.push_back(<MemoryType?>mt)
         cdef unique_ptr[cpp_MemoryReservation] ret
+        cdef cpp_ReservationContext c_reservation_context = (
+            unwrap_reservation_context(reservation_context)
+        )
         with nogil:
-            ret = cpp_br_reserve_or_fail(self._handle, size, cpp_mem_types)
+            ret = cpp_br_reserve_or_fail(
+                self._handle, size, cpp_mem_types, c_reservation_context
+            )
         return MemoryReservation.from_handle(move(ret), self)
 
     def release(self, MemoryReservation reservation not None, size_t size):
@@ -600,6 +939,12 @@ cdef class BufferResource:
         ------
         ValueError
             If ``size`` exceeds the reservation size.
+
+        Notes
+        -----
+        The buffer is stream-ordered on ``stream``, for host memory types too, so
+        a new host buffer may need its stream synchronized before host access
+        (e.g. :meth:`~rapidsmpf.memory.buffer.Buffer.host_view`).
         """
         cdef unique_ptr[cpp_Buffer] handle
         with nogil:
@@ -636,6 +981,28 @@ cdef extern from "<rapidsmpf/memory/buffer_resource.hpp>" nogil:
 
     cdef optional[cpp_Duration] cpp_periodic_spill_check_from_options \
         "rapidsmpf::periodic_spill_check_from_options"(
+            cpp_Options options
+        ) except +ex_handler
+
+    cdef cpp_Duration cpp_memory_reserve_timeout_from_options \
+        "rapidsmpf::memory_reserve_timeout_from_options"(
+            cpp_Options options
+        ) except +ex_handler
+
+    cdef AllowOverbooking cpp_allow_overbooking_by_default_from_options \
+        "rapidsmpf::allow_overbooking_by_default_from_options"(
+            cpp_Options options
+        ) except +ex_handler
+
+    cdef size_t cpp_max_reservation_events_from_options \
+        "rapidsmpf::max_reservation_events_from_options"(
+            cpp_Options options
+        ) except +ex_handler
+
+
+cdef extern from "<rapidsmpf/disk/disk_resource.hpp>" nogil:
+    cdef optional[cpp_path] cpp_spill_dir_from_options \
+        "rapidsmpf::spill_dir_from_options"(
             cpp_Options options
         ) except +ex_handler
 
@@ -692,9 +1059,7 @@ def host_limit_from_options(Options options not None):
     cdef optional[int64_t] ret
     with nogil:
         ret = cpp_host_limit_from_options(options._handle)
-    if not ret.has_value():
-        return None
-    return ret.value()
+    return ret.value() if ret.has_value() else None
 
 
 def periodic_spill_check_from_options(Options options not None):
@@ -714,9 +1079,99 @@ def periodic_spill_check_from_options(Options options not None):
     cdef optional[cpp_Duration] ret
     with nogil:
         ret = cpp_periodic_spill_check_from_options(options._handle)
-    if not ret.has_value():
-        return None
-    return ret.value().count()
+    return ret.value().count() if ret.has_value() else None
+
+
+def memory_reserve_timeout_from_options(Options options not None):
+    """
+    Get the ``memory_reserve_timeout`` parameter from configuration options.
+
+    Parameters
+    ----------
+    options
+        Configuration options.
+
+    Returns
+    -------
+    The progress timeout for memory reservation requests, in seconds.
+    """
+    cdef cpp_Duration ret
+    with nogil:
+        ret = cpp_memory_reserve_timeout_from_options(options._handle)
+    return ret.count()
+
+
+def allow_overbooking_by_default_from_options(Options options not None):
+    """
+    Get the ``allow_overbooking_by_default`` parameter from configuration options.
+
+    Parameters
+    ----------
+    options
+        Configuration options.
+
+    Returns
+    -------
+    True if reservation requests that don't specify an overbooking policy may
+    overbook memory, otherwise False.
+    """
+    cdef AllowOverbooking ret
+    with nogil:
+        ret = cpp_allow_overbooking_by_default_from_options(options._handle)
+    return ret == AllowOverbooking.YES
+
+
+def max_reservation_events_from_options(Options options not None):
+    """
+    Get the ``max_reservation_events`` parameter from configuration options.
+
+    Parameters
+    ----------
+    options
+        Configuration options.
+
+    Returns
+    -------
+    The maximum number of reservation event records retained between drains.
+
+    Raises
+    ------
+    ValueError
+        If the value is negative or cannot be parsed.
+    """
+    cdef size_t ret
+    with nogil:
+        ret = cpp_max_reservation_events_from_options(options._handle)
+    return ret
+
+
+def spill_dir_from_options(Options options not None):
+    """
+    Get the ``disk_spill_dir`` parameter from configuration options.
+
+    Disabled values (e.g. ``"false"`` or ``"none"``) and an unset option
+    yield None.
+
+    Parameters
+    ----------
+    options
+        Configuration options.
+
+    Returns
+    -------
+    The configured spill directory, or None if disk spilling is disabled.
+
+    Raises
+    ------
+    ValueError
+        If the option is whitespace-only.
+    """
+    cdef optional[cpp_path] ret
+    with nogil:
+        ret = cpp_spill_dir_from_options(options._handle)
+    return (
+        pathlib.Path(os.fsdecode(ret.value().string())) if ret.has_value() else None
+    )
 
 
 def stream_pool_from_options(Options options not None):

@@ -16,6 +16,7 @@
 
 #include <rapidsmpf/coll/utils.hpp>
 #include <rapidsmpf/communicator/communicator.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
@@ -57,8 +58,14 @@ class AllGather {
     /**
      * @brief Insert packed data into the allgather operation.
      *
+     * Data that is not in a memory type that can be sent, such as disk-backed data,
+     * is moved with `BufferResource::ensure_memory_type()` first, which may block.
+     *
      * @param sequence_number Local ordered sequence number of the data.
      * @param packed_data The data to contribute to the allgather.
+     *
+     * @throws rapidsmpf::reservation_error If the data must be moved, no memory is
+     * available, and overbooking is not allowed.
      */
     void insert(std::uint64_t sequence_number, PackedData&& packed_data);
 
@@ -86,11 +93,27 @@ class AllGather {
      *
      * @return A vector containing packed data from all participating ranks.
      * @throws std::runtime_error If the timeout is reached.
+     * @throws Rethrows the exception raised on the progress thread on behalf of this
+     * allgather, if any. Once that happened, every subsequent call rethrows it.
+     *
+     * @note Extracted buffers retain their current storage tier and may be
+     * disk-resident. Use `unspill_partitions()` when device-resident output is needed.
      */
     [[nodiscard]] std::vector<PackedData> wait_and_extract(
         Ordered ordered = Ordered::YES,
         std::chrono::milliseconds timeout = std::chrono::milliseconds{-1}
     );
+
+    /**
+     * @brief Wait for the allgather operation to complete, without extracting.
+     *
+     * @param timeout Optional maximum duration to wait. Negative values mean no timeout.
+     *
+     * @throws std::runtime_error If the timeout is reached.
+     * @throws Rethrows the exception raised on the progress thread on behalf of this
+     * allgather, if any. Once that happened, every subsequent call rethrows it.
+     */
+    void wait(std::chrono::milliseconds timeout = std::chrono::milliseconds{-1});
 
     /**
      * @brief Construct a new allgather operation.
@@ -100,10 +123,22 @@ class AllGather {
      * @param br Buffer resource for memory allocation.
      * @param finished_callback Optional callback run when partitions are locally
      * finished. The callback is guaranteed to be called by the progress thread exactly
-     * once when the allgather is locally ready.
+     * once when the allgather is locally ready, or when it fails, in which case
+     * `wait_and_extract()` rethrows the error.
+     * @param reservation_context Opaque telemetry attribution token for internal
+     * reservations.
      *
      * @note It is safe to reuse the `op_id` as soon as `wait_and_extract` has completed
-     * locally.
+     * locally, unless it rethrew an error because the allgather failed. After a failure,
+     * the `op_id` must not be reused on the communicator, since messages of the failed
+     * allgather may still arrive. If communication was still in flight, destroying the
+     * allgather also aborts the communicator (see `Communicator::is_aborted()`), which
+     * must then be replaced to communicate again. A failure before any communication was
+     * posted does not abort it. A failure is only reported on the rank where it happened:
+     * the other ranks are not notified. Those that need data from this rank block in
+     * `wait_and_extract` until its timeout, if one is given, and destroying their
+     * unfinished allgather blocks forever, since it waits for its progress function to
+     * finish.
      *
      * @note The caller promises that inserted buffers are stream-ordered with respect
      * to their own stream, and extracted buffers are likewise guaranteed to be stream-
@@ -113,7 +148,8 @@ class AllGather {
         std::shared_ptr<Communicator> comm,
         OpID op_id,
         BufferResource* br,
-        std::function<void(void)>&& finished_callback = nullptr
+        std::function<void(void)>&& finished_callback = nullptr,
+        ReservationContext reservation_context = {}
     );
 
     /// @brief Deleted copy constructor.
@@ -170,25 +206,33 @@ class AllGather {
     void mark_finish(std::uint64_t expected_chunks) noexcept;
 
     /**
-     * @brief Wait for the allgather operation to complete.
+     * @brief Get the next rank in the ring, which this rank sends to.
      *
-     * @param timeout Optional maximum duration to wait. Negative values mean no timeout.
-     *
-     * @throws std::runtime_error If the timeout is reached.
+     * @return The next rank.
      */
-    void wait(std::chrono::milliseconds timeout = std::chrono::milliseconds{-1});
+    [[nodiscard]] Rank next_rank() const;
 
     /**
-     * @brief Attempt to spill device memory
+     * @brief Check if all data has been received and is ready for extraction.
      *
-     * @param amount Optional amount of memory to spill.
+     * @return True if the finish markers of all ranks have been seen and all expected
+     * chunks are in the extraction postbox.
+     */
+    [[nodiscard]] bool received_all_data() const noexcept;
+
+    /**
+     * @brief Attempt to spill memory of the given type
+     *
+     * @param mem_type The memory type to spill from.
+     * @param amount The amount of memory to spill, in bytes.
      *
      * @return The amount of memory actually spilled.
      */
-    std::size_t spill(std::optional<std::size_t> amount = std::nullopt);
+    std::size_t spill(std::size_t amount, MemoryType mem_type);
 
     std::shared_ptr<Communicator> comm_;  ///< Communicator
     BufferResource* br_;  ///< Buffer resource for memory allocation
+    ReservationContext reservation_context_;
     std::function<void(void)> finished_callback_{
         nullptr
     };  ///< Optional callback to run when allgather is finished and ready for extraction.
@@ -197,36 +241,21 @@ class AllGather {
     std::atomic<std::uint64_t> extraction_goalpost_{
         0
     };  ///< Number of chunks still expected to remain in the extraction postbox.
-    OpID op_id_;  ///< Unique operation identifier
     std::atomic<bool> locally_finished_{false};  ///< Whether this rank has finished
     bool can_extract_{false};  ///< Whether data can be extracted
     mutable std::mutex mutex_;  ///< Mutex protecting can_extract_
     std::condition_variable cv_;  ///< Notification for waiting on can_extract_
+    std::exception_ptr error_{};  ///< Progress error, guarded by `mutex_`.
     detail::PostBox inserted_{};  ///< Postbox for chunks inserted by user/event loop
     detail::PostBox for_extraction_{};  ///< Postbox for chunks ready for user extraction
     ProgressThread::FunctionID function_id_{};  ///< Function ID in progress thread
     SpillManager::SpillFunctionID spill_function_id_{};  ///< Function ID for spilling
-    // We track remote finishes separately from the finish_counter_ above since the path
-    // through the event loop state machine for a local finish marker is slightly
-    // different from a remote finish marker.
-    /// @brief Number of remote finish messages received.
-    Rank remote_finish_counter_;
     /// @brief Total expected data-carrying messages.
     std::uint64_t num_expected_messages_{0};
     /// @brief Total data-carrying messages messages received so far.
     std::uint64_t num_received_messages_{0};
-    /// @brief Chunks being received from left neighbor
-    std::vector<std::unique_ptr<detail::Chunk>> to_receive_{};
-    /// @brief Fire-and-forget communication futures
-    std::vector<std::unique_ptr<Communicator::Future>> fire_and_forget_{};
-    /// @brief Chunks for which a send future is posted
-    std::vector<std::unique_ptr<detail::Chunk>> sent_posted_{};
-    /// @brief Futures for posted sends. Order matches
-    std::vector<std::unique_ptr<Communicator::Future>> sent_futures_{};
-    /// @brief Chunks for which a receive future is posted
-    std::vector<std::unique_ptr<detail::Chunk>> receive_posted_{};
-    /// @brief Futures for posted receives. Order matches.
-    std::vector<std::unique_ptr<Communicator::Future>> receive_futures_{};
+    /// @brief Exchange used for communication.
+    std::unique_ptr<communicator::MetadataPayloadExchange> exchange_;
 };
 
 }  // namespace rapidsmpf::coll

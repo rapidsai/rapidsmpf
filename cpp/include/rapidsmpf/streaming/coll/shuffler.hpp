@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include <coro/event.hpp>
 
 #include <rapidsmpf/shuffler/shuffler.hpp>
@@ -21,11 +23,11 @@ namespace rapidsmpf::streaming {
  *
  * ShufflerAsync provides an asynchronous interface to the shuffler, allowing data to be
  * inserted and then extracted after the shuffle completes. All local partitions complete
- * simultaneously, so extraction is non-blocking after awaiting `insert_finished()`.
+ * simultaneously, so extraction is non-blocking after awaiting `wait()`.
  *
- * @warning The coroutine returned by `insert_finished()` _must_ be awaited before the
- * object is destroyed, otherwise the shuffle with terminate in destruction and/or
- * deadlocks will occur.
+ * @warning `insert_finished()` must be called and the shuffle must have completed, as
+ * signalled by `wait()`, before the object is destroyed. Otherwise destruction
+ * terminates the process.
  *
  * Example usage:
  * @code{.cpp}
@@ -33,7 +35,8 @@ namespace rapidsmpf::streaming {
  * while (...) {
  *   shuffle.insert(...);
  * }
- * co_await shuffle.insert_finished();
+ * shuffle.insert_finished();
+ * co_await shuffle.wait();
  * for (auto pid : shuffle.local_partitions()) {
  *   auto chunks = shuffle.extract(pid);
  *   // process chunks...
@@ -52,6 +55,8 @@ class ShufflerAsync {
      * @param total_num_partitions Total number of partitions to shuffle data into.
      * @param partition_owner Function that maps a partition ID to its owning rank/node.
      * Defaults to round-robin distribution.
+     * @param reservation_context Opaque telemetry attribution token for internal
+     * reservations.
      *
      * @note The caller promises that inserted buffers are stream-ordered with respect
      * to their own stream, and extracted buffers are likewise guaranteed to be stream-
@@ -63,7 +68,8 @@ class ShufflerAsync {
         OpID op_id,
         shuffler::PartID total_num_partitions,
         shuffler::Shuffler::PartitionOwner partition_owner =
-            shuffler::Shuffler::round_robin
+            shuffler::Shuffler::round_robin,
+        ReservationContext reservation_context = {}
     );
 
     // Prevent copying
@@ -119,16 +125,24 @@ class ShufflerAsync {
     /// @copydoc rapidsmpf::shuffler::Shuffler::insert
     void insert(std::unordered_map<shuffler::PartID, PackedData>&& chunks);
 
+    /// @copydoc rapidsmpf::shuffler::Shuffler::insert_finished()
+    void insert_finished();
+
     /**
-     * @copydoc rapidsmpf::shuffler::Shuffler::insert_finished()
+     * @brief Wait for the shuffle to complete on this rank.
      *
-     * @note This coroutine function must be awaited to ensure the shuffler has fully
-     * completed its asynchronous operations.
+     * The shuffle completes once every rank has called `insert_finished()` and all
+     * data addressed to this rank has arrived. After that, partitions can be extracted
+     * and the `op_id` may be reused.
      *
-     * @return A coroutine that inserts the finish marker and suspends until the shuffle
-     * has completed. Once complete,
+     * Several coroutines may await `wait()` concurrently.
+     *
+     * @return A coroutine that completes when the shuffle has completed.
+     *
+     * @throws Rethrows the exception raised on the progress thread on behalf of the
+     * shuffle, if it failed.
      */
-    [[nodiscard]] Actor insert_finished();
+    [[nodiscard]] coro::task<void> wait();
 
     /**
      * @brief Extract all chunks belonging to the specified partition.
@@ -165,6 +179,8 @@ namespace actor {
  * actors have called `Shuffler::shutdown()`.
  * @param total_num_partitions Total number of partitions to shuffle the data into.
  * @param partition_owner Function that maps a partition ID to its owning rank/node.
+ * @param reservation_context Opaque telemetry attribution token for internal
+ * reservations.
  *
  * @return A streaming actor that completes when the shuffling has finished and the
  * output channel is drained.
@@ -176,7 +192,8 @@ namespace actor {
     std::shared_ptr<Channel> ch_out,
     OpID op_id,
     shuffler::PartID total_num_partitions,
-    shuffler::Shuffler::PartitionOwner partition_owner = shuffler::Shuffler::round_robin
+    shuffler::Shuffler::PartitionOwner partition_owner = shuffler::Shuffler::round_robin,
+    ReservationContext reservation_context = {}
 );
 
 }  // namespace actor

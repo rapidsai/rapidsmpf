@@ -94,6 +94,53 @@ class DiskResource : public BackRefMixin<BufferResource> {
     ) const;
 
     /**
+     * @brief Copy bytes from one file to another and block until the transfer completes.
+     *
+     * Synchronizes @p stream first, so the copy runs after all work already enqueued on
+     * it (as in `write()` and `read()`). The transfer itself is host-side, using
+     * `copy_file_range(2)`. The destination is created if missing, and existing bytes
+     * outside the written range are preserved.
+     *
+     * @param src_path Source file path.
+     * @param dst_path Destination file path. Must differ from @p src_path.
+     * @param size Number of bytes to copy.
+     * @param stream CUDA stream to synchronize before the copy.
+     * @param src_offset Byte offset within the source file.
+     * @param dst_offset Byte offset within the destination file.
+     * @return Number of bytes transferred. The caller must check this against
+     *         @p size.
+     * @throws std::invalid_argument if @p src_path equals @p dst_path or an offset is
+     *         negative.
+     * @throws std::runtime_error if the kernel or filesystem rejects the copy.
+     */
+    [[nodiscard]] std::size_t copy(
+        std::filesystem::path const& src_path,
+        std::filesystem::path const& dst_path,
+        std::size_t size,
+        cuda::stream_ref stream,
+        std::ptrdiff_t src_offset = 0,
+        std::ptrdiff_t dst_offset = 0
+    ) const;
+
+    /**
+     * @brief Take ownership of a file by placing it under `directory()`.
+     *
+     * If @p path is already directly under `directory()` (compared by device and inode,
+     * so equivalent spellings of the directory match), it is returned unchanged.
+     * Otherwise the file is relocated to a new unique path under `directory()`.
+     * This uses `rename(2)` (atomic, no copy) and, if @p path is on a different
+     * filesystem, falls back to copying the file and removing the source, which is
+     * proportional to the file size. If relocation fails, the source is left in place
+     * and nothing is left behind in `directory()`.
+     *
+     * @param path Existing regular file to adopt.
+     * @return Path of the file under `directory()`.
+     * @throws std::invalid_argument if @p path is not an existing regular file.
+     * @throws std::runtime_error if the file cannot be relocated.
+     */
+    [[nodiscard]] std::filesystem::path adopt(std::filesystem::path const& path) const;
+
+    /**
      * @brief Durably synchronize file data to storage.
      *
      * Not used on the default spill path; exposed for benchmark durability cases.

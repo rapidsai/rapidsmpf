@@ -18,7 +18,8 @@ ShufflerAsync::ShufflerAsync(
     std::shared_ptr<Communicator> comm,
     OpID op_id,
     shuffler::PartID total_num_partitions,
-    shuffler::Shuffler::PartitionOwner partition_owner
+    shuffler::Shuffler::PartitionOwner partition_owner,
+    ReservationContext reservation_context
 )
     : ctx_(std::move(ctx)),
       shuffler_(
@@ -32,14 +33,15 @@ ShufflerAsync::ShufflerAsync(
               // completion of this callback with a task_group.
               event_.set(ctx_->executor()->get());
           },
-          std::move(partition_owner)
+          std::move(partition_owner),
+          reservation_context
       ) {}
 
 ShufflerAsync::~ShufflerAsync() noexcept {
     RAPIDSMPF_EXPECTS_FATAL(
         event_.is_set(),
-        "~ShufflerAsync: shuffle not complete, remember to await the "
-        "finish token from this->insert_finished()"
+        "~ShufflerAsync: shuffle not complete. Call insert_finished() and await wait() "
+        "before destruction, or await aclose() in Python."
     );
 }
 
@@ -51,9 +53,15 @@ void ShufflerAsync::insert(std::unordered_map<shuffler::PartID, PackedData>&& ch
     shuffler_.insert(std::move(chunks));
 }
 
-Actor ShufflerAsync::insert_finished() {
+void ShufflerAsync::insert_finished() {
     shuffler_.insert_finished();
+}
+
+coro::task<void> ShufflerAsync::wait() {
     co_await event_;
+    // The event is also set when the shuffle fails; the underlying `wait()` then returns
+    // immediately, rethrowing the error.
+    shuffler_.wait();
 }
 
 std::vector<PackedData> ShufflerAsync::extract(shuffler::PartID pid) {
@@ -69,12 +77,18 @@ Actor shuffler(
     std::shared_ptr<Channel> ch_out,
     OpID op_id,
     shuffler::PartID total_num_partitions,
-    shuffler::Shuffler::PartitionOwner partition_owner
+    shuffler::Shuffler::PartitionOwner partition_owner,
+    ReservationContext reservation_context
 ) {
     co_await ctx->executor()->schedule();
     ShutdownAtExit c{ch_in, ch_out};
     ShufflerAsync shuffler_async(
-        ctx, std::move(comm), op_id, total_num_partitions, std::move(partition_owner)
+        ctx,
+        std::move(comm),
+        op_id,
+        total_num_partitions,
+        std::move(partition_owner),
+        reservation_context
     );
 
     while (true) {
@@ -86,7 +100,8 @@ Actor shuffler(
         shuffler_async.insert(std::move(partition_map.data));
     }
 
-    co_await shuffler_async.insert_finished();
+    shuffler_async.insert_finished();
+    co_await shuffler_async.wait();
 
     for (auto pid : shuffler_async.local_partitions()) {
         auto chunks = shuffler_async.extract(pid);

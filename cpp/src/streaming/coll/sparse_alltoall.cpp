@@ -15,7 +15,8 @@ SparseAlltoall::SparseAlltoall(
     std::shared_ptr<Communicator> comm,
     OpID op_id,
     std::vector<Rank> srcs,
-    std::vector<Rank> dsts
+    std::vector<Rank> dsts,
+    ReservationContext reservation_context
 )
     : ctx_{std::move(ctx)},
       exchange_{coll::SparseAlltoall(
@@ -29,14 +30,15 @@ SparseAlltoall::SparseAlltoall(
               // This doesn't resume the frame immediately so we don't have to track
               // completion of this callback with a task_group.
               event_.set(ctx_->executor()->get());
-          }
+          },
+          reservation_context
       )} {}
 
 SparseAlltoall::~SparseAlltoall() noexcept {
     RAPIDSMPF_EXPECTS_FATAL(
         event_.is_set(),
-        "~SparseAlltoall: not all notification tasks complete, did you forget to await "
-        "this->insert_finished()?"
+        "~SparseAlltoall: collective not complete. Call insert_finished() and await "
+        "wait() before destruction, or await aclose() in Python."
     );
 }
 
@@ -52,9 +54,15 @@ void SparseAlltoall::insert(Rank dst, PackedData&& packed_data) {
     exchange_.insert(dst, std::move(packed_data));
 }
 
-coro::task<void> SparseAlltoall::insert_finished() {
+void SparseAlltoall::insert_finished() {
     exchange_.insert_finished();
+}
+
+coro::task<void> SparseAlltoall::wait() {
     co_await event_;
+    // The event is also set when the collective fails; the underlying `wait()` then
+    // returns immediately, rethrowing the error.
+    exchange_.wait();
 }
 
 std::vector<PackedData> SparseAlltoall::extract(Rank src) {

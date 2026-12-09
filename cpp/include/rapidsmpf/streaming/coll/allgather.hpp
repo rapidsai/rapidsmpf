@@ -27,6 +27,10 @@ namespace rapidsmpf::streaming {
  * insert data, the user is responsible for arranging that `insert_finished` is only
  * called after all `insert`ions have completed. A single consumer task should extract
  * data.
+ *
+ * @warning `insert_finished()` must be called and the allgather must have completed,
+ * as signalled by `wait()` or `extract_all()`, before the object is destroyed.
+ * Otherwise destruction terminates the process.
  */
 class AllGather {
   public:
@@ -38,9 +42,14 @@ class AllGather {
      * @param ctx Streaming context
      * @param comm Communicator for the collective operation.
      * @param op_id Unique identifier for the allgather.
+     * @param reservation_context Opaque telemetry attribution token for internal
+     * reservations.
      */
     AllGather(
-        std::shared_ptr<Context> ctx, std::shared_ptr<Communicator> comm, OpID op_id
+        std::shared_ptr<Context> ctx,
+        std::shared_ptr<Communicator> comm,
+        OpID op_id,
+        ReservationContext reservation_context = {}
     );
 
     AllGather(AllGather const&) = delete;
@@ -74,6 +83,21 @@ class AllGather {
 
     /// @copydoc rapidsmpf::coll::AllGather::insert_finished()
     void insert_finished();
+
+    /**
+     * @brief Wait for the allgather to complete on this rank.
+     *
+     * The allgather completes once every rank has called `insert_finished()` and all
+     * data has arrived. After that, the `op_id` may be reused.
+     *
+     * Several coroutines may await `wait()` concurrently, also next to `extract_all()`.
+     *
+     * @return Coroutine that completes when the allgather has completed.
+     *
+     * @throws Rethrows the exception raised on the progress thread on behalf of the
+     * allgather, if it failed.
+     */
+    [[nodiscard]] coro::task<void> wait();
 
     /**
      * @brief Extract all gathered data.
@@ -112,6 +136,8 @@ namespace actor {
  * sequence numbers of the extracted data will be ordered first by rank and then by input
  * sequence number. If no, the sequence number of the extracted chunks will have no
  * relation to any input sequence order.
+ * @param reservation_context Opaque telemetry attribution token for internal
+ * reservations.
  *
  * @return A streaming actor that completes when the allgather is finished and the output
  * channel is drained.
@@ -122,7 +148,8 @@ Actor allgather(
     std::shared_ptr<Channel> ch_in,
     std::shared_ptr<Channel> ch_out,
     OpID op_id,
-    AllGather::Ordered ordered = AllGather::Ordered::YES
+    AllGather::Ordered ordered = AllGather::Ordered::YES,
+    ReservationContext reservation_context = {}
 );
 }  // namespace actor
 }  // namespace rapidsmpf::streaming

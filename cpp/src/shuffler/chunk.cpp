@@ -60,7 +60,8 @@ Chunk Chunk::deserialize(
     std::vector<std::uint8_t> const& msg,
     BufferResource* br,
     bool validate,
-    std::unique_ptr<Buffer> data
+    std::unique_ptr<Buffer> data,
+    ReservationContext reservation_context
 ) {
     if (validate) {
         RAPIDSMPF_EXPECTS(
@@ -99,9 +100,9 @@ Chunk Chunk::deserialize(
         );
         data = br->make_buffer(
             br->stream_pool()->get_stream(),
-            br->reserve_or_fail(data_size, ADDRESSABLE_MEMORY_TYPES)
+            br->reserve_or_fail(data_size, ADDRESSABLE_MEMORY_TYPES, reservation_context)
         );
-        if (rapidsmpf::contains(SPILL_TARGET_MEMORY_TYPES, data->mem_type())) {
+        if (data->mem_type() != MemoryType::DEVICE) {
             br->statistics()->add_bytes_stat("recv-into-host-memory", data_size);
         }
     }
@@ -146,6 +147,12 @@ std::string Chunk::str() const {
     ss << ", expected_num_chunks=" << expected_num_chunks_;
     ss << ", metadata_size=" << metadata_size_;
     ss << ", data_size=" << data_size_;
+    ss << ", data_memory_type=";
+    if (data_) {
+        ss << data_->mem_type();
+    } else {
+        ss << "n/a";
+    }
     ss << ")";
     return ss.str();
 }

@@ -6,10 +6,12 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/content_description.hpp>
@@ -38,10 +40,29 @@ namespace rapidsmpf::streaming {
  */
 class SpillableMessages {
   public:
+    /// @brief Order in which messages are chosen for spilling.
+    enum class SpillOrder : std::uint8_t {
+        EARLIEST_FIRST,  ///< Spill the earliest inserted messages first.
+        LATEST_FIRST  ///< Spill the most recently inserted messages first.
+    };
+
     /// @brief Unique identifier assigned to each message.
     using MessageId = std::uint64_t;
 
-    SpillableMessages() = default;
+    /**
+     * @brief Construct an empty container.
+     *
+     * @param spill_order Order in which `try_spill()` picks
+     * messages. Defaults to earliest inserted first.
+     * @param reservation_context Default telemetry context for messages inserted
+     * without an explicit context.
+     */
+    explicit SpillableMessages(
+        SpillOrder spill_order = SpillOrder::EARLIEST_FIRST,
+        ReservationContext reservation_context = {}
+    )
+        : spill_order_{spill_order}, default_reservation_context_{reservation_context} {}
+
     SpillableMessages(SpillableMessages const&) = delete;
     SpillableMessages& operator=(SpillableMessages const&) = delete;
     SpillableMessages(SpillableMessages&&) noexcept = delete;
@@ -56,6 +77,17 @@ class SpillableMessages {
     [[nodiscard]] MessageId insert(Message&& message);
 
     /**
+     * @brief Insert a new message with an explicit reservation context.
+     *
+     * @param message Message to insert.
+     * @param reservation_context Telemetry context for future spill reservations.
+     * @return Assigned `MessageId` of the inserted message.
+     */
+    [[nodiscard]] MessageId insert(
+        Message&& message, ReservationContext reservation_context
+    );
+
+    /**
      * @brief Extract and remove a message by ID.
      *
      * If the message is currently being spilled, this method blocks until spilling
@@ -65,8 +97,21 @@ class SpillableMessages {
      * @return Extracted `Message` instance.
      *
      * @throws std::out_of_range If the message ID is invalid or was already extracted.
+     * @throws Rethrows the exception of a failed spill of this message, which lost its
+     * payload (see `spill()`). The message is removed nonetheless.
      */
     [[nodiscard]] Message extract(MessageId mid);
+
+    /**
+     * @brief Remove a message without returning it.
+     *
+     * Use this instead of `extract()` to drop a message, e.g. in a fanout purge or a
+     * channel cleanup. A message whose spill failed (see `spill()`) is removed without
+     * an error, and an ID that no longer exists, e.g. after `clear()`, is ignored.
+     *
+     * @param mid Message identifier.
+     */
+    void discard(MessageId mid) noexcept;
 
     /**
      * @brief Create a deep copy of a message without removing it.
@@ -87,26 +132,61 @@ class SpillableMessages {
      * the message identifier is invalid.
      * @throws std::runtime_error If required memory cannot be allocated using
      * the provided reservation.
+     * @throws Rethrows the exception of a failed spill of this message, which lost its
+     * payload (see `spill()`).
      */
     [[nodiscard]] Message copy(MessageId mid, MemoryReservation& reservation);
 
     /**
-     * @brief Spill a message's device memory to host memory.
+     * @brief Spill a message's memory of type @p mem_type to the lower memory types.
      *
-     * Performs an in-place deep copy of the message's payload from device to
-     * host memory using the specified buffer resource.
+     * Moves the message in-place into the first memory type in
+     * `preference_lt(mem_type, MEMORY_TYPES)` that has room for it.
+     *
+     * @note `Message::move()` moves the whole message, so a message with content in
+     * several memory types (e.g. device and host) that is spilled from `HOST` also
+     * moves its device content to the target.
      *
      * If the message is currently being accessed by another thread, is already
      * spilled, not spillable, or does not exist, the operation returns immediately
      * without spilling.
      *
+     * If the move throws, e.g. because the allocation in the target memory type fails,
+     * the exception is rethrown. `Message::move()` leaves the message empty in that case,
+     * so its payload is lost: the error is recorded and rethrown by `extract()` and
+     * `copy()` of this message, rather than handing out an empty message, and the
+     * message is not spilled again. `discard()` removes such a message without an
+     * error.
+     *
      * @param mid Message identifier. If the message does not exist, zero is returned.
      * @param br Buffer resource used for allocations during the spill operation.
-     * @return Number of bytes released from device memory (0 if nothing was spilled).
-     *
-     * @throws std::runtime_error If there is insufficient host memory to reserve.
+     * @param mem_type The memory type to spill from.
+     * @return Number of bytes released from @p mem_type (0 if nothing was spilled, e.g.
+     * when no target has room).
      */
-    [[nodiscard]] std::size_t spill(MessageId mid, BufferResource* br) const;
+    [[nodiscard]] std::size_t spill(
+        MessageId mid, BufferResource* br, MemoryType mem_type = MemoryType::DEVICE
+    ) const;
+
+    /**
+     * @brief Spill messages until the target amount of memory has been released.
+     *
+     * Messages are spilled in the order given by the `SpillOrder` passed at
+     * construction (earliest inserted first by default). The function stops once
+     * the cumulative amount of spilled memory reaches or exceeds `amount`, or when no
+     * further spillable messages remain.
+     *
+     * @param br Buffer resource used for spill allocations.
+     * @param amount Target number of bytes to spill.
+     * @param mem_type The memory type to spill from.
+     * @return The total number of bytes actually spilled.
+     *
+     * @todo Support additional spilling strategies (e.g., size-based or
+     * priority-based).
+     */
+    [[nodiscard]] std::size_t try_spill(
+        BufferResource* br, std::size_t amount, MemoryType mem_type
+    ) const;
 
     /**
      * @brief Get a snapshot of current messages' content descriptions.
@@ -159,17 +239,21 @@ class SpillableMessages {
     struct Item {
         mutable std::mutex mutex;
         std::optional<Message> message;
+        ReservationContext reservation_context;
+        /// @brief Set if a spill of `message` failed and lost its payload.
+        std::exception_ptr spill_error{};
 
-        Item() noexcept = default;
-
-        Item(Message&& message) : message(std::move(message)) {}
+        Item(Message&& message, ReservationContext reservation_context)
+            : message(std::move(message)), reservation_context(reservation_context) {}
     };
 
     // Never lock the global mutex and an item's mutex at the same time!
     mutable std::mutex global_mutex_;
+    SpillOrder spill_order_;
     MessageId counter_{0};
     std::unordered_map<MessageId, std::shared_ptr<Item>> items_;
     mutable std::map<MessageId, ContentDescription> content_descriptions_;
+    ReservationContext default_reservation_context_;
 };
 
 }  // namespace rapidsmpf::streaming

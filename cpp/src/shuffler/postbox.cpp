@@ -11,8 +11,18 @@
 #include <rapidsmpf/shuffler/chunk.hpp>
 #include <rapidsmpf/shuffler/postbox.hpp>
 #include <rapidsmpf/utils/misc.hpp>
+#include <rapidsmpf/utils/string.hpp>
 
 namespace rapidsmpf::shuffler::detail {
+
+namespace {
+
+/// @brief Whether a chunk has a non-empty data buffer (e.g. not a control message).
+bool has_data(Chunk const& chunk) {
+    return chunk.data_size() > 0 && chunk.is_data_buffer_set();
+}
+
+}  // namespace
 
 void ChunksToSend::insert(std::unique_ptr<Chunk> c) {
     std::lock_guard lock(mutex_);
@@ -52,6 +62,9 @@ std::string ChunksToSend::str() const {
 void ReceivedChunks::insert(Chunk&& chunk) {
     auto key = chunk.part_id();
     std::lock_guard const lock(mutex_);
+    if (has_data(chunk)) {
+        data_sizes_[chunk.data_memory_type()] += chunk.data_size();
+    }
     pigeonhole_[key].emplace_back(std::move(chunk));
 }
 
@@ -62,7 +75,13 @@ bool ReceivedChunks::is_empty(PartID pid) const {
 
 std::vector<Chunk> ReceivedChunks::extract(PartID pid) {
     std::lock_guard const lock(mutex_);
-    return extract_value(pigeonhole_, pid);
+    auto chunks = extract_value(pigeonhole_, pid);
+    for (auto const& chunk : chunks) {
+        if (has_data(chunk)) {
+            data_sizes_[chunk.data_memory_type()] -= chunk.data_size();
+        }
+    }
+    return chunks;
 }
 
 bool ReceivedChunks::empty() const {
@@ -70,21 +89,48 @@ bool ReceivedChunks::empty() const {
     return pigeonhole_.empty();
 }
 
-std::size_t ReceivedChunks::spill(BufferResource* br, std::size_t amount) {
+std::size_t ReceivedChunks::data_size(MemoryType mem_type) const {
+    std::lock_guard const lock(mutex_);
+    return data_sizes_[mem_type];
+}
+
+std::size_t ReceivedChunks::spill(
+    BufferResource* br,
+    std::size_t amount,
+    MemoryType mem_type,
+    ReservationContext reservation_context
+) {
     RAPIDSMPF_NVTX_FUNC_RANGE(amount);
-    std::lock_guard lock(mutex_);
+    std::lock_guard const lock(mutex_);
+    auto const spill_targets = preference_lt(mem_type, MEMORY_TYPES);
+    // Return early if there is no data to spill from `mem_type` or nowhere to spill to.
+    if (data_sizes_[mem_type] == 0 || spill_targets.empty()) {
+        return 0;
+    }
     // TODO: use a clever strategy to decided which chunks to spill.
     std::size_t total_spilled{0};
     for (auto& [_, chunks] : pigeonhole_) {
         for (auto& chunk : chunks) {
-            auto const size = chunk.data_size();
-            if (size == 0 || !chunk.is_data_buffer_set()
-                || chunk.data_memory_type() != MemoryType::DEVICE)
-            {
+            if (!has_data(chunk) || chunk.data_memory_type() != mem_type) {
                 continue;
             }
-            auto reservation = br->reserve_or_fail(size, SPILL_TARGET_MEMORY_TYPES);
-            chunk.set_data_buffer(br->move(chunk.release_data_buffer(), reservation));
+            auto const size = chunk.data_size();
+            auto reservation = br->try_reserve(size, spill_targets, reservation_context);
+            if (!reservation) {
+                continue;  // No target has room, leave the chunk where it is.
+            }
+            // `move()` leaves `data` unchanged if it throws, so put it back to keep the
+            // chunk and `data_sizes_` consistent, and let the caller decide what to do.
+            auto data = chunk.release_data_buffer();
+            try {
+                data = br->move(std::move(data), *reservation);
+            } catch (...) {
+                chunk.set_data_buffer(std::move(data));
+                throw;
+            }
+            chunk.set_data_buffer(std::move(data));
+            data_sizes_[mem_type] -= size;
+            data_sizes_[chunk.data_memory_type()] += size;
             if ((total_spilled += size) >= amount) {
                 break;
             }
@@ -111,7 +157,11 @@ std::string ReceivedChunks::str() const {
         }
         ss << "\b\b], ";
     }
-    ss << "\b\b)";
+    ss << "data_sizes={";
+    for (auto mem_type : MEMORY_TYPES) {
+        ss << mem_type << "=" << format_nbytes(data_sizes_[mem_type]) << ", ";
+    }
+    ss << "\b\b})";
     return ss.str();
 }
 
