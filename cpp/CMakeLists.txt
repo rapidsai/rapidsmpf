@@ -189,6 +189,7 @@ add_library(
   src/bootstrap/utils.cpp
   src/communicator/communicator.cpp
   src/communicator/metadata_payload_exchange/core.cpp
+  src/communicator/metadata_payload_exchange/disk_handoff.cpp
   src/communicator/metadata_payload_exchange/tag.cpp
   src/communicator/single.cpp
   src/config.cpp

@@ -16,6 +16,7 @@
 
 #include <rapidsmpf/coll/allgather.hpp>
 #include <rapidsmpf/communicator/communicator.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/disk_handoff.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
 #include <rapidsmpf/detail/progress_error.hpp>
 #include <rapidsmpf/error.hpp>
@@ -173,14 +174,17 @@ AllGather::AllGather(
         peers.insert((comm_->rank() + comm_->nranks() - 1) % comm_->nranks());
     }
     // Received chunks are forwarded, so forced receives are not moved to disk.
-    exchange_ = std::make_unique<communicator::TagMetadataPayloadExchange>(
-        comm_,
-        op_id,
-        std::vector<Rank>(peers.begin(), peers.end()),
-        communicator::MetadataPayloadExchange::ReceiveBufferPolicy{
-            .allocate = communicator::HeadroomRequestingAllocator{reservation_context}
-        },
-        br_->memory_reserve_timeout(),
+    exchange_ = communicator::with_disk_handoff(
+        std::make_unique<communicator::TagMetadataPayloadExchange>(
+            comm_,
+            op_id,
+            std::vector<Rank>(peers.begin(), peers.end()),
+            communicator::MetadataPayloadExchange::ReceiveBufferPolicy{
+                .allocate = communicator::HeadroomRequestingAllocator{reservation_context}
+            },
+            br_->memory_reserve_timeout(),
+            br_
+        ),
         br_
     );
     spill_function_id_ = br_->spill_manager().add_spill_function(

@@ -415,4 +415,23 @@ class RankTopology {
     std::size_t local_rank_idx_{0};
 };
 
+/**
+ * @brief Build the rank topology collectively and attach it to a buffer resource.
+ *
+ * Collective over @p comm (see `RankTopology::create()`). Metadata-payload exchanges
+ * created afterwards with @p br hand DISK payloads over by moving their files into the
+ * spill directory of ranks that can access it (see
+ * `BufferResource::set_rank_topology()`).
+ *
+ * @param comm The communicator; every rank must call this.
+ * @param br The buffer resource whose spill files the topology describes.
+ * @param op_id The OpID of the allgather (see `RankTopology::create()`).
+ * @return The attached topology.
+ */
+std::shared_ptr<RankTopology const> create_and_attach_rank_topology(
+    std::shared_ptr<Communicator> const& comm,
+    std::shared_ptr<BufferResource> const& br,
+    OpID op_id = 0
+);
+
 }  // namespace rapidsmpf
