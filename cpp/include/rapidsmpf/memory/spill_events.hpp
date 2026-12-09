@@ -14,14 +14,14 @@
 namespace rapidsmpf {
 
 /**
- * @brief Why a spill happened.
+ * @brief Why a spill or unspill happened.
  *
- * `SHUFFLE_PLACEMENT` and `FORCED_RECEIVE` move data as it arrives, the other reasons
- * evict data that was already stored. The reason does not decide attribution, see
- * `SpillEvent::trigger`.
+ * `SHUFFLE_PLACEMENT` and `FORCED_RECEIVE` move data as it arrives. The
+ * other named reasons evict data that was already stored. Unspills currently use
+ * `UNKNOWN`. The reason does not decide attribution, see `SpillEvent::trigger`.
  */
 enum class SpillReason : std::uint8_t {
-    UNKNOWN,  ///< Not given by the initiator, e.g. a direct `SpillManager::spill()`.
+    UNKNOWN,  ///< No reason given, e.g. an unspill or a direct `SpillManager::spill()`.
     DEVICE_RESERVATION,  ///< Making room for `reserve_device_memory_and_spill()`.
     SHUFFLE_HEADROOM,  ///< Making device headroom after `Shuffler::insert()`.
     SHUFFLE_PLACEMENT,  ///< Placing an incoming shuffle chunk outside device memory.
@@ -72,7 +72,8 @@ constexpr char const* to_string(SpillReason reason) noexcept {
  * host, may still be in flight on its CUDA stream.
  *
  * One event is recorded per source memory type released by a successful eviction or
- * placement. A move that releases several source types, e.g. a message whose device
+ * placement, or for a committed unspill. Unspills have a non-device source and a device
+ * destination. A move that releases several source types, e.g. a message whose device
  * and host content both go to disk, records one event per source type with the same
  * timestamps.
  *
@@ -101,7 +102,7 @@ struct SpillEvent {
 class BufferResource;
 
 /**
- * @brief Records the spills of one spill request, bound to its reason and trigger.
+ * @brief Records spills or unspills, bound to their reason and trigger.
  *
  * This class exists to connect the initiator of the spill (who knows why it
  * happens and who caused it) with the container that moves the data (who holds
@@ -113,21 +114,22 @@ class BufferResource;
  * the data they move. All the built-in spill paths do this, and registered
  * spill callbacks must do so too.
  *
- * Not all moves are spills, and so won't record a spill event:
+ * Unspill operations also record at the caller's commit point, once per source tier
+ * released, e.g. after all partitions in `unspill_partitions()` are restored.
+ * Disk-to-device send staging is also recorded. The destination reservation supplies
+ * the trigger, and the owner is unattributed when the operation does not know who
+ * held the source. Unspills share the spill event cap and drop count.
  *
- * 1. `BufferResource::move()` does not invoke the recorder when it "moves" a buffer
- *    between memory types that are already in the same tier.
- * 2. `unspill_partitions()` restores data to the device, and does not record a spill.
- * 3. `BufferResource::ensure_memory_type()` stages disk-backed data for sending without
- *    recording a spill.
- * 4. A receive that lands directly in host or pinned host memory because device
- *    memory has no room is an initial allocation, not a move, and produces no
- *    spill event.
+ * The low-level `BufferResource::move()` does not record these events itself.
+ * Same-tier moves, copies that retain the source, failed operations, and send
+ * staging that ends on host or pinned host do not produce events. A receive that
+ * lands directly in host or pinned host memory because device memory has no room
+ * is an initial allocation, not a move, and also produces no event.
  */
 class SpillRecorder {
   public:
-    /// @brief The part of a committed spill reported by the container that moved the
-    /// data, before converting its timestamps to Unix time.
+    /// @brief The details of a committed move, before converting its timestamps
+    /// to Unix time.
     struct Move {
         /// The context of the container that held the data, or unattributed.
         ReservationContext owner{};
@@ -151,13 +153,13 @@ class SpillRecorder {
         : br_{&br}, cause_{cause} {}
 
     /**
-     * @brief Record a committed spill of buffered data.
+     * @brief Record a committed spill or unspill of buffered data.
      *
      * Called once per source memory type released by a successful eviction or
-     * placement. Does nothing if recording is disabled, `move.bytes` is zero, or
-     * `move.end` is before the current recording session started. A full event vector
-     * or a failed append is counted as a dropped spill event and never affects the
-     * spill itself.
+     * placement, or for a committed unspill. Does nothing if recording is disabled,
+     * `move.bytes` is zero, or `move.end` is before the current session started.
+     * A full event vector or a failed append is counted as a dropped spill event
+     * and never affects the move itself.
      *
      * @param move The committed move. When a move releases several source memory
      * types, report each of them with the same start and end times.

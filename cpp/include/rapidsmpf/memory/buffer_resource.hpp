@@ -701,6 +701,8 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      *
      * If the Buffer already resides in the target memory type, a cheap move is performed.
      * Otherwise, the Buffer is copied to the target memory using its own CUDA stream.
+     * This primitive does not record spill or unspill events; the caller records
+     * them when the enclosing operation commits.
      *
      * @param buffer Buffer to move. Only consumed on success: if the move throws, e.g.
      * because the allocation in the target memory type or the copy fails, @p buffer and
@@ -725,6 +727,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * If none of them fits, the last memory type is overbooked if
      * `allow_overbooking_by_default()` allows it. The move may block the calling
      * thread.
+     * Staging nonempty data into device memory records an unspill on success.
      *
      * @param buffer The buffer. Must not be `nullptr`. Only consumed on success, so a
      * caller-owned `unique_ptr` is unchanged if the move throws. A temporary still

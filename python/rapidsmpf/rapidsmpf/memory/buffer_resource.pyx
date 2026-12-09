@@ -222,9 +222,10 @@ cdef class SpillEvent:
         Why the move happened.
     trigger
         Who caused the move. Unattributed on background threads and when the
-        initiator of the spill gave none.
+        initiator gave none. For an unspill, this is the destination
+        reservation's context.
     owner
-        Who held the moved data.
+        Who held the moved data, if known. For an unspill, this is unattributed.
     source_type
         Memory type the data was released from.
     destination_type
@@ -403,9 +404,11 @@ cdef class MemoryEventBatch:
     dropped_reservation_event_count
         Number of reservation events that could not be recorded.
     spill_events
-        Recorded spill events, in recording order.
+        Recorded spills and device unspills, in recording order.
+        Multi-buffer unspill operations report one event per source
+        tier after the operation succeeds.
     dropped_spill_event_count
-        Number of spill events that could not be recorded.
+        Number of spill and unspill events that could not be recorded.
     """
 
     def __init__(

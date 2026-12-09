@@ -53,6 +53,9 @@ std::vector<PackedData> spill_partitions(
  * If insufficient device memory is available, the buffer resource's spill manager is
  * invoked to free memory. If overbooking occurs and spilling fails to reclaim enough
  * memory, behavior depends on the `allow_overbooking` flag.
+ * Once all partitions are restored, one unspill event is recorded per source tier
+ * that released bytes (if recording is enabled). If a move throws, earlier moves are
+ * not rolled back, but the failed restore emits no unspill events.
  *
  * @param partitions The partitions to unspill, potentially containing host- or
  * disk-resident data.
@@ -60,7 +63,7 @@ std::vector<PackedData> spill_partitions(
  * @param allow_overbooking If false, ensures enough memory is freed to satisfy the
  * reservation; otherwise, allows overbooking even if spilling was insufficient.
  * @param reservation_context Opaque telemetry attribution token for the unspill
- * reservation.
+ * reservation and the trigger of the recorded unspill events.
  *
  * @return A vector of `PackedData`, each with a buffer in device memory.
  *

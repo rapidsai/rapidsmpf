@@ -6,6 +6,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -233,24 +235,28 @@ TEST(SpillEvents, SpillFromPriorSessionIsNotRecorded) {
 TEST(SpillEvents, SpillEventCapIsIndependent) {
     auto br = make_resource(2);
     EXPECT_EQ(br->max_spill_events(), 2);
+    auto stream = br->stream_pool()->get_stream();
+    std::vector<PackedData> partitions;
+    partitions.push_back(generate_packed_data(2, 0, stream, *br, MemoryType::HOST));
     br->start_memory_event_recording();
-    auto reservation = br->reserve_or_fail(100, MemoryType::DEVICE);
-    for (int i = 0; i < 3; ++i) {
-        record(*br, {});
-    }
+    record(*br, {});
+    partitions =
+        unspill_partitions(std::move(partitions), br.get(), AllowOverbooking::NO);
+    record(*br, {});
     auto drained = br->drain_memory_events();
-    EXPECT_EQ(drained.reservation_events.size(), 1);
+    EXPECT_EQ(drained.reservation_events.size(), 2);
     EXPECT_EQ(drained.dropped_reservation_event_count, 0);
-    EXPECT_EQ(drained.spill_events.size(), 2);
+    ASSERT_EQ(drained.spill_events.size(), 2);
+    EXPECT_EQ(drained.spill_events[0].destination_type, MemoryType::HOST);
+    EXPECT_EQ(drained.spill_events[1].destination_type, MemoryType::DEVICE);
     EXPECT_EQ(drained.dropped_spill_event_count, 1);
 
     // Draining frees space and resets the dropped count.
     record(*br, {});
-    reservation.clear();
     auto final = br->stop_memory_event_recording();
     EXPECT_EQ(final.spill_events.size(), 1);
     EXPECT_EQ(final.dropped_spill_event_count, 0);
-    EXPECT_EQ(final.reservation_events.size(), 1);
+    EXPECT_TRUE(final.reservation_events.empty());
 }
 
 TEST(SpillEvents, DeviceReservationAttributesTrigger) {
@@ -323,23 +329,25 @@ TEST(SpillEvents, PeriodicSpillHasNoTrigger) {
     EXPECT_EQ(batch.spill_events[0].owner, holder);
 }
 
-TEST(SpillEvents, SpillPartitionsRecordsOwner) {
+TEST(SpillEvents, PartitionRoundTripRecordsBothDirections) {
     auto br = make_resource();
     auto const owner = ReservationContextCreator{}.create();
+    auto const requester = ReservationContextCreator{}.create();
     auto stream = br->stream_pool()->get_stream();
     std::vector<PackedData> partitions;
     partitions.push_back(generate_packed_data(10, 0, stream, *br));
     partitions.push_back(generate_packed_data(20, 0, stream, *br, MemoryType::HOST));
     auto const device_bytes = partitions[0].data->size;
+    auto const host_bytes = partitions[1].data->size;
 
     br->start_memory_event_recording();
     partitions = spill_partitions(std::move(partitions), br.get(), owner);
-    // Unspilling promotes data back to the device, which is not a spill.
-    partitions =
-        unspill_partitions(std::move(partitions), br.get(), AllowOverbooking::YES, owner);
+    partitions = unspill_partitions(
+        std::move(partitions), br.get(), AllowOverbooking::NO, requester
+    );
     auto batch = br->stop_memory_event_recording();
 
-    ASSERT_EQ(batch.spill_events.size(), 1);
+    ASSERT_EQ(batch.spill_events.size(), 2);
     auto const& event = batch.spill_events[0];
     EXPECT_EQ(event.reason, SpillReason::UNKNOWN);
     EXPECT_EQ(event.trigger, owner);
@@ -347,6 +355,93 @@ TEST(SpillEvents, SpillPartitionsRecordsOwner) {
     EXPECT_EQ(event.source_type, MemoryType::DEVICE);
     EXPECT_EQ(event.destination_type, MemoryType::HOST);
     EXPECT_EQ(event.bytes, device_bytes);
+    auto const& unspill = batch.spill_events[1];
+    EXPECT_EQ(unspill.reason, SpillReason::UNKNOWN);
+    EXPECT_EQ(unspill.trigger, requester);
+    EXPECT_FALSE(unspill.owner.is_attributed());
+    EXPECT_EQ(unspill.source_type, MemoryType::HOST);
+    EXPECT_EQ(unspill.destination_type, MemoryType::DEVICE);
+    EXPECT_EQ(unspill.bytes, device_bytes + host_bytes);
+    EXPECT_GE(unspill.start_ns, event.end_ns);
+    EXPECT_GE(unspill.end_ns, unspill.start_ns);
+}
+
+TEST(SpillEvents, UnspillPartitionsDoesNotRecordPartialRestore) {
+    auto br = make_resource();
+    auto stream = br->stream_pool()->get_stream();
+    std::vector<PackedData> partitions;
+    partitions.push_back(generate_packed_data(8, 0, stream, *br, MemoryType::HOST));
+    partitions.push_back(generate_packed_data(8, 1, stream, *br, MemoryType::HOST));
+    std::ignore = partitions.back().data->exclusive_data_access();
+
+    br->start_memory_event_recording();
+    EXPECT_THROW(
+        std::ignore =
+            unspill_partitions(std::move(partitions), br.get(), AllowOverbooking::NO),
+        std::logic_error
+    );
+    partitions.back().data->unlock();
+    EXPECT_EQ(partitions.front().data->mem_type(), MemoryType::DEVICE);
+    EXPECT_EQ(partitions.back().data->mem_type(), MemoryType::HOST);
+    EXPECT_TRUE(br->drain_memory_events().spill_events.empty());
+
+    auto const remaining_bytes = partitions.back().data->size;
+    partitions =
+        unspill_partitions(std::move(partitions), br.get(), AllowOverbooking::NO);
+    auto const batch = br->stop_memory_event_recording();
+    ASSERT_EQ(batch.spill_events.size(), 1);
+    EXPECT_EQ(batch.spill_events.front().bytes, remaining_bytes);
+}
+
+TEST(SpillEvents, UnspillAggregatesBySourceAfterEviction) {
+    TempDir spill_dir;
+    auto br = create_br(spill_dir.path());
+    br->set_memory_limit(MemoryType::DEVICE, 1024);
+    auto const holder = ReservationContextCreator{}.create();
+    auto const requester = ReservationContextCreator{}.create();
+    auto stream = br->stream_pool()->get_stream();
+    // The existing data fills the 1024-byte device limit.
+    std::vector<PackedData> held;
+    held.push_back(generate_packed_data(256, 0, stream, *br));
+    std::vector<PackedData> incoming;
+    incoming.push_back(generate_packed_data(8, 0, stream, *br, MemoryType::HOST));
+    incoming.push_back(generate_packed_data(8, 1, stream, *br, MemoryType::HOST));
+    incoming.push_back(generate_packed_data(8, 2, stream, *br, MemoryType::DISK));
+    auto const nbytes = incoming.front().data->size;
+    auto const fid = br->spill_manager().add_spill_function(
+        [&](std::size_t, MemoryType, SpillRecorder const& recorder) {
+            auto const freed = held.front().data->size;
+            held = spill_partitions(std::move(held), br.get(), holder, &recorder);
+            return freed;
+        },
+        0
+    );
+
+    br->start_memory_event_recording();
+    incoming = unspill_partitions(
+        std::move(incoming), br.get(), AllowOverbooking::NO, requester
+    );
+    auto const batch = br->stop_memory_event_recording();
+    br->spill_manager().remove_spill_function(fid);
+
+    ASSERT_EQ(batch.spill_events.size(), 3);
+    auto const& spill = batch.spill_events[0];
+    EXPECT_EQ(spill.reason, SpillReason::DEVICE_RESERVATION);
+    EXPECT_EQ(spill.trigger, requester);
+    EXPECT_EQ(spill.owner, holder);
+    auto const& host = batch.spill_events[1];
+    auto const& disk = batch.spill_events[2];
+    EXPECT_EQ(host.source_type, MemoryType::HOST);
+    EXPECT_EQ(host.bytes, 2 * nbytes);
+    EXPECT_EQ(disk.source_type, MemoryType::DISK);
+    EXPECT_EQ(disk.bytes, nbytes);
+    for (auto const* unspill : {&host, &disk}) {
+        EXPECT_EQ(unspill->trigger, requester);
+        EXPECT_EQ(unspill->destination_type, MemoryType::DEVICE);
+        EXPECT_GE(unspill->start_ns, spill.end_ns);
+    }
+    EXPECT_EQ(host.start_ns, disk.start_ns);
+    EXPECT_EQ(host.end_ns, disk.end_ns);
 }
 
 TEST(SpillEvents, SpillPartitionsUsesRecorder) {

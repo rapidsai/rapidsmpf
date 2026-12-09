@@ -21,9 +21,9 @@ struct MemoryEventBatch {
     /// reservation's creation event was dropped are not counted, so this is a lower
     /// bound on the missing events.
     std::uint64_t dropped_reservation_event_count{0};
-    std::vector<SpillEvent> spill_events;  ///< Recorded spills.
+    std::vector<SpillEvent> spill_events;  ///< Recorded spills and device unspills.
     /// Spill events dropped (cap reached or append failed); nonzero means
-    /// `spill_events` is incomplete. Dropping an event never affects the spill.
+    /// `spill_events` is incomplete. Dropping an event never affects the move.
     std::uint64_t dropped_spill_event_count{0};
 };
 
@@ -49,7 +49,8 @@ namespace detail {
  *   whose creation event was dropped (cap reached or append failed) remembers no
  *   session, so its release is skipped too. A release is never recorded without
  *   a corresponding reservation, but a reservation might be recorded without a release.
- * - Producers append one `SpillEvent` per source memory type of a committed spill.
+ * - Producers append one `SpillEvent` per source memory type of a committed spill
+ *   or device unspill. Both count toward the same cap.
  * - `drain_memory_events()` swaps both event vectors out and zeroes both dropped
  *   counts, keeping the session (and its `id`) active. Draining is how callers free
  *   space under the `max_reservation_events` and `max_spill_events` caps.

@@ -60,10 +60,12 @@ std::vector<PackedData> unspill_partitions(
     AllowOverbooking allow_overbooking,
     ReservationContext reservation_context
 ) {
-    // Sum the total size of all packed data not in device memory already.
+    PerMemoryType<std::size_t> source_bytes;
     std::size_t non_device_size{0};
     for (auto& [_, data] : partitions) {
-        if (data->mem_type() != MemoryType::DEVICE) {
+        auto const source = data->mem_type();
+        if (source != MemoryType::DEVICE) {
+            source_bytes[source] += data->size;
             non_device_size += data->size;
         }
     }
@@ -72,9 +74,23 @@ std::vector<PackedData> unspill_partitions(
     auto reservation = br->reserve_device_memory_and_spill(
         non_device_size, allow_overbooking, reservation_context
     );
+    auto const start = std::chrono::steady_clock::now();
     for (auto& [_, data] : partitions) {
         if (data->mem_type() != MemoryType::DEVICE) {
             data = br->move(std::move(data), reservation);
+        }
+    }
+    auto const end = std::chrono::steady_clock::now();
+    SpillRecorder const recorder{*br, {.trigger = reservation_context}};
+    for (auto const source : MEMORY_TYPES) {
+        if (source_bytes[source] > 0) {
+            recorder.record({
+                .source_type = source,
+                .destination_type = MemoryType::DEVICE,
+                .bytes = source_bytes[source],
+                .start = start,
+                .end = end,
+            });
         }
     }
 

@@ -567,6 +567,8 @@ TEST(BufferResource, EnsureMemoryTypeTriesInReverseOrder) {
         return move_to_disk(create_packed_data(metadata, payload, stream, br.get()), *br)
             .data;
     };
+    auto const requester = ReservationContextCreator{}.create();
+    br->start_memory_event_recording();
 
     // Host memory is tried first, even though device memory fits.
     auto ret = br->ensure_memory_type(make_disk_data(), ADDRESSABLE_MEMORY_TYPES);
@@ -574,7 +576,7 @@ TEST(BufferResource, EnsureMemoryTypeTriesInReverseOrder) {
 
     // Without host memory, device memory is next. Pinned memory is disabled.
     br->set_memory_limit(MemoryType::HOST, 0);
-    ret = br->ensure_memory_type(make_disk_data(), ADDRESSABLE_MEMORY_TYPES);
+    ret = br->ensure_memory_type(make_disk_data(), ADDRESSABLE_MEMORY_TYPES, requester);
     EXPECT_EQ(ret->mem_type(), MemoryType::DEVICE);
 
     // Without any memory, the last memory type is overbooked.
@@ -587,6 +589,16 @@ TEST(BufferResource, EnsureMemoryTypeTriesInReverseOrder) {
     EXPECT_EQ(
         br->move_to_host_buffer(std::move(ret), host_res)->copy_to_uint8_vector(), payload
     );
+
+    auto const batch = br->stop_memory_event_recording();
+    // Only the disk-to-device fallback records an event.
+    ASSERT_EQ(batch.spill_events.size(), 1);
+    auto const& unspill = batch.spill_events.front();
+    EXPECT_EQ(unspill.source_type, MemoryType::DISK);
+    EXPECT_EQ(unspill.destination_type, MemoryType::DEVICE);
+    EXPECT_EQ(unspill.trigger, requester);
+    EXPECT_FALSE(unspill.owner.is_attributed());
+    EXPECT_EQ(unspill.bytes, payload.size());
 }
 
 TEST(BufferResource, EnsureMemoryTypeRecordsReservationContext) {
@@ -711,12 +723,14 @@ TEST(BufferResource, MoveKeepsTheSourceIfTheDeviceAllocationFails) {
     auto host_res = br->reserve_or_fail(size, MemoryType::HOST);
     auto data = br->make_buffer(size, stream, host_res);
     auto const* const source = data.get();
+    br->start_memory_event_recording();
     auto device_res = br->reserve_or_fail(size, MemoryType::DEVICE);
 
     EXPECT_THROW(std::ignore = br->move(std::move(data), device_res), rmm::out_of_memory);
     ASSERT_EQ(data.get(), source);
     EXPECT_EQ(data->mem_type(), MemoryType::HOST);
     EXPECT_EQ(device_res.size(), size);
+    EXPECT_TRUE(br->stop_memory_event_recording().spill_events.empty());
 }
 
 TEST(BufferResource, MoveKeepsTheSourceIfTheDiskAllocationFails) {

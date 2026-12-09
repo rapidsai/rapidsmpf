@@ -50,7 +50,7 @@ def test_unspill_reservation_context_is_recorded(
 ) -> None:
     br = BufferResource(device_mr)
     spilled = spill_partitions(
-        [generate_packed_data(10, 0, stream, br)],
+        [generate_packed_data(n, 0, stream, br) for n in (10, 20)],
         br=br,
     )
     br.start_memory_event_recording()
@@ -62,7 +62,7 @@ def test_unspill_reservation_context_is_recorded(
         allow_overbooking=False,
         reservation_context=reservation_context,
     )
-    assert len(unspilled) == 1
+    assert len(unspilled) == 2
     batch = br.drain_memory_events()
     assert batch.dropped_reservation_event_count == 0
     deltas = [
@@ -73,36 +73,52 @@ def test_unspill_reservation_context_is_recorded(
     assert any(delta > 0 for delta in deltas)
     assert any(delta < 0 for delta in deltas)
     assert sum(deltas) == 0
+    (unspill,) = batch.spill_events
+    assert unspill.source_type == MemoryType.HOST
+    assert unspill.destination_type == MemoryType.DEVICE
+    assert unspill.trigger == reservation_context
+    assert unspill.bytes == sum(delta for delta in deltas if delta > 0)
     final = br.stop_memory_event_recording()
     assert final.reservation_events == []
     assert final.dropped_reservation_event_count == 0
 
 
-def test_spill_partitions_records_spill_events(
+def test_spill_and_unspill_partitions_record_both_directions(
     device_mr: rmm.mr.CudaMemoryResource,
     stream: Stream,
 ) -> None:
-    br = BufferResource(device_mr)
+    br = BufferResource(device_mr, periodic_spill_check=None)
     owner = ReservationContextCreator().create()
+    requester = ReservationContextCreator().create()
     partitions = [generate_packed_data(10, 0, stream, br)]
     br.start_memory_event_recording()
     spilled = spill_partitions(partitions, br=br, reservation_context=owner)
-    # Promoting data back to device memory is not a spill.
     unspill_partitions(
-        spilled, br=br, allow_overbooking=False, reservation_context=owner
+        spilled, br=br, allow_overbooking=False, reservation_context=requester
     )
     batch = br.stop_memory_event_recording()
 
     assert batch.dropped_spill_event_count == 0
-    (event,) = batch.spill_events
-    assert event.reason == SpillReason.UNKNOWN
-    assert event.trigger == owner
-    assert event.owner == owner
-    assert event.source_type == MemoryType.DEVICE
-    assert event.destination_type == MemoryType.HOST
-    # The spill moves exactly what `spill_partitions` reserved for it.
-    assert event.bytes == batch.reservation_events[0].byte_delta > 0
-    assert 0 < event.start_ns <= event.end_ns
+    spill, unspill = batch.spill_events
+    assert spill.reason == SpillReason.UNKNOWN
+    assert spill.trigger == owner
+    assert spill.owner == owner
+    assert spill.source_type == MemoryType.DEVICE
+    assert spill.destination_type == MemoryType.HOST
+    assert unspill.reason == SpillReason.UNKNOWN
+    assert unspill.trigger == requester
+    assert not unspill.owner.is_attributed
+    assert unspill.source_type == MemoryType.HOST
+    assert unspill.destination_type == MemoryType.DEVICE
+    (device_reservation,) = (
+        event
+        for event in batch.reservation_events
+        if event.memory_type == MemoryType.DEVICE and event.byte_delta > 0
+    )
+    assert device_reservation.reservation_context == requester
+    assert 0 < spill.start_ns <= spill.end_ns <= unspill.start_ns <= unspill.end_ns
+    assert device_reservation.timestamp_ns <= unspill.start_ns
+    assert spill.bytes == unspill.bytes == device_reservation.byte_delta > 0
 
 
 def test_python_spill_function_receives_recorder(

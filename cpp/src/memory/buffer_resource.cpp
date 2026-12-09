@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <optional>
 #include <ranges>
@@ -25,6 +26,7 @@
 #include <rapidsmpf/memory/host_buffer.hpp>
 #include <rapidsmpf/memory/host_memory_resource.hpp>
 #include <rapidsmpf/memory/resource_types.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/stream_ordered_timing.hpp>
 #include <rapidsmpf/utils/string.hpp>
 
@@ -544,7 +546,20 @@ std::unique_ptr<Buffer> BufferResource::ensure_memory_type(
             )
                 .first;
     }
-    return move(std::move(buffer), *res);
+    if (res->mem_type() != MemoryType::DEVICE) {
+        return move(std::move(buffer), *res);
+    }
+
+    auto const source = buffer->mem_type();
+    auto const start = std::chrono::steady_clock::now();
+    auto staged = move(std::move(buffer), *res);
+    SpillRecorder{*this, {.trigger = reservation_context}}.record({
+        .source_type = source,
+        .destination_type = MemoryType::DEVICE,
+        .bytes = staged->size,
+        .start = start,
+    });
+    return staged;
 }
 
 std::unique_ptr<rmm::device_buffer> BufferResource::move_to_device_buffer(
