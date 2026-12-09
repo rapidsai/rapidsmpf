@@ -120,7 +120,7 @@ class DiskResource : public BackRefMixin<BufferResource> {
      * @return Number of bytes transferred. The caller must check this against
      *         @p size.
      * @throws std::invalid_argument if @p src_path and @p dst_path are the same file or
-     * an offset is negative.
+     *         an offset is negative.
      * @throws std::runtime_error if the kernel or filesystem rejects the copy.
      */
     [[nodiscard]] std::size_t copy(
