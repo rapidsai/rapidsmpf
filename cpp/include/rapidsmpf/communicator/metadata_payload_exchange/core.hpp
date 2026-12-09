@@ -121,6 +121,21 @@ class MetadataPayloadExchange {
         std::unique_ptr<Buffer>(BufferResource*, std::size_t, AllocationMode)>;
 
     /**
+     * @brief Function called with the received payload of a message whose receive
+     * buffer was forced, before the message is delivered.
+     *
+     * The exchange calls it with its own buffer resource and the received payload, and
+     * delivers the returned payload, which must not be `nullptr`. It may return the
+     * payload unchanged or replace it, for example with the payload moved to another
+     * memory type. It consumes `buffer` only on success: if it throws, `buffer` must be
+     * left intact. This is reserved for a later fallback, the exchange doesn't use it
+     * yet: throwing is a fatal, unrecoverable error for the exchange, and the buffer is
+     * destroyed during unwinding.
+     */
+    using OnForcedReceiveFn = std::function<
+        std::unique_ptr<Buffer>(BufferResource* br, std::unique_ptr<Buffer>&& buffer)>;
+
+    /**
      * @brief How an exchange allocates receive buffers and handles forced receives.
      *
      * A receive buffer is forced when it is allocated with
@@ -138,21 +153,11 @@ class MetadataPayloadExchange {
 
         /**
          * @brief Optional function called with the received payload of a message whose
-         * receive buffer was forced, before the message is delivered.
-         *
-         * The exchange calls it with its own buffer resource and the received payload,
-         * and delivers the returned payload, which must not be `nullptr`. It may return
-         * the payload unchanged or replace it, for example with the payload moved to
-         * another memory type. It consumes `buffer` only on success: if it throws,
-         * `buffer` must be left intact. This is reserved for a later fallback, the
-         * exchange doesn't use it yet: throwing is a fatal, unrecoverable error for the
-         * exchange, and the buffer is destroyed during unwinding.
+         * receive buffer was forced, see `OnForcedReceiveFn`.
          *
          * If empty, the payload is delivered in the forced receive buffer.
          */
-        std::function<
-            std::unique_ptr<Buffer>(BufferResource* br, std::unique_ptr<Buffer>&& buffer)>
-            on_forced_receive{};
+        OnForcedReceiveFn on_forced_receive{};
     };
 
     /**
@@ -428,7 +433,7 @@ class HeadroomRequestingAllocator {
  * @brief A forced-receive function of a `MetadataPayloadExchange` that moves the payload
  * to disk.
  *
- * See `MetadataPayloadExchange::ReceiveBufferPolicy::on_forced_receive`. Moves the
+ * See `MetadataPayloadExchange::OnForcedReceiveFn`. Moves the
  * payload of a message whose receive buffer was forced to disk, which frees the forced,
  * possibly overbooked, memory. The move blocks until the payload is written. Records
  * the moved bytes in the `metadata-payload-exchange-moved-to-disk` statistic of `br`.
@@ -448,7 +453,7 @@ class MoveForcedReceiveToDisk {
 
     /**
      * @brief Move a forced payload to disk, if possible, see
-     * `MetadataPayloadExchange::ReceiveBufferPolicy::on_forced_receive`.
+     * `MetadataPayloadExchange::OnForcedReceiveFn`.
      *
      * @param br The buffer resource of the exchange.
      * @param buffer The received payload. Only consumed if it is moved to disk.

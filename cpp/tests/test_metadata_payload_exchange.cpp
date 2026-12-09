@@ -40,7 +40,7 @@ using namespace rapidsmpf::communicator;
 using AllocationMode = MetadataPayloadExchange::AllocationMode;
 using AllocateBufferFn = MetadataPayloadExchange::AllocateBufferFn;
 using ReceiveBufferPolicy = MetadataPayloadExchange::ReceiveBufferPolicy;
-using OnForcedReceiveFn = decltype(ReceiveBufferPolicy::on_forced_receive);
+using OnForcedReceiveFn = MetadataPayloadExchange::OnForcedReceiveFn;
 
 class MetadataPayloadExchangeTest : public ::testing::Test {
   protected:
