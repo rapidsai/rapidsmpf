@@ -18,6 +18,7 @@
 
 #include <rapidsmpf/coll/sparse_alltoall.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
+#include <rapidsmpf/detail/progress_error.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
@@ -31,10 +32,12 @@ SparseAlltoall::SparseAlltoall(
     BufferResource* br,
     std::vector<Rank> srcs,
     std::vector<Rank> dsts,
-    std::function<void()>&& finished_callback
+    std::function<void()>&& finished_callback,
+    ReservationContext reservation_context
 )
     : comm_{std::move(comm)},
       br_{br},
+      reservation_context_{reservation_context},
       srcs_{std::move(srcs)},
       dsts_{std::move(dsts)},
       finished_callback_{std::move(finished_callback)} {
@@ -68,13 +71,6 @@ SparseAlltoall::SparseAlltoall(
             std::invalid_argument
         );
     }
-    // SparseAlltoall isn't movable, so the spill function can capture `this`.
-    spill_function_id_ = br_->spill_manager().add_spill_function(
-        [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
-            return spill(amount, mem_type);
-        },
-        /* priority = */ 0
-    );
     // The peers are the union of the sources and the destinations.
     std::set<Rank> peers{srcs_.begin(), srcs_.end()};
     peers.insert(dsts_.begin(), dsts_.end());
@@ -82,19 +78,56 @@ SparseAlltoall::SparseAlltoall(
         comm_,
         op_id,
         std::vector<Rank>(peers.begin(), peers.end()),
-        communicator::default_allocate_buffer,
+        communicator::MetadataPayloadExchange::ReceiveBufferPolicy{
+            .allocate = communicator::HeadroomRequestingAllocator{reservation_context},
+            .on_forced_receive =
+                communicator::MoveForcedReceiveToDisk{reservation_context}
+        },
         br_->memory_reserve_timeout(),
         br_
     );
-    function_id_ =
-        comm_->progress_thread()->add_function([this]() { return event_loop(); });
+    // SparseAlltoall isn't movable, so the spill function can capture `this`.
+    spill_function_id_ = br_->spill_manager().add_spill_function(
+        [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
+            return spill(amount, mem_type);
+        },
+        /* priority = */ 0
+    );
+    // Register the progress function last, so that nothing can fail after it is
+    // registered. Otherwise, rolling back the constructor would have to remove it
+    // again, and removing it hangs.
+    try {
+        function_id_ = comm_->progress_thread()->add_function(
+            [this]() { return event_loop(); },
+            [this](std::exception_ptr error) {
+                rapidsmpf::detail::report_progress_error(
+                    std::move(error),
+                    mutex_,
+                    cv_,
+                    [this] { return can_extract_; },
+                    error_,
+                    finished_callback_,
+                    *comm_->logger(),
+                    "sparse alltoall"
+                );
+            }
+        );
+    } catch (...) {
+        br_->spill_manager().remove_spill_function(spill_function_id_);
+        throw;
+    }
 }
 
 SparseAlltoall::~SparseAlltoall() noexcept {
-    RAPIDSMPF_EXPECTS_FATAL(
-        locally_finished_.load(std::memory_order_acquire),
-        "Destroying SparseAlltoall without `insert_finished()`"
-    );
+    {
+        // After a failure the caller may legitimately give up before
+        // `insert_finished()`.
+        std::lock_guard lock(mutex_);
+        RAPIDSMPF_EXPECTS_FATAL(
+            locally_finished_.load(std::memory_order_acquire) || error_ != nullptr,
+            "Destroying SparseAlltoall without `insert_finished()`"
+        );
+    }
     br_->spill_manager().remove_spill_function(spill_function_id_);
     comm_->progress_thread()->remove_function(function_id_);
 }
@@ -114,7 +147,9 @@ void SparseAlltoall::insert(Rank dst, PackedData&& packed_data) {
         "SparseAlltoall::insert destination is not a valid destination"
     );
     packed_data.data = br_->ensure_memory_type(
-        std::move(packed_data.data), exchange_->sendable_memory_types(dst)
+        std::move(packed_data.data),
+        exchange_->sendable_memory_types(dst),
+        reservation_context_
     );
     outgoing_.insert(
         detail::Chunk::from_packed_data(
@@ -135,14 +170,18 @@ void SparseAlltoall::insert_finished() {
 
 void SparseAlltoall::wait(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mutex_);
+    auto const ready = [&]() { return can_extract_ || error_ != nullptr; };
     if (timeout < std::chrono::milliseconds{0}) {
-        cv_.wait(lock, [&]() { return can_extract_; });
+        cv_.wait(lock, ready);
     } else {
         RAPIDSMPF_EXPECTS(
-            cv_.wait_for(lock, timeout, [&]() { return can_extract_; }),
+            cv_.wait_for(lock, timeout, ready),
             "SparseAlltoall::wait timeout reached",
             std::runtime_error
         );
+    }
+    if (error_) {
+        std::rethrow_exception(error_);
     }
 }
 
@@ -153,6 +192,9 @@ std::vector<PackedData> SparseAlltoall::extract(Rank src) {
     );
     {
         std::lock_guard lock{mutex_};
+        if (error_) {
+            std::rethrow_exception(error_);
+        }
         RAPIDSMPF_EXPECTS(can_extract_, "Extracting before all chunks are ready");
     }
     auto chunks = it->second.extract();
@@ -177,7 +219,11 @@ std::size_t SparseAlltoall::spill(std::size_t amount, MemoryType mem_type) {
         }
         // Ready chunks are at rest, so they may spill all the way to disk.
         spilled += chunks.spill(
-            br_, amount - spilled, mem_type, preference_lt(mem_type, MEMORY_TYPES)
+            br_,
+            amount - spilled,
+            mem_type,
+            preference_lt(mem_type, MEMORY_TYPES),
+            reservation_context_
         );
     }
     return spilled;

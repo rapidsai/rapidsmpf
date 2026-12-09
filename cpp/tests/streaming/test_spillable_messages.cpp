@@ -128,6 +128,28 @@ TEST_F(StreamingSpillableMessages, InsertSpillExtract) {
     EXPECT_TRUE(msgs.get_content_descriptions().empty());
 }
 
+TEST_F(StreamingSpillableMessages, SpillUsesMessageReservationContext) {
+    SpillableMessages msgs;
+    auto const context = ReservationContextCreator{}.create();
+    auto mid = msgs.insert(
+        create_int_msg(1, 2, MemoryType::DEVICE, ContentDescription::Spillable::YES),
+        context
+    );
+
+    br->start_reservation_event_recording();
+    EXPECT_EQ(msgs.spill(mid, br.get()), sizeof(int));
+    auto batch = br->stop_reservation_event_recording();
+
+    ASSERT_FALSE(batch.events.empty());
+    EXPECT_EQ(batch.dropped_event_count, 0);
+    std::int64_t delta_sum = 0;
+    for (auto const& event : batch.events) {
+        EXPECT_EQ(event.reservation_context, context);
+        delta_sum += event.byte_delta;
+    }
+    EXPECT_EQ(delta_sum, 0);
+}
+
 TEST_F(StreamingSpillableMessages, SpillWithoutReservation) {
     SpillableMessages msgs;
     auto mid = msgs.insert(
@@ -462,6 +484,68 @@ TEST_F(StreamingSpillableMessages, SpillingPackedDataIsTracked) {
     std::ignore = tracked_br->move(std::move(spilled.data), back);
     ASSERT_TRUE(stats->has_stat("buffer-spilled-time"));
     EXPECT_EQ(stats->get_stat("buffer-spilled-time").count(), 1);
+}
+
+TEST_F(StreamingSpillableMessages, FailedSpillIsReportedByExtract) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory not supported on this system";
+    }
+    // PINNED_HOST is the first spill target, and its allocation fails.
+    auto capped_br = create_br_with_capped_pinned_pool();
+    constexpr std::size_t size = exceeds_capped_pinned_pool;
+    auto [res, _] = capped_br->reserve(MemoryType::DEVICE, size, AllowOverbooking::YES);
+    auto packed = std::make_unique<PackedData>(
+        std::make_unique<std::vector<std::uint8_t>>(1),
+        capped_br->make_buffer(size, stream, res)
+    );
+
+    SpillableMessages msgs;
+    auto mid = msgs.insert(to_message(0, std::move(packed)));
+    try {
+        std::ignore = msgs.spill(mid, capped_br.get());
+        GTEST_SKIP() << "the capped pinned pool served " << size << " bytes";
+    } catch (cuda::cuda_error const&) {
+    }
+
+    // `Message::move()` lost the payload. The message is not spilled again, and
+    // extracting it reports the failure instead of returning an empty message.
+    EXPECT_EQ(msgs.get_content_description(mid).content_size(MemoryType::DEVICE), 0);
+    EXPECT_EQ(msgs.spill(mid, capped_br.get()), 0);
+    EXPECT_THROW(std::ignore = msgs.extract(mid), std::runtime_error);
+    EXPECT_THROW(std::ignore = msgs.extract(mid), std::out_of_range);  // Removed.
+}
+
+TEST_F(StreamingSpillableMessages, DiscardAfterFailedSpill) {
+    SpillableMessages msgs;
+    auto cd = ContentDescription{
+        {{MemoryType::DEVICE, sizeof(int)}}, ContentDescription::Spillable::YES
+    };
+    auto mid = msgs.insert(
+        Message{
+            0,
+            std::make_unique<int>(42),
+            cd,
+            Message::Callbacks{.move = [](Message&&, MemoryReservation&) -> Message {
+                throw std::runtime_error("move failed");
+            }}
+        }
+    );
+    EXPECT_THROW(std::ignore = msgs.spill(mid, br.get()), std::runtime_error);
+    EXPECT_NO_THROW(msgs.discard(mid));
+    EXPECT_TRUE(msgs.get_content_descriptions().empty());
+    EXPECT_NO_THROW(msgs.discard(mid));
+    EXPECT_THROW(std::ignore = msgs.extract(mid), std::out_of_range);
+}
+
+TEST_F(StreamingSpillableMessages, SpillThatFailsBeforeMovingKeepsTheMessage) {
+    // Without a move callback, `Message::move()` throws before touching the message.
+    auto cd = ContentDescription{
+        {{MemoryType::DEVICE, sizeof(int)}}, ContentDescription::Spillable::YES
+    };
+    SpillableMessages msgs;
+    auto mid = msgs.insert(Message{0, std::make_unique<int>(42), cd, {}});
+    EXPECT_THROW(std::ignore = msgs.spill(mid, br.get()), std::invalid_argument);
+    EXPECT_EQ(msgs.extract(mid).get<int>(), 42);
 }
 
 class StreamingSpillableMessagesWithSpillOrder

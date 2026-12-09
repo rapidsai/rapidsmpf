@@ -5,6 +5,9 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace rapidsmpf {
@@ -45,20 +48,52 @@ std::uint64_t get_total_host_memory() noexcept;
 int get_current_numa_node() noexcept;
 
 /**
+ * @brief Get the host-memory NUMA nodes the process is allowed to allocate from.
+ *
+ * Unlike `get_current_numa_nodes()`, this ignores the memory policy mode and reports
+ * every node the process may use (respecting cpuset restrictions, e.g. in containers).
+ * Only nodes that have CPUs are returned, which excludes GPU HBM nodes exposed on GB/GH
+ * systems (CPU-less CXL expander nodes are also excluded). Nodes are in ascending order.
+ *
+ * If NUMA support is not available or no node can be determined, the function returns a
+ * vector containing a single element, `0`.
+ *
+ * @return Vector of allowed host-memory NUMA node IDs.
+ */
+std::vector<int> get_allowed_host_numa_nodes() noexcept;
+
+/**
  * @brief Get current NUMA node(s) for memory binding.
  *
- * Queries the process memory policy and returns the NUMA nodes from which the
- * process may allocate memory. This reflects bindings applied via
- * `numa_set_membind()` rather than the NUMA node of the CPU currently running
- * the caller.
+ * Inspects the calling thread's memory policy and returns the host-memory NUMA nodes
+ * from which the process may allocate. Only nodes that have CPUs are considered, which
+ * excludes GPU HBM nodes exposed on GB/GH systems (CPU-less CXL expander nodes are also
+ * excluded). The result depends on the policy mode:
+ * - `MPOL_DEFAULT`/`MPOL_LOCAL`: all allowed host nodes (respecting cpusets).
+ * - `MPOL_BIND`: only the bound nodes. Throws if any bound node is not an allowed host
+ *   node (e.g. a CPU-less GPU memory node), rather than silently dropping it.
+ * - `MPOL_PREFERRED`, `MPOL_PREFERRED_MANY`: all allowed host nodes, with the preferred
+ *   node(s) first.
+ * - `MPOL_INTERLEAVE`, `MPOL_WEIGHTED_INTERLEAVE`: all allowed host nodes, with the
+ *   interleave nodes first.
  *
- * If NUMA support is not available or the NUMA node cannot be determined, the
+ * The memory policy is per-thread in Linux, so this reads the policy of the calling
+ * thread, not of the process as a whole. A policy set in one thread (e.g. via
+ * `numa_set_membind()`) is not seen when called from another thread.
+ *
+ * If NUMA support is not available or the NUMA nodes cannot be determined, the
  * function returns a vector containing a single element, `0`, which corresponds
  * to the single implicit NUMA node on non-NUMA systems.
  *
+ * Policies using `MPOL_F_RELATIVE_NODES` are treated as the default policy, since
+ * their node mask is relative and can't be interpreted as absolute node IDs.
+ *
  * @return Vector of NUMA node IDs in the current memory policy.
+ *
+ * @throws std::runtime_error If the policy is `MPOL_BIND` and includes nodes that are
+ * not allowed host-memory nodes.
  */
-std::vector<int> get_current_numa_nodes() noexcept;
+std::vector<int> get_current_numa_nodes();
 
 /**
  * @brief Get the total amount of host memory for a NUMA node.
@@ -87,5 +122,48 @@ std::uint64_t get_numa_node_host_memory(int numa_id = get_current_numa_node()) n
  * @return Amount of host memory per GPU in bytes.
  */
 std::uint64_t get_host_memory_per_gpu();
+
+/**
+ * @brief A mounted filesystem, as reported by the mount table.
+ */
+struct Mount {
+    std::string mount_point;  ///< Where the filesystem is mounted, e.g. "/scratch".
+    std::string fs_type;  ///< Filesystem type, e.g. "nfs4" or "tmpfs".
+    std::string source;  ///< Mount source, e.g. "server:/export" or "/dev/sda1".
+    /// Path inside the filesystem that this mount exposes. It is "/" unless the mount is
+    /// a bind mount of a subdirectory, e.g. "/a" for `mount --bind /nfs/a /scratch`.
+    std::string root = "/";
+    /// Mount ID from the mount table. Unique within a mount namespace only.
+    std::uint32_t id = 0;
+    /// Device number of the filesystem, "major:minor". Several mounts of one filesystem
+    /// (e.g. bind mounts) have the same device but different mount IDs.
+    std::string device;
+};
+
+/**
+ * @brief Whether a filesystem type is network-backed (NFS, Lustre, GPFS, ...).
+ *
+ * This is an explicit allow-list, so local and pseudo filesystems, including other FUSE
+ * mounts, are not network filesystems. `autofs` is not on the list: it is only the
+ * trigger of an automount, and the real filesystem shows up as its own mount once the
+ * path has been accessed.
+ *
+ * @param fs_type Filesystem type, as in the mount table.
+ * @return True if @p fs_type is a network filesystem.
+ */
+[[nodiscard]] bool is_network_fs(std::string_view fs_type) noexcept;
+
+/**
+ * @brief Get the current mounts of this host.
+ *
+ * The mounts are read from `/proc/self/mountinfo` on every call, so a filesystem mounted
+ * after an earlier call (e.g. by autofs) is seen. Only the kernel's mount table is
+ * read, so an unreachable server cannot block this call. Note that this guarantee does
+ * not extend to touching a path on such a server, e.g. canonicalizing it.
+ *
+ * @return All mounts, in table order, or none if the mount table cannot be read. When
+ * several mounts share a mount point, the later one is the one in effect.
+ */
+[[nodiscard]] std::vector<Mount> get_mounts();
 
 }  // namespace rapidsmpf

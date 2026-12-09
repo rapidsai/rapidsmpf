@@ -4,9 +4,15 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <optional>
+#include <stdexcept>
+#include <string>
+#include <tuple>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -22,6 +28,7 @@
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
+#include <rapidsmpf/memory/reservation_events.hpp>
 #include <rapidsmpf/statistics.hpp>
 
 #include "environment.hpp"
@@ -32,11 +39,14 @@ using namespace rapidsmpf::communicator;
 
 using AllocationMode = MetadataPayloadExchange::AllocationMode;
 using AllocateBufferFn = MetadataPayloadExchange::AllocateBufferFn;
+using ReceiveBufferPolicy = MetadataPayloadExchange::ReceiveBufferPolicy;
+using OnForcedReceiveFn = MetadataPayloadExchange::OnForcedReceiveFn;
 
 class MetadataPayloadExchangeTest : public ::testing::Test {
   protected:
     void SetUp() override {
         comm = GlobalEnvironment->comm_.get();
+        exchange_comm = GlobalEnvironment->comm_;
         mr = std::make_unique<rmm::mr::cuda_memory_resource>();
         br = BufferResource::create(*mr);
         stream = cuda::stream_ref{cudaStreamLegacy};
@@ -58,18 +68,16 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
         OpID op_id = OpID{42},
         BufferResource* exchange_br = nullptr,
         std::optional<std::vector<Rank>> peers = std::nullopt,
-        TagMetadataPayloadExchange::ForcedReceive forced_receive =
-            TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK
+        OnForcedReceiveFn on_forced_receive = MoveForcedReceiveToDisk{}
     ) {
         finish_and_wait();
         comm_interface = std::make_unique<TagMetadataPayloadExchange>(
-            GlobalEnvironment->comm_,
+            exchange_comm,
             op_id,
-            peers.value_or(all_remote_ranks(*GlobalEnvironment->comm_)),
-            std::move(allocate_fn),
+            peers.value_or(all_remote_ranks(*exchange_comm)),
+            ReceiveBufferPolicy{std::move(allocate_fn), std::move(on_forced_receive)},
             allocation_timeout,
-            exchange_br != nullptr ? exchange_br : br.get(),
-            forced_receive
+            exchange_br != nullptr ? exchange_br : br.get()
         );
     }
 
@@ -103,6 +111,30 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
         return ret;
     }
 
+    /// Send @p n messages of @p data_size bytes to the next rank, message `i` with
+    /// metadata `{i}`, and progress until @p n messages have been received or a
+    /// deadline passes.
+    std::vector<std::unique_ptr<MetadataPayloadExchange::Message>> send_and_receive(
+        int n, std::size_t data_size
+    ) {
+        Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+        std::vector<std::unique_ptr<MetadataPayloadExchange::Message>> messages;
+        for (int i = 0; i < n; ++i) {
+            messages.push_back(
+                create_test_message(next_rank, {static_cast<std::uint8_t>(i)}, data_size)
+            );
+        }
+        comm_interface->send(std::move(messages));
+        std::vector<std::unique_ptr<MetadataPayloadExchange::Message>> ret;
+        auto const deadline = Clock::now() + std::chrono::seconds{30};
+        while (ret.size() < safe_cast<std::size_t>(n) && Clock::now() < deadline) {
+            comm_interface->progress();
+            std::ranges::move(comm_interface->recv(), std::back_inserter(ret));
+            std::this_thread::yield();
+        }
+        return ret;
+    }
+
     /// Progress until @p n retained messages have been released, or a deadline passes.
     std::vector<std::unique_ptr<MetadataPayloadExchange::Message>> release_sent(
         std::size_t n
@@ -115,6 +147,129 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
             std::this_thread::yield();
         }
         return ret;
+    }
+
+    /// The outcome of `force_receive_until_progress_throws()` on this rank.
+    struct ForcedReceiveThrowResult {
+        /// Whether this rank received the forced message.
+        bool is_receiver{false};
+        /// The message of the exception thrown by `progress()` on the receiver, or
+        /// `std::nullopt` if nothing was thrown within the deadline.
+        std::optional<std::string> what;
+    };
+
+    /// Send one message from rank 0 to rank 1, whose receive buffer is forced and
+    /// handled by the given `on_forced_receive`, and progress rank 1 until `progress()`
+    /// throws an `Exception`.
+    ///
+    /// The exchange is one-directional, so no rank stops progressing while another
+    /// still depends on it: rank 0 progresses until its send has completed, while rank
+    /// 1 progresses until it throws, and then keeps progressing the communicator until
+    /// rank 0 acknowledges that its send has completed. Other ranks take no part. So
+    /// nothing is in flight when the exchanges are destroyed. As a
+    /// safety net, the exchanges use a communicator of their own, since destroying an
+    /// exchange with communication in flight may abort its communicator.
+    template <typename Exception>
+    ForcedReceiveThrowResult force_receive_until_progress_throws(
+        OnForcedReceiveFn on_forced_receive
+    ) {
+        finish_and_wait();
+        comm_interface.reset();
+        exchange_comm = GlobalEnvironment->new_comm();
+        EXPECT_NE(exchange_comm, nullptr);
+        if (exchange_comm == nullptr) {
+            return {};
+        }
+        // The ranks of the new communicator may differ from those of `comm`.
+        Rank const rank = exchange_comm->rank();
+        constexpr Rank sender = 0;
+        constexpr Rank receiver = 1;
+        constexpr std::size_t data_size = 64;
+        std::vector<Rank> peers;
+        if (rank == sender) {
+            peers = {receiver};
+        } else if (rank == receiver) {
+            peers = {sender};
+        }
+
+        reset_exchange(
+            [&](BufferResource*,
+                std::size_t size,
+                AllocationMode mode) -> std::unique_ptr<Buffer> {
+                if (mode == AllocationMode::MAY_FAIL) {
+                    return nullptr;
+                }
+                return allocate_receive_buffer(size);
+            },
+            std::chrono::milliseconds{10},
+            OpID{43},
+            nullptr,
+            std::move(peers),
+            std::move(on_forced_receive)
+        );
+        GlobalEnvironment->barrier();
+
+        // The deadlines only exist to avoid a hang, so they are far longer than the
+        // expected wait.
+        ForcedReceiveThrowResult result{.is_receiver = rank == receiver};
+        auto const deadline = Clock::now() + std::chrono::seconds{30};
+        // Tells the receiver that the send has completed. Not used by the exchange.
+        Tag const ack_tag{OpID{43}, 2};
+        auto const progress_until_complete = [&](auto& future) {
+            while (!exchange_comm->test(future) && Clock::now() < deadline) {
+                std::this_thread::yield();
+            }
+            EXPECT_TRUE(exchange_comm->test(future)) << "the ack did not complete";
+        };
+        if (rank == sender) {
+            // Retain the message, so its release shows that its payload send has
+            // completed, and progress until the metadata send has completed too. The
+            // receiver progresses meanwhile, so the send can complete also when it
+            // needs the receiver.
+            auto message = create_test_message(receiver, {0x01}, data_size);
+            comm_interface->send(
+                std::make_unique<MetadataPayloadExchange::Message>(
+                    receiver,
+                    message->release_metadata(),
+                    message->release_data(),
+                    MetadataPayloadExchange::AfterSend::RETAIN
+                )
+            );
+            std::size_t num_released{0};
+            while ((num_released == 0 || !comm_interface->is_idle())
+                   && Clock::now() < deadline)
+            {
+                comm_interface->progress();
+                num_released += comm_interface->release_sent().size();
+                std::this_thread::yield();
+            }
+            EXPECT_EQ(num_released, 1);
+            EXPECT_TRUE(comm_interface->is_idle()) << "the send did not complete";
+            auto ack = exchange_comm->send(
+                std::make_unique<std::vector<std::uint8_t>>(1), receiver, ack_tag
+            );
+            progress_until_complete(ack);
+        } else if (rank == receiver) {
+            while (!result.what.has_value() && Clock::now() < deadline) {
+                try {
+                    comm_interface->progress();
+                } catch (Exception const& e) {
+                    result.what = e.what();
+                }
+                std::this_thread::yield();
+            }
+            // The exchange is no longer progressed after the throw, so progress the
+            // communicator until the sender has seen its send complete, in case the
+            // send still needs the receiver, e.g. for a rendezvous acknowledgement.
+            auto ack = exchange_comm->recv_sync_host_data(
+                sender, ack_tag, std::make_unique<std::vector<std::uint8_t>>(1)
+            );
+            progress_until_complete(ack);
+        }
+        GlobalEnvironment->barrier();
+        comm_interface.reset();
+        GlobalEnvironment->barrier();
+        return result;
     }
 
     void TearDown() override {
@@ -151,7 +306,8 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
     /// Create a buffer resource that can spill to disk under @p temp_dir.
     std::shared_ptr<BufferResource> make_disk_br(
         TempDir const& temp_dir,
-        std::int64_t disk_limit = std::numeric_limits<std::int64_t>::max()
+        std::int64_t disk_limit = std::numeric_limits<std::int64_t>::max(),
+        std::shared_ptr<Statistics> statistics = Statistics::disabled()
     ) {
         return BufferResource::create(
             *mr,
@@ -159,7 +315,7 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
             {{MemoryType::DISK, disk_limit}},
             std::nullopt,
             std::make_shared<StreamPool>(1),
-            Statistics::disabled(),
+            std::move(statistics),
             temp_dir.path()
         );
     }
@@ -194,6 +350,8 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
     std::unique_ptr<rmm::mr::cuda_memory_resource> mr;
     cuda::stream_ref stream{cudaStreamLegacy};
     std::shared_ptr<BufferResource> br;
+    /// @brief The communicator of the exchange under test.
+    std::shared_ptr<Communicator> exchange_comm;
     std::unique_ptr<TagMetadataPayloadExchange> comm_interface;
 };
 
@@ -558,6 +716,406 @@ TEST_F(MetadataPayloadExchangeTest, RetriesDeferredAllocation) {
     finish_and_wait();
 }
 
+namespace {
+
+/// @brief A buffer resource whose device and host memory sit exactly at their limits.
+///
+/// No receive buffer fits until something is spilled. The periodic spill thread finds
+/// no deficit at the limits, so only headroom requests spill. Its period, by default an
+/// hour, also sets the allocator's first wait before a new sweep, twice the period.
+std::shared_ptr<BufferResource> br_at_limits(
+    rmm::mr::cuda_memory_resource& mr,
+    std::shared_ptr<Statistics> statistics = Statistics::disabled(),
+    Duration periodic_spill_check = std::chrono::hours{1}
+) {
+    auto br = BufferResource::create(
+        mr,
+        PinnedMemoryDisabled,
+        {{MemoryType::DEVICE, 0}, {MemoryType::HOST, 0}},
+        periodic_spill_check,
+        std::make_shared<StreamPool>(16),
+        std::move(statistics)
+    );
+    br->set_memory_limit(
+        MemoryType::DEVICE,
+        safe_cast<std::int64_t>(br->device_mr_adaptor().current_allocated())
+    );
+    br->set_memory_limit(
+        MemoryType::HOST,
+        br->memory_limit(MemoryType::HOST) - br->memory_available(MemoryType::HOST)
+    );
+    return br;
+}
+
+}  // namespace
+
+TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomForReceives) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    constexpr int num_messages = 4;
+    constexpr std::size_t data_size = 1024;
+
+    auto recv_br = br_at_limits(*mr);
+    // Frees device memory by raising its limit, as spilling device data would.
+    std::atomic<int> device_spills{0};
+    std::atomic<int> host_spills{0};
+    auto const fid = recv_br->spill_manager().add_spill_function(
+        [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
+            if (mem_type != MemoryType::DEVICE) {
+                ++host_spills;
+                return 0;
+            }
+            ++device_spills;
+            recv_br->set_memory_limit(
+                MemoryType::DEVICE,
+                recv_br->memory_limit(MemoryType::DEVICE)
+                    + safe_cast<std::int64_t>(amount)
+            );
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    // The allocator never spills, and the timeout is an hour: only its headroom
+    // requests make room.
+    communicator::HeadroomRequestingAllocator allocator;
+    std::atomic<int> num_forced{0};
+    reset_exchange(
+        [&](BufferResource* resource, std::size_t size, AllocationMode mode) {
+            if (mode == AllocationMode::MUST_SUCCEED) {
+                ++num_forced;
+            }
+            return allocator(resource, size, mode);
+        },
+        std::chrono::hours{1},
+        OpID{42},
+        recv_br.get()
+    );
+    GlobalEnvironment->barrier();
+
+    auto received = send_and_receive(num_messages, data_size);
+    ASSERT_EQ(received.size(), num_messages);
+    for (int i = 0; i < num_messages; ++i) {
+        EXPECT_EQ(received[i]->metadata(), std::vector{static_cast<std::uint8_t>(i)});
+        EXPECT_EQ(received[i]->data()->mem_type(), MemoryType::DEVICE);
+        verify_data_content(received[i]->data(), data_size);
+    }
+    EXPECT_EQ(num_forced, 0);
+    EXPECT_GE(device_spills, 1);
+    // Every device round freed memory, so host was never asked.
+    EXPECT_EQ(host_spills, 0);
+    received.clear();
+    finish_and_wait();
+    comm_interface.reset();
+    recv_br->spill_manager().remove_spill_function(fid);
+}
+
+TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomInEveryMemoryType) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    constexpr int num_messages = 4;
+    constexpr std::size_t data_size = 1024;
+
+    // Device has nothing to spill, host frees memory by raising its limit.
+    auto recv_br = br_at_limits(*mr);
+    std::atomic<int> device_spills{0};
+    std::atomic<int> host_spills{0};
+    auto const fid = recv_br->spill_manager().add_spill_function(
+        [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
+            if (mem_type == MemoryType::DEVICE) {
+                ++device_spills;
+                return 0;
+            }
+            ++host_spills;
+            recv_br->set_memory_limit(
+                mem_type,
+                recv_br->memory_limit(mem_type) + safe_cast<std::int64_t>(amount)
+            );
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    communicator::HeadroomRequestingAllocator allocator;
+    std::atomic<int> num_forced{0};
+    reset_exchange(
+        [&](BufferResource* resource, std::size_t size, AllocationMode mode) {
+            if (mode == AllocationMode::MUST_SUCCEED) {
+                ++num_forced;
+            }
+            return allocator(resource, size, mode);
+        },
+        std::chrono::hours{1},
+        OpID{42},
+        recv_br.get()
+    );
+    GlobalEnvironment->barrier();
+
+    auto received = send_and_receive(num_messages, data_size);
+    ASSERT_EQ(received.size(), num_messages);
+    for (int i = 0; i < num_messages; ++i) {
+        EXPECT_EQ(received[i]->metadata(), std::vector{static_cast<std::uint8_t>(i)});
+        EXPECT_EQ(received[i]->data()->mem_type(), MemoryType::HOST);
+        verify_data_content(received[i]->data(), data_size);
+    }
+    EXPECT_EQ(num_forced, 0);
+    EXPECT_GE(device_spills, 1);
+    EXPECT_GE(host_spills, 1);
+    received.clear();
+    finish_and_wait();
+    comm_interface.reset();
+    recv_br->spill_manager().remove_spill_function(fid);
+}
+
+TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomAgainOnceDataIsSpillable) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    constexpr std::size_t data_size = 1024;
+
+    // A short period, so that a memory type that had nothing to spill is asked again
+    // soon.
+    auto recv_br =
+        br_at_limits(*mr, Statistics::disabled(), std::chrono::milliseconds{1});
+    // Device has nothing to spill at first, as if its data were still on its way to
+    // a consumer, and then frees memory by raising its limit. Host has nothing.
+    std::atomic<int> device_spills{0};
+    auto const fid = recv_br->spill_manager().add_spill_function(
+        [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
+            if (mem_type != MemoryType::DEVICE || device_spills++ == 0) {
+                return 0;
+            }
+            recv_br->set_memory_limit(
+                MemoryType::DEVICE,
+                recv_br->memory_limit(MemoryType::DEVICE)
+                    + safe_cast<std::int64_t>(amount)
+            );
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    // The timeout is an hour, so the message only arrives if device is asked again.
+    communicator::HeadroomRequestingAllocator allocator;
+    std::atomic<int> num_forced{0};
+    reset_exchange(
+        [&](BufferResource* resource, std::size_t size, AllocationMode mode) {
+            if (mode == AllocationMode::MUST_SUCCEED) {
+                ++num_forced;
+            }
+            return allocator(resource, size, mode);
+        },
+        std::chrono::hours{1},
+        OpID{42},
+        recv_br.get()
+    );
+    GlobalEnvironment->barrier();
+
+    auto received = send_and_receive(1, data_size);
+    if (received.empty()) {
+        ADD_FAILURE() << "the message did not arrive at the limits";
+        // Without the limit, the stuck receive fits and the exchange can finish.
+        recv_br->set_memory_limit(MemoryType::DEVICE, 1LL << 40);
+        received = receive(1);
+    }
+    ASSERT_EQ(received.size(), 1);
+    EXPECT_EQ(received[0]->data()->mem_type(), MemoryType::DEVICE);
+    verify_data_content(received[0]->data(), data_size);
+    EXPECT_EQ(num_forced, 0);
+    EXPECT_GE(device_spills, 2);
+    received.clear();
+    finish_and_wait();
+    comm_interface.reset();
+    recv_br->spill_manager().remove_spill_function(fid);
+}
+
+TEST_F(
+    MetadataPayloadExchangeTest, RequestsHeadroomInTheNextMemoryTypeWithoutAnInterval
+) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    constexpr std::size_t data_size = 1024;
+
+    // No pause between periodic spill checks: a type with nothing to spill must still
+    // let the next type be asked before it is asked again.
+    auto recv_br = br_at_limits(*mr, Statistics::disabled(), Duration{0});
+    // Device has nothing to spill, host frees memory by raising its limit.
+    std::atomic<int> host_spills{0};
+    auto const fid = recv_br->spill_manager().add_spill_function(
+        [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
+            if (mem_type == MemoryType::DEVICE) {
+                return 0;
+            }
+            ++host_spills;
+            recv_br->set_memory_limit(
+                mem_type,
+                recv_br->memory_limit(mem_type) + safe_cast<std::int64_t>(amount)
+            );
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    // The timeout is an hour, so the message only arrives if host is asked.
+    communicator::HeadroomRequestingAllocator allocator;
+    std::atomic<int> num_forced{0};
+    reset_exchange(
+        [&](BufferResource* resource, std::size_t size, AllocationMode mode) {
+            if (mode == AllocationMode::MUST_SUCCEED) {
+                ++num_forced;
+            }
+            return allocator(resource, size, mode);
+        },
+        std::chrono::hours{1},
+        OpID{42},
+        recv_br.get()
+    );
+    GlobalEnvironment->barrier();
+
+    auto received = send_and_receive(1, data_size);
+    if (received.empty()) {
+        ADD_FAILURE() << "the message did not arrive at the limits";
+        // Without the limit, the stuck receive fits and the exchange can finish.
+        recv_br->set_memory_limit(MemoryType::DEVICE, 1LL << 40);
+        received = receive(1);
+    }
+    ASSERT_EQ(received.size(), 1);
+    EXPECT_EQ(received[0]->data()->mem_type(), MemoryType::HOST);
+    verify_data_content(received[0]->data(), data_size);
+    EXPECT_EQ(num_forced, 0);
+    EXPECT_GE(host_spills, 1);
+    received.clear();
+    finish_and_wait();
+    comm_interface.reset();
+    recv_br->spill_manager().remove_spill_function(fid);
+}
+
+TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomRarelyWhenNothingFrees) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    constexpr std::size_t data_size = 1024;
+
+    // A short interval, so that a type with nothing to spill is asked again during the
+    // stall, but with a wait that doubles up to the 100 ms `memory_reserve_timeout`.
+    auto recv_br =
+        br_at_limits(*mr, Statistics::disabled(), std::chrono::milliseconds{1});
+    // Finds nothing to spill.
+    std::atomic<int> device_spills{0};
+    std::atomic<int> host_spills{0};
+    auto const fid = recv_br->spill_manager().add_spill_function(
+        [&](std::size_t, MemoryType mem_type) -> std::size_t {
+            ++(mem_type == MemoryType::DEVICE ? device_spills : host_spills);
+            return 0;
+        },
+        /* priority = */ 0
+    );
+
+    // Forced buffers come from the unlimited `br`, see
+    // `RequestsHeadroomOnceWhenNothingFrees`.
+    communicator::HeadroomRequestingAllocator allocator;
+    communicator::HeadroomRequestingAllocator forced_allocator;
+    reset_exchange(
+        [&](BufferResource* resource, std::size_t size, AllocationMode mode) {
+            if (mode == AllocationMode::MUST_SUCCEED) {
+                return forced_allocator(br.get(), size, mode);
+            }
+            return allocator(resource, size, mode);
+        },
+        std::chrono::milliseconds{200},
+        OpID{42},
+        recv_br.get()
+    );
+    GlobalEnvironment->barrier();
+
+    auto const start = std::chrono::steady_clock::now();
+    auto received = send_and_receive(1, data_size);
+    auto const stall = std::chrono::steady_clock::now() - start;
+    ASSERT_EQ(received.size(), 1);
+    verify_data_content(received[0]->data(), data_size);
+    // The waits between sweeps are 2, 4, 8, 16, 32 and 64 ms and then 100 ms each, so a
+    // type is asked at most six times in the first 126 ms and once per 100 ms after
+    // that.
+    // Re-asking every interval would ask about once per millisecond.
+    auto const max_rounds = 7 + static_cast<int>(stall / std::chrono::milliseconds{100});
+    EXPECT_GE(device_spills, 1);
+    EXPECT_LE(device_spills, max_rounds);
+    EXPECT_LE(host_spills, max_rounds);
+    received.clear();
+    finish_and_wait();
+    comm_interface.reset();
+    recv_br->spill_manager().remove_spill_function(fid);
+}
+
+TEST_F(MetadataPayloadExchangeTest, RequestsHeadroomOnceWhenNothingFrees) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    constexpr int num_messages = 3;
+    constexpr std::size_t data_size = 1024;
+
+    auto const statistics = Statistics::create();
+    auto recv_br = br_at_limits(*mr, statistics);
+    // Finds nothing to spill.
+    std::atomic<int> device_spills{0};
+    std::atomic<int> host_spills{0};
+    auto const fid = recv_br->spill_manager().add_spill_function(
+        [&](std::size_t, MemoryType mem_type) -> std::size_t {
+            ++(mem_type == MemoryType::DEVICE ? device_spills : host_spills);
+            return 0;
+        },
+        /* priority = */ 0
+    );
+
+    // Forced buffers come from the unlimited `br`, through a second allocator since an
+    // allocator allocates from one buffer resource. `recv_br` then stays at its limits
+    // and its periodic checks never call the spill function. Every call is then a
+    // spill for a headroom request of the allocator.
+    communicator::HeadroomRequestingAllocator allocator;
+    communicator::HeadroomRequestingAllocator forced_allocator;
+    std::atomic<int> num_forced{0};
+    reset_exchange(
+        [&](BufferResource* resource, std::size_t size, AllocationMode mode) {
+            if (mode == AllocationMode::MUST_SUCCEED) {
+                ++num_forced;
+                return forced_allocator(br.get(), size, mode);
+            }
+            return allocator(resource, size, mode);
+        },
+        std::chrono::milliseconds{50},
+        OpID{42},
+        recv_br.get()
+    );
+    GlobalEnvironment->barrier();
+
+    // The timeout still forces every message through.
+    auto received = send_and_receive(num_messages, data_size);
+    ASSERT_EQ(received.size(), num_messages);
+    for (int i = 0; i < num_messages; ++i) {
+        verify_data_content(received[i]->data(), data_size);
+    }
+    EXPECT_EQ(num_forced, num_messages);
+    // A sweep asks each type once. The next sweep starts once an allocation of
+    // `allocator` succeeds, which none does here, or after a wait of twice the
+    // hour-long interval: each type is asked at most once, however often `progress()`
+    // retries the allocation.
+    EXPECT_LE(device_spills, 1);
+    EXPECT_LE(host_spills, 1);
+    // The requests themselves are made in `progress()`, so they are counted by now:
+    // device is asked when the first allocation fails, and host only once the device
+    // spill has completed.
+    auto const requests = statistics->get_stat("receive-headroom-requests").count();
+    EXPECT_GE(requests, 1U);
+    EXPECT_LE(requests, 2U);
+    received.clear();
+    finish_and_wait();
+    comm_interface.reset();
+    recv_br->spill_manager().remove_spill_function(fid);
+}
+
 TEST_F(MetadataPayloadExchangeTest, ReceivesPayloadsCompletingOutOfOrder) {
     if (comm->nranks() < 2) {
         GTEST_SKIP() << "Test requires at least 2 ranks";
@@ -641,8 +1199,16 @@ TEST_F(MetadataPayloadExchangeTest, ThrowsOnTimeoutWithoutOverbooking) {
     if (comm->nranks() < 2) {
         GTEST_SKIP() << "Test requires at least 2 ranks";
     }
-    Rank next_rank = (comm->rank() + 1) % comm->nranks();
-    Rank prev_rank = (comm->rank() - 1 + comm->nranks()) % comm->nranks();
+    // The failed exchange may be destroyed without having observed the completion of
+    // its send, which aborts its communicator, so give it one of its own.
+    finish_and_wait();
+    comm_interface.reset();
+    exchange_comm = GlobalEnvironment->new_comm();
+    ASSERT_NE(exchange_comm, nullptr);
+    // The ranks of the new communicator may differ from those of `comm`.
+    Rank next_rank = (exchange_comm->rank() + 1) % exchange_comm->nranks();
+    Rank prev_rank =
+        (exchange_comm->rank() - 1 + exchange_comm->nranks()) % exchange_comm->nranks();
     constexpr std::size_t data_size = 128;
     // Use a separate operation ID, since the payload is drained by hand below.
     OpID const op_id{43};
@@ -680,15 +1246,32 @@ TEST_F(MetadataPayloadExchangeTest, ThrowsOnTimeoutWithoutOverbooking) {
     EXPECT_TRUE(threw) << "progress() did not throw within the deadline";
     EXPECT_EQ(num_forced, 1);
 
-    // Receive the payload that the exchange gave up on, so it isn't left unmatched.
-    auto future = GlobalEnvironment->comm_->recv(
-        prev_rank, Tag{op_id, 1}, allocate_receive_buffer(data_size)
+    // Receive the payload that the exchange gave up on, so it isn't left unmatched, and
+    // acknowledge it. Keep progressing `exchange_comm` until our own payload is
+    // acknowledged, so that our send is delivered also when the UCX worker is only
+    // progressed by its communicator (polling mode).
+    auto const progress_until_complete = [&](auto& future) {
+        while (!exchange_comm->test(future)) {
+            std::this_thread::yield();
+        }
+    };
+    Tag const ack_tag{op_id, 2};
+    auto acked = exchange_comm->recv_sync_host_data(
+        next_rank, ack_tag, std::make_unique<std::vector<std::uint8_t>>(1)
     );
-    std::ignore = GlobalEnvironment->comm_->wait(std::move(future));
-    // Once every rank has received its payload, every send has delivered its data, so
-    // destroying the exchange and its send buffers is safe.
-    GlobalEnvironment->barrier();
+    auto payload =
+        exchange_comm->recv(prev_rank, Tag{op_id, 1}, allocate_receive_buffer(data_size));
+    progress_until_complete(payload);
+    std::ignore = exchange_comm->wait(std::move(payload));
+    auto ack = exchange_comm->send(
+        std::make_unique<std::vector<std::uint8_t>>(1), prev_rank, ack_tag
+    );
+    progress_until_complete(acked);
+    progress_until_complete(ack);
+    // Our send has delivered its data, so destroying the exchange and its send buffers is
+    // safe.
     comm_interface.reset();
+    GlobalEnvironment->barrier();
 }
 
 TEST_F(MetadataPayloadExchangeTest, MovesForcedReceiveToDisk) {
@@ -750,6 +1333,56 @@ TEST_F(MetadataPayloadExchangeTest, MovesForcedReceiveToDisk) {
         );
     }
     finish_and_wait();
+}
+
+// The reservation that moves a forced payload to disk carries the exchange's context.
+TEST_F(MetadataPayloadExchangeTest, MovesForcedReceiveToDiskWithReservationContext) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr std::size_t data_size = 64;
+    auto const context = ReservationContextCreator{}.create();
+
+    TempDir temp_dir;
+    auto disk_br = make_disk_br(temp_dir);
+    reset_exchange(
+        [&](BufferResource*,
+            std::size_t size,
+            AllocationMode mode) -> std::unique_ptr<Buffer> {
+            if (mode == AllocationMode::MAY_FAIL) {
+                return nullptr;
+            }
+            return allocate_receive_buffer(size);
+        },
+        std::chrono::milliseconds{10},
+        OpID{42},
+        disk_br.get(),
+        std::nullopt,
+        MoveForcedReceiveToDisk{context}
+    );
+    GlobalEnvironment->barrier();
+
+    // The message is created from `br`, so only the move to disk is recorded on
+    // `disk_br`.
+    auto message = create_test_message(next_rank, {0x01}, data_size);
+    disk_br->start_reservation_event_recording();
+    comm_interface->send(std::move(message));
+    auto received = receive(1);
+    ASSERT_EQ(received.size(), 1);
+    EXPECT_EQ(received[0]->data()->mem_type(), MemoryType::DISK);
+    auto batch = disk_br->stop_reservation_event_recording();
+    finish_and_wait();
+
+    ASSERT_FALSE(batch.events.empty());
+    EXPECT_EQ(batch.dropped_event_count, 0);
+    std::int64_t delta_sum = 0;
+    for (auto const& event : batch.events) {
+        EXPECT_EQ(event.reservation_context, context);
+        EXPECT_EQ(event.memory_type, MemoryType::DISK);
+        delta_sum += event.byte_delta;
+    }
+    EXPECT_EQ(delta_sum, 0);
 }
 
 TEST_F(MetadataPayloadExchangeTest, KeepsForcedReceiveInMemoryWithoutDiskSpace) {
@@ -824,14 +1457,16 @@ TEST_F(MetadataPayloadExchangeTest, AllRemoteRanks) {
 }
 
 TEST_F(MetadataPayloadExchangeTest, RejectsInvalidPeers) {
+    AllocateBufferFn const allocate_fn =
+        [this](BufferResource*, std::size_t size, AllocationMode) {
+            return allocate_receive_buffer(size);
+        };
     auto const make = [&](std::vector<Rank> peers) {
         return TagMetadataPayloadExchange(
             GlobalEnvironment->comm_,
             OpID{44},
             std::move(peers),
-            [this](BufferResource*, std::size_t size, AllocationMode) {
-                return allocate_receive_buffer(size);
-            },
+            ReceiveBufferPolicy{allocate_fn},
             std::chrono::hours{1},
             br.get()
         );
@@ -1066,7 +1701,7 @@ TEST_F(MetadataPayloadExchangeTest, KeepsForcedReceiveInMemoryWhenDiskMoveDisabl
         OpID{42},
         disk_br.get(),
         std::nullopt,
-        TagMetadataPayloadExchange::ForcedReceive::KEEP_IN_MEMORY
+        OnForcedReceiveFn{}
     );
     GlobalEnvironment->barrier();
 
@@ -1078,9 +1713,219 @@ TEST_F(MetadataPayloadExchangeTest, KeepsForcedReceiveInMemoryWhenDiskMoveDisabl
     finish_and_wait();
 }
 
-TEST_F(MetadataPayloadExchangeTest, DefaultAllocateBuffer) {
+// Without a disk resource, `MoveForcedReceiveToDisk` returns the payload unchanged.
+TEST_F(MetadataPayloadExchangeTest, MoveForcedReceiveToDiskWithoutDiskResource) {
+    constexpr std::size_t data_size = 64;
+    auto statistics = Statistics::create();
+    auto no_disk_br = BufferResource::create(
+        *mr,
+        PinnedMemoryDisabled,
+        {},
+        std::nullopt,
+        std::make_shared<StreamPool>(1),
+        statistics
+    );
+    ASSERT_EQ(no_disk_br->disk_resource(), nullptr);
+    auto buffer = create_test_message(comm->rank(), {}, data_size)->release_data();
+    auto const* const source = buffer.get();
+
+    auto ret = MoveForcedReceiveToDisk{}(no_disk_br.get(), std::move(buffer));
+    ASSERT_EQ(ret.get(), source);
+    EXPECT_EQ(ret->mem_type(), MemoryType::DEVICE);
+    verify_data_content(ret.get(), data_size);
+    EXPECT_FALSE(statistics->has_stat("metadata-payload-exchange-moved-to-disk"));
+}
+
+// Without disk space, `MoveForcedReceiveToDisk` returns the payload unchanged.
+TEST_F(MetadataPayloadExchangeTest, MoveForcedReceiveToDiskWithoutDiskSpace) {
+    constexpr std::size_t data_size = 64;
+    TempDir temp_dir;
+    auto statistics = Statistics::create();
+    auto disk_br = make_disk_br(temp_dir, 0, statistics);
+    auto buffer = create_test_message(comm->rank(), {}, data_size)->release_data();
+    auto const* const source = buffer.get();
+
+    auto ret = MoveForcedReceiveToDisk{}(disk_br.get(), std::move(buffer));
+    ASSERT_EQ(ret.get(), source);
+    EXPECT_EQ(ret->mem_type(), MemoryType::DEVICE);
+    verify_data_content(ret.get(), data_size);
+    EXPECT_FALSE(statistics->has_stat("metadata-payload-exchange-moved-to-disk"));
+}
+
+// With disk space, `MoveForcedReceiveToDisk` returns the payload moved to disk and
+// records the moved bytes.
+TEST_F(MetadataPayloadExchangeTest, MoveForcedReceiveToDiskMovesToDisk) {
+    constexpr std::size_t data_size = 64;
+    TempDir temp_dir;
+    auto statistics = Statistics::create();
+    auto disk_br =
+        make_disk_br(temp_dir, std::numeric_limits<std::int64_t>::max(), statistics);
+    auto buffer = create_test_message(comm->rank(), {}, data_size)->release_data();
+
+    auto on_disk = MoveForcedReceiveToDisk{}(disk_br.get(), std::move(buffer));
+    ASSERT_NE(on_disk, nullptr);
+    EXPECT_EQ(on_disk->mem_type(), MemoryType::DISK);
+    auto const stat = statistics->get_stat("metadata-payload-exchange-moved-to-disk");
+    EXPECT_EQ(stat.count(), 1);
+    EXPECT_EQ(stat.value(), data_size);
+
+    auto host_res = disk_br->reserve_or_fail(data_size, MemoryType::HOST);
+    auto in_memory = disk_br->move(std::move(on_disk), host_res);
+    in_memory->stream().sync();
+    verify_data_content(in_memory.get(), data_size);
+}
+
+// If the move to disk throws, `MoveForcedReceiveToDisk` leaves the payload intact.
+TEST_F(MetadataPayloadExchangeTest, MoveForcedReceiveToDiskKeepsPayloadIfMoveThrows) {
+    constexpr std::size_t data_size = 64;
+    TempDir temp_dir;
+    auto statistics = Statistics::create();
+    auto disk_br =
+        make_disk_br(temp_dir, std::numeric_limits<std::int64_t>::max(), statistics);
+    auto buffer = create_test_message(comm->rank(), {}, data_size)->release_data();
+    auto const* const source = buffer.get();
+
+    // The disk reservation succeeds, the copy then fails because the source is locked
+    // (`Buffer::data()` throws).
+    std::ignore = buffer->exclusive_data_access();
+    EXPECT_THROW(
+        std::ignore = MoveForcedReceiveToDisk{}(disk_br.get(), std::move(buffer)),
+        std::logic_error
+    );
+    // NOLINTNEXTLINE(bugprone-use-after-move)
+    ASSERT_EQ(buffer.get(), source);
+    EXPECT_EQ(buffer->mem_type(), MemoryType::DEVICE);
+    EXPECT_FALSE(statistics->has_stat("metadata-payload-exchange-moved-to-disk"));
+    // The file of the failed destination is removed.
+    EXPECT_TRUE(std::filesystem::is_empty(disk_br->disk_resource()->directory()));
+    buffer->unlock();
+    verify_data_content(buffer.get(), data_size);
+}
+
+// `on_forced_receive` is only called for payloads whose receive buffer was forced, and
+// the payload it returns is delivered.
+TEST_F(MetadataPayloadExchangeTest, CallsOnForcedReceiveOnlyForForcedReceives) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr int num_messages = 3;
+    constexpr std::size_t forced_size = 64;
+
+    // Only the first message has to wait for the timeout and is forced. The later
+    // messages wait behind it, but their allocations never fail, so they are never
+    // forced. `on_forced_receive` moves the forced payload to host memory.
+    std::vector<std::size_t> forced_sizes;
+    reset_exchange(
+        [&](BufferResource*,
+            std::size_t size,
+            AllocationMode mode) -> std::unique_ptr<Buffer> {
+            if (size == forced_size && mode == AllocationMode::MAY_FAIL) {
+                return nullptr;
+            }
+            return allocate_receive_buffer(size);
+        },
+        std::chrono::milliseconds{10},
+        OpID{42},
+        nullptr,
+        std::nullopt,
+        [&](BufferResource* exchange_br,
+            std::unique_ptr<Buffer>&& buffer) -> std::unique_ptr<Buffer> {
+            EXPECT_EQ(exchange_br, br.get());
+            forced_sizes.push_back(buffer->size);
+            auto res = exchange_br->reserve_or_fail(buffer->size, MemoryType::HOST);
+            return exchange_br->move(std::move(buffer), res);
+        }
+    );
+    GlobalEnvironment->barrier();
+
+    std::vector<std::unique_ptr<MetadataPayloadExchange::Message>> messages;
+    for (int i = 0; i < num_messages; ++i) {
+        messages.push_back(create_test_message(
+            next_rank,
+            {static_cast<std::uint8_t>(i)},
+            forced_size * safe_cast<std::size_t>(i + 1)
+        ));
+    }
+    comm_interface->send(std::move(messages));
+
+    auto received = receive(num_messages);
+    ASSERT_EQ(received.size(), num_messages);
+    EXPECT_EQ(forced_sizes, std::vector<std::size_t>{forced_size});
+    for (int i = 0; i < num_messages; ++i) {
+        EXPECT_EQ(received[i]->metadata(), std::vector{static_cast<std::uint8_t>(i)});
+        EXPECT_EQ(
+            received[i]->data()->mem_type(),
+            i == 0 ? MemoryType::HOST : MemoryType::DEVICE
+        );
+        received[i]->data()->stream().sync();
+        verify_data_content(
+            received[i]->data(), forced_size * safe_cast<std::size_t>(i + 1)
+        );
+    }
+    finish_and_wait();
+}
+
+// An exception thrown by `on_forced_receive` propagates out of `progress()`.
+TEST_F(MetadataPayloadExchangeTest, ThrowingOnForcedReceivePropagatesFromProgress) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    int num_calls{0};
+    auto const result = force_receive_until_progress_throws<std::runtime_error>(
+        [&](BufferResource*,
+            std::unique_ptr<Buffer>&& buffer) -> std::unique_ptr<Buffer> {
+            ++num_calls;
+            EXPECT_NE(buffer, nullptr);
+            throw std::runtime_error("forced receive failed");
+        }
+    );
+    if (!result.is_receiver) {
+        EXPECT_EQ(num_calls, 0);
+        return;
+    }
+    ASSERT_TRUE(result.what.has_value())
+        << "progress() did not throw within the deadline";
+    EXPECT_EQ(*result.what, "forced receive failed");
+    EXPECT_EQ(num_calls, 1);
+}
+
+// `on_forced_receive` must not return `nullptr`.
+TEST_F(MetadataPayloadExchangeTest, OnForcedReceiveReturningNullptrThrows) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    auto const result = force_receive_until_progress_throws<std::logic_error>(
+        [](BufferResource*, std::unique_ptr<Buffer>&&) -> std::unique_ptr<Buffer> {
+            return nullptr;
+        }
+    );
+    if (!result.is_receiver) {
+        return;
+    }
+    ASSERT_TRUE(result.what.has_value())
+        << "progress() did not throw within the deadline";
+    EXPECT_THAT(*result.what, ::testing::HasSubstr("on_forced_receive returned nullptr"));
+}
+
+TEST_F(MetadataPayloadExchangeTest, RejectsEmptyAllocator) {
+    EXPECT_THROW(
+        TagMetadataPayloadExchange(
+            GlobalEnvironment->comm_,
+            OpID{44},
+            all_remote_ranks(*comm),
+            ReceiveBufferPolicy{},
+            std::chrono::hours{1},
+            br.get()
+        ),
+        std::invalid_argument
+    );
+}
+
+TEST_F(MetadataPayloadExchangeTest, HeadroomRequestingAllocatorAllocates) {
+    HeadroomRequestingAllocator allocate;
     // With memory available, the allocation is made in device memory.
-    auto buffer = default_allocate_buffer(br.get(), 128, AllocationMode::MAY_FAIL);
+    auto buffer = allocate(br.get(), 128, AllocationMode::MAY_FAIL);
     ASSERT_NE(buffer, nullptr);
     EXPECT_EQ(buffer->size, 128);
     EXPECT_EQ(buffer->mem_type(), MemoryType::DEVICE);
@@ -1100,22 +1945,20 @@ TEST_F(MetadataPayloadExchangeTest, DefaultAllocateBuffer) {
             allow_overbooking
         );
     };
+    // An allocator allocates from one buffer resource, so each gets its own.
     auto full_br = make_full_br(AllowOverbooking::YES);
-    EXPECT_EQ(
-        default_allocate_buffer(full_br.get(), 128, AllocationMode::MAY_FAIL), nullptr
-    );
-    buffer = default_allocate_buffer(full_br.get(), 128, AllocationMode::MUST_SUCCEED);
+    HeadroomRequestingAllocator allocate_full;
+    EXPECT_EQ(allocate_full(full_br.get(), 128, AllocationMode::MAY_FAIL), nullptr);
+    buffer = allocate_full(full_br.get(), 128, AllocationMode::MUST_SUCCEED);
     ASSERT_NE(buffer, nullptr);
     EXPECT_EQ(buffer->size, 128);
     EXPECT_EQ(buffer->mem_type(), MemoryType::HOST);
 
     auto strict_br = make_full_br(AllowOverbooking::NO);
-    EXPECT_EQ(
-        default_allocate_buffer(strict_br.get(), 128, AllocationMode::MAY_FAIL), nullptr
-    );
+    HeadroomRequestingAllocator allocate_strict;
+    EXPECT_EQ(allocate_strict(strict_br.get(), 128, AllocationMode::MAY_FAIL), nullptr);
     EXPECT_THROW(
-        std::ignore =
-            default_allocate_buffer(strict_br.get(), 128, AllocationMode::MUST_SUCCEED),
+        std::ignore = allocate_strict(strict_br.get(), 128, AllocationMode::MUST_SUCCEED),
         std::runtime_error
     );
 }

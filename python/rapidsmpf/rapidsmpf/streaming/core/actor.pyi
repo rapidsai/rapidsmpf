@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Collection
-from typing import Concatenate, ParamSpec
+from collections.abc import Awaitable, Callable, Collection, Coroutine
+from typing import Any, Concatenate, ParamSpec
 
 from rapidsmpf.streaming.core.channel import Channel
 from rapidsmpf.streaming.core.context import Context
@@ -18,7 +18,7 @@ def define_actor(
     *, extra_channels: Collection[Channel] = ()
 ) -> Callable[
     [Callable[Concatenate[Context, P], Awaitable[None]]],
-    Callable[Concatenate[Context, P], Awaitable[None]],
+    Callable[Concatenate[Context, P], Coroutine[Any, Any, None]],
 ]: ...
 def run_actor_network(
     ctx: Context, *, actors: Collection[CppActor | Awaitable[None]]

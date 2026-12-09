@@ -4,6 +4,7 @@
 from cpython.object cimport PyObject
 from cpython.ref cimport Py_INCREF
 from cython.operator cimport dereference as deref
+from libcpp cimport bool
 from libcpp.memory cimport shared_ptr
 from libcpp.utility cimport move
 
@@ -170,18 +171,20 @@ cdef extern from * nogil:
     namespace {
     coro::task<void> channel_send_task(
         std::shared_ptr<rapidsmpf::streaming::Channel> channel,
-        rapidsmpf::streaming::Message msg
+        rapidsmpf::streaming::Message msg,
+        std::shared_ptr<bool> sent_output
     ) {
-        co_await channel->send(std::move(msg));
+        *sent_output = co_await channel->send(std::move(msg));
     }
 
-    void cpp_channel_send(
+    std::shared_ptr<bool> cpp_channel_send(
         std::shared_ptr<rapidsmpf::streaming::Context> ctx,
         std::shared_ptr<rapidsmpf::streaming::Channel> channel,
         rapidsmpf::streaming::Message msg,
         void (*cpp_set_py_future)(void*, const char *),
         rapidsmpf::OwningWrapper py_future
     ) {
+        auto sent_output = std::make_shared<bool>(false);
         RAPIDSMPF_EXPECTS(
             ctx->executor()->spawn_detached(
                 cython_libcoro_task_wrapper(
@@ -189,16 +192,18 @@ cdef extern from * nogil:
                     std::move(py_future),
                     channel_send_task(
                         std::move(channel),
-                        std::move(msg)
+                        std::move(msg),
+                        sent_output
                     )
                 )
             ),
             "libcoro's spawn_detached() failed to spawn task"
         );
+        return sent_output;
     }
     }  // namespace
     """
-    void cpp_channel_send(
+    shared_ptr[bool] cpp_channel_send(
         shared_ptr[cpp_Context] ctx,
         shared_ptr[cpp_Channel] channel,
         cpp_Message msg,
@@ -212,18 +217,20 @@ cdef extern from * nogil:
     namespace {
     coro::task<void> channel_send_metadata_task(
         std::shared_ptr<rapidsmpf::streaming::Channel> channel,
-        rapidsmpf::streaming::Message msg
+        rapidsmpf::streaming::Message msg,
+        std::shared_ptr<bool> sent_output
     ) {
-        co_await channel->send_metadata(std::move(msg));
+        *sent_output = co_await channel->send_metadata(std::move(msg));
     }
 
-    void cpp_channel_send_metadata(
+    std::shared_ptr<bool> cpp_channel_send_metadata(
         std::shared_ptr<rapidsmpf::streaming::Context> ctx,
         std::shared_ptr<rapidsmpf::streaming::Channel> channel,
         rapidsmpf::streaming::Message msg,
         void (*cpp_set_py_future)(void*, const char *),
         rapidsmpf::OwningWrapper py_future
     ) {
+        auto sent_output = std::make_shared<bool>(false);
         RAPIDSMPF_EXPECTS(
             ctx->executor()->spawn_detached(
                 cython_libcoro_task_wrapper(
@@ -231,16 +238,18 @@ cdef extern from * nogil:
                     std::move(py_future),
                     channel_send_metadata_task(
                         std::move(channel),
-                        std::move(msg)
+                        std::move(msg),
+                        sent_output
                     )
                 )
             ),
             "could not spawn task on thread pool"
         );
+        return sent_output;
     }
     }  // namespace
     """
-    void cpp_channel_send_metadata(
+    shared_ptr[bool] cpp_channel_send_metadata(
         shared_ptr[cpp_Context] ctx,
         shared_ptr[cpp_Channel] channel,
         cpp_Message msg,
@@ -379,6 +388,21 @@ cdef class Channel:
     """
     A coroutine-based, bounded channel for asynchronously sending and
     receiving `Message` objects.
+
+    Messages from a single sender are received in the order they were sent,
+    each at most once.
+
+    Notes
+    -----
+    Every channel must eventually be drained (``drain``) or shut down
+    (``shutdown``). Until then, a ``recv`` on an empty channel waits
+    indefinitely (it never returns an empty message). ``drain`` stops new sends
+    and waits until every message in the channel has been received. After
+    ``shutdown``, messages sent but not yet received are never delivered and
+    are discarded no later than when the channel is destroyed.
+
+    There is no implied ordering between metadata messages (``send_metadata``)
+    and ordinary messages.
     """
     def __init__(self):
         raise ValueError(
@@ -463,7 +487,11 @@ cdef class Channel:
 
         Notes
         -----
-        Pending and future ``send``/``recv`` operations will complete with failure.
+        Pending and future ``send`` operations return ``False``, and pending and
+        future ``recv`` operations return ``None``. A pending ``send`` that returns
+        ``False`` may still have delivered its message, see ``send``.
+        Messages sent but not yet received are never delivered and are
+        discarded no later than when the channel is destroyed.
         """
         ret = asyncio.get_running_loop().create_future()
         Py_INCREF(ret)
@@ -486,6 +514,11 @@ cdef class Channel:
         ----------
         ctx
             The current streaming context.
+
+        Notes
+        -----
+        Pending and future ``send_metadata`` operations return ``False``, and
+        pending and future ``recv_metadata`` operations return ``None``.
         """
         ret = asyncio.get_running_loop().create_future()
         Py_INCREF(ret)
@@ -509,14 +542,22 @@ cdef class Channel:
         msg
             Message to move into the channel.
 
+        Returns
+        -------
+        ``True`` if the message was put into the channel, or ``False`` if the
+        channel is shut down or draining. On ``False``, the caller should stop
+        sending. A message whose ``send`` returns ``False`` may still be received,
+        if the channel was shut down or drained while the ``send`` completed.
+
         Warnings
         --------
         ``msg`` is released and left empty after this call.
         """
         ret = asyncio.get_running_loop().create_future()
         Py_INCREF(ret)
+        cdef shared_ptr[bool] c_sent
         with nogil:
-            cpp_channel_send(
+            c_sent = cpp_channel_send(
                 ctx._handle,
                 self._handle,
                 move(msg._handle),
@@ -524,6 +565,7 @@ cdef class Channel:
                 move(cpp_OwningWrapper(<void*><PyObject*>ret, py_deleter)),
             )
         await await_cpp_future(ret, on_cancel=lambda: self.shutdown(ctx))
+        return deref(c_sent)
 
     async def send_metadata(self, Context ctx, Message msg not None):
         """
@@ -536,14 +578,21 @@ cdef class Channel:
         msg
             Metadata message to move into the channel.
 
+        Returns
+        -------
+        ``True`` if the message was put into the metadata channel, or ``False``
+        if the metadata channel is shut down or draining, in which case the
+        message was not put into it.
+
         Warnings
         --------
         ``msg`` is released and left empty after this call.
         """
         ret = asyncio.get_running_loop().create_future()
         Py_INCREF(ret)
+        cdef shared_ptr[bool] c_sent
         with nogil:
-            cpp_channel_send_metadata(
+            c_sent = cpp_channel_send_metadata(
                 ctx._handle,
                 self._handle,
                 move(msg._handle),
@@ -551,6 +600,7 @@ cdef class Channel:
                 move(cpp_OwningWrapper(<void*><PyObject*>ret, py_deleter)),
             )
         await await_cpp_future(ret, on_cancel=lambda: self.shutdown_metadata(ctx))
+        return deref(c_sent)
 
     async def recv(self, Context ctx not None):
         """

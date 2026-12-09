@@ -39,13 +39,16 @@ class SparseAlltoall {
      * @param op_id Unique identifier for the collective.
      * @param srcs Ranks this rank expects to receive from.
      * @param dsts Ranks this rank may send to.
+     * @param reservation_context Opaque telemetry attribution token for internal
+     * reservations.
      */
     SparseAlltoall(
         std::shared_ptr<Context> ctx,
         std::shared_ptr<Communicator> comm,
         OpID op_id,
         std::vector<Rank> srcs,
-        std::vector<Rank> dsts
+        std::vector<Rank> dsts,
+        ReservationContext reservation_context = {}
     );
 
     SparseAlltoall(SparseAlltoall const&) = delete;
@@ -85,6 +88,9 @@ class SparseAlltoall {
      * Several coroutines may await `wait()` concurrently.
      *
      * @return Coroutine that completes when the collective has completed.
+     *
+     * @throws Rethrows the exception raised on the progress thread on behalf of the
+     * collective, if it failed.
      */
     [[nodiscard]] coro::task<void> wait();
 

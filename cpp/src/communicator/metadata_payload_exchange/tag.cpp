@@ -49,21 +49,24 @@ TagMetadataPayloadExchange::TagMetadataPayloadExchange(
     std::shared_ptr<Communicator> comm,
     OpID op_id,
     std::vector<Rank> peers,
-    AllocateBufferFn allocate_buffer_fn,
+    ReceiveBufferPolicy receive_buffer_policy,
     Duration allocation_timeout,
-    BufferResource* br,
-    ForcedReceive forced_receive
+    BufferResource* br
 )
     : comm_(std::move(comm)),
       nranks_(comm_->nranks()),
       rank_(comm_->rank()),
       metadata_tag_{op_id, 0},
       gpu_data_tag_{op_id, 1},
-      allocate_buffer_fn_(std::move(allocate_buffer_fn)),
+      receive_buffer_policy_(std::move(receive_buffer_policy)),
       allocation_timeout_(allocation_timeout),
-      br_(br),
-      forced_receive_(forced_receive) {
+      br_(br) {
     RAPIDSMPF_EXPECTS(br_ != nullptr, "the buffer resource pointer cannot be NULL");
+    RAPIDSMPF_EXPECTS(
+        receive_buffer_policy_.allocate != nullptr,
+        "the receive buffer allocator cannot be empty",
+        std::invalid_argument
+    );
     for (Rank peer : peers) {
         RAPIDSMPF_EXPECTS(
             peer >= 0 && peer < nranks_, "peer is not a valid rank", std::out_of_range
@@ -448,9 +451,16 @@ TagMetadataPayloadExchange::complete_data_transfers() {
                 }
                 auto received_buffer = comm_->release_data(std::move(node.mapped()));
                 if (tag_msg.forced_allocation
-                    && forced_receive_ == ForcedReceive::MOVE_TO_DISK)
+                    && receive_buffer_policy_.on_forced_receive != nullptr)
                 {
-                    try_move_to_disk(received_buffer);
+                    received_buffer = receive_buffer_policy_.on_forced_receive(
+                        br_, std::move(received_buffer)
+                    );
+                    RAPIDSMPF_EXPECTS(
+                        received_buffer != nullptr,
+                        "on_forced_receive returned nullptr",
+                        std::logic_error
+                    );
                 }
                 tag_msg.message->set_data(std::move(received_buffer));
                 completed_messages.push_back(std::move(tag_msg.message));
@@ -472,7 +482,8 @@ bool TagMetadataPayloadExchange::try_attach_receive_buffer(
     RAPIDSMPF_EXPECTS(
         tag_msg.is_awaiting_buffer(), "message is not waiting for a buffer"
     );
-    auto buffer = allocate_buffer_fn_(br_, tag_msg.expected_payload_size, mode);
+    auto buffer =
+        receive_buffer_policy_.allocate(br_, tag_msg.expected_payload_size, mode);
     if (buffer == nullptr) {
         RAPIDSMPF_EXPECTS(
             mode == AllocationMode::MAY_FAIL,
@@ -522,18 +533,6 @@ void TagMetadataPayloadExchange::force_allocation_progress_if_stalled() {
     try_attach_receive_buffer(*oldest, AllocationMode::MUST_SUCCEED);
     statistics_->add_stat("metadata-payload-exchange-forced-allocations", 1);
     oldest->forced_allocation = true;
-}
-
-void TagMetadataPayloadExchange::try_move_to_disk(std::unique_ptr<Buffer>& buffer) {
-    if (br_->disk_resource() == nullptr) {
-        return;
-    }
-    auto reservation = br_->try_reserve(buffer->size, MemoryType::DISK);
-    if (!reservation.has_value()) {
-        return;
-    }
-    statistics_->add_bytes_stat("metadata-payload-exchange-moved-to-disk", buffer->size);
-    buffer = br_->move(std::move(buffer), *reservation);
 }
 
 void TagMetadataPayloadExchange::cleanup_completed_operations() {

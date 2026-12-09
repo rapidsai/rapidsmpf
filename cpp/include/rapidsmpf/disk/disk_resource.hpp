@@ -23,10 +23,16 @@ class BufferResource;
  * Uses KvikIO with CompatMode::AUTO (GDS when available, POSIX/compat otherwise).
  *
  * Each resource atomically creates and exclusively owns its directory. The directory
- * is removed when the resource is destroyed.
+ * and any files left in it are removed when the resource is destroyed.
  */
 class DiskResource : public BackRefMixin<BufferResource> {
   public:
+    /**
+     * @brief Remove the directory and any files left in it.
+     *
+     * Buffers remove their own files, so files left here are leaked, for example a file
+     * released from a buffer. Removing them logs a warning.
+     */
     ~DiskResource() noexcept;
 
     DiskResource(DiskResource const&) = delete;
@@ -98,19 +104,23 @@ class DiskResource : public BackRefMixin<BufferResource> {
      *
      * Synchronizes @p stream first, so the copy runs after all work already enqueued on
      * it (as in `write()` and `read()`). The transfer itself is host-side, using
-     * `copy_file_range(2)`. The destination is created if missing, and existing bytes
-     * outside the written range are preserved.
+     * `copy_file_range(2)`, which shares the blocks instead of copying them on
+     * filesystems that support it, such as XFS and btrfs. Falls back to `sendfile(2)`
+     * where `copy_file_range(2)` cannot copy between the two files, for example across
+     * filesystems of different types. The destination is created if missing, and
+     * existing bytes outside the written range are preserved.
      *
      * @param src_path Source file path.
-     * @param dst_path Destination file path. Must differ from @p src_path.
+     * @param dst_path Destination file path. Must not be the same file as @p src_path,
+     *        including through a different spelling of the path or a hard link.
      * @param size Number of bytes to copy.
      * @param stream CUDA stream to synchronize before the copy.
      * @param src_offset Byte offset within the source file.
      * @param dst_offset Byte offset within the destination file.
      * @return Number of bytes transferred. The caller must check this against
      *         @p size.
-     * @throws std::invalid_argument if @p src_path equals @p dst_path or an offset is
-     *         negative.
+     * @throws std::invalid_argument if @p src_path and @p dst_path are the same file or
+     *         an offset is negative.
      * @throws std::runtime_error if the kernel or filesystem rejects the copy.
      */
     [[nodiscard]] std::size_t copy(
@@ -121,6 +131,46 @@ class DiskResource : public BackRefMixin<BufferResource> {
         std::ptrdiff_t src_offset = 0,
         std::ptrdiff_t dst_offset = 0
     ) const;
+
+    /**
+     * @brief Create an independent copy of a file under `directory()`.
+     *
+     * Copies the whole file the same way as `copy()`, which shares the blocks instead of
+     * copying them on filesystems that support it. Either way, later writes to one file
+     * never affect the other.
+     *
+     * The file size is read before the copy. A file that shrinks in the meantime makes
+     * the call throw, while bytes appended to it are not copied. Do not clone files that
+     * are still being written.
+     *
+     * @param path Existing regular file to clone. May be outside `directory()`.
+     * @param stream CUDA stream to synchronize before cloning, as in `copy()`.
+     * @return Path of the new file under `directory()`.
+     * @throws std::invalid_argument if @p path is not an existing regular file.
+     * @throws std::runtime_error if the copy fails. Nothing is left behind in
+     *         `directory()` in that case.
+     */
+    [[nodiscard]] std::filesystem::path clone(
+        std::filesystem::path const& path, cuda::stream_ref stream
+    ) const;
+
+    /**
+     * @brief Take ownership of a file by placing it under `directory()`.
+     *
+     * If @p path is already directly under `directory()` (compared by device and inode,
+     * so equivalent spellings of the directory match), it is returned unchanged.
+     * Otherwise the file is relocated to a new unique path under `directory()`.
+     * This uses `rename(2)` (atomic, no copy) and, if @p path is on a different
+     * filesystem, falls back to copying the file with `copy()` and removing the source,
+     * which is proportional to the file size. If relocation fails, the source is left
+     * in place and nothing is left behind in `directory()`.
+     *
+     * @param path Existing regular file to adopt.
+     * @return Path of the file under `directory()`.
+     * @throws std::invalid_argument if @p path is not an existing regular file.
+     * @throws std::runtime_error if the file cannot be relocated.
+     */
+    [[nodiscard]] std::filesystem::path adopt(std::filesystem::path const& path) const;
 
     /**
      * @brief Durably synchronize file data to storage.

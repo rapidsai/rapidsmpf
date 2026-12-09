@@ -4,12 +4,15 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 #include <ucxx/request.h>
 
@@ -194,10 +197,11 @@ class SharedResources {
     /**
      * @brief Destroy UCXX shared resources.
      *
-     * The listener is destroyed first, before any other member. `listener_callback`
-     * receives a raw pointer to this object, so destroying the listener first ensures
-     * a late connection request can never reach a partially destroyed object (e.g.,
-     * if the worker were progressed while endpoints are being destroyed).
+     * The listener is destroyed first, before any other member. The listener callback
+     * only holds a weak reference to this object, so a late connection request cannot
+     * reach it once its destruction started. Destroying the listener first ensures its
+     * `close()` waits for a listener callback that is still executing, and thus still
+     * holds its own strong reference to this object.
      */
     ~SharedResources() noexcept {
         listener_.reset();
@@ -368,6 +372,29 @@ class SharedResources {
     [[nodiscard]] std::shared_ptr<::ucxx::Endpoint> get_endpoint(Rank const rank) {
         std::lock_guard<std::mutex> lock(endpoints_mutex_);
         return rank_to_endpoint_.at(rank);
+    }
+
+    /**
+     * @brief Cancel the in-flight requests of all endpoints.
+     *
+     * The cancellation runs on the UCX progress thread if it is running, waiting at
+     * most `period` for each endpoint, otherwise on the calling thread.
+     *
+     * @param period The maximum time to wait for each endpoint.
+     */
+    void cancel_inflight_requests(std::chrono::nanoseconds period) {
+        std::vector<std::shared_ptr<::ucxx::Endpoint>> endpoints;
+        {
+            std::lock_guard<std::mutex> lock(endpoints_mutex_);
+            for (auto const& [rank, endpoint] : rank_to_endpoint_) {
+                endpoints.push_back(endpoint);
+            }
+        }
+        for (auto& endpoint : endpoints) {
+            std::ignore = endpoint->cancelInflightRequestsBlocking(
+                safe_cast<std::uint64_t>(period.count())
+            );
+        }
     }
 
     /**
@@ -938,16 +965,21 @@ void register_control_callback(
  * `ControlMessage::AssignRank` to each incoming client to let the client know
  * which rank it should now respond to in the communicator world.
  */
-void listener_callback(ucp_conn_request_h conn_request, void* arg) {
-    auto shared_resources = reinterpret_cast<rapidsmpf::ucxx::SharedResources*>(arg);
-
+void listener_callback(
+    std::shared_ptr<::ucxx::Listener> const& listener,
+    ucp_conn_request_h conn_request,
+    std::shared_ptr<rapidsmpf::ucxx::SharedResources> const& shared_resources
+) {
     ucp_conn_request_attr_t attr{};
     attr.field_mask = UCP_CONN_REQUEST_ATTR_FIELD_CLIENT_ADDR;
     auto status = ucp_conn_request_query(conn_request, &attr);
     if (status != UCS_OK) {
         if (shared_resources->logger)
             // TODO: this should be error, but error level doesn't exist.
-            shared_resources->logger->warn("Failed to create endpoint to client");
+            shared_resources->logger->warn(
+                "Failed to query connection request, rejecting it"
+            );
+        listener->reject(conn_request);
         return;
     }
 
@@ -965,8 +997,7 @@ void listener_callback(ucp_conn_request_h conn_request, void* arg) {
         );
 
     auto endpoint =
-        shared_resources->get_listener()
-            ->endpointBuilder(conn_request)
+        listener->endpointBuilder(conn_request)
             .endpointErrorHandling(shared_resources->endpoint_error_handling())
             .build();
 
@@ -995,9 +1026,85 @@ void listener_callback(ucp_conn_request_h conn_request, void* arg) {
 }
 
 /**
+ * @brief Create a listener on a worker that executes `listener_callback`.
+ *
+ * The listener callback only holds a weak reference to the shared resources, since
+ * they own the listener. Connection requests are rejected once the shared resources
+ * are destroyed.
+ *
+ * @param worker The worker to create the listener on.
+ * @param shared_resources The shared resources passed to `listener_callback`.
+ * @return The listener.
+ */
+std::shared_ptr<::ucxx::Listener> create_listener(
+    std::shared_ptr<::ucxx::Worker> const& worker,
+    std::shared_ptr<rapidsmpf::ucxx::SharedResources> const& shared_resources
+) {
+    std::weak_ptr weak_resources{shared_resources};
+    return worker
+        ->listenerBuilder(
+            0,
+            [weak_resources](
+                std::shared_ptr<::ucxx::Listener> listener,
+                ucp_conn_request_h conn_request,
+                std::shared_ptr<void> /* callbackData */
+            ) {
+                if (auto resources = weak_resources.lock()) {
+                    listener_callback(listener, conn_request, resources);
+                } else {
+                    // The shared resources, including the logger, are destroyed, so
+                    // reject the request without logging it.
+                    listener->reject(conn_request);
+                }
+            }
+        )
+        .build();
+}
+
+/**
+ * @brief Stops the progress thread of a worker when leaving scope, unless dismissed.
+ *
+ * Callbacks executing on the progress thread, such as the listener callback, hold a
+ * strong reference to the shared resources. If the scope owning the shared resources
+ * is left with an exception while such a callback executes, the shared resources, and
+ * with them the worker, would be destroyed on the progress thread, which cannot stop
+ * itself. Declaring this guard after the shared resources stops the progress thread,
+ * waiting for any executing callback, before the shared resources are released.
+ */
+class ProgressThreadStopGuard {
+  public:
+    /**
+     * @brief Construct the guard.
+     *
+     * @param worker The worker whose progress thread to stop, or nullptr to do nothing.
+     */
+    explicit ProgressThreadStopGuard(std::shared_ptr<::ucxx::Worker> worker)
+        : worker_{std::move(worker)} {}
+
+    ~ProgressThreadStopGuard() noexcept {
+        if (worker_ != nullptr) {
+            worker_->stopProgressThread();
+        }
+    }
+
+    ProgressThreadStopGuard(ProgressThreadStopGuard const&) = delete;
+    ProgressThreadStopGuard& operator=(ProgressThreadStopGuard const&) = delete;
+
+    /**
+     * @brief Don't stop the progress thread when leaving scope.
+     */
+    void dismiss() noexcept {
+        worker_ = nullptr;
+    }
+
+  private:
+    std::shared_ptr<::ucxx::Worker> worker_;
+};
+
+/**
  * @brief Callback executed by UCXX progress thread to create/acquire CUDA context.
  */
-void create_cuda_context_callback(void* /* callbackArg */) {
+void create_cuda_context_callback(std::shared_ptr<void> /* callbackData */) {
     cudaFree(nullptr);
 }
 
@@ -1041,7 +1148,7 @@ std::unique_ptr<rapidsmpf::ucxx::InitializedRank> init(
         if (progress_mode == ProgressMode::ThreadBlocking
             || progress_mode == ProgressMode::ThreadPolling)
         {
-            worker->setProgressThreadStartCallback(create_cuda_context_callback, nullptr);
+            worker->setProgressThreadStartCallback(create_cuda_context_callback);
             worker->startProgressThread(progress_mode == ProgressMode::ThreadPolling);
         };
 
@@ -1058,17 +1165,18 @@ std::unique_ptr<rapidsmpf::ucxx::InitializedRank> init(
     };
 
     if (remote_address) {
+        std::shared_ptr<::ucxx::Worker> created_worker{nullptr};
         if (worker == nullptr) {
-            worker = create_worker();
+            worker = created_worker = create_worker();
         }
         auto shared_resources = std::make_shared<rapidsmpf::ucxx::SharedResources>(
             worker, false, nranks, std::move(options)
         );
+        // A worker passed by the caller is kept alive by it, only stop our own.
+        ProgressThreadStopGuard stop_progress_thread_on_error{created_worker};
 
         // Create listener
-        shared_resources->register_listener(
-            worker->listenerBuilder(0, listener_callback, shared_resources.get()).build()
-        );
+        shared_resources->register_listener(create_listener(worker, shared_resources));
         auto listener = shared_resources->get_listener();
 
         register_control_callback(worker, shared_resources);
@@ -1171,19 +1279,21 @@ std::unique_ptr<rapidsmpf::ucxx::InitializedRank> init(
             while (!req->isCompleted())
                 shared_resources->progress_worker();
         }
+        stop_progress_thread_on_error.dismiss();
         return std::make_unique<rapidsmpf::ucxx::InitializedRank>(shared_resources);
     } else {
+        std::shared_ptr<::ucxx::Worker> created_worker{nullptr};
         if (worker == nullptr) {
-            worker = create_worker();
+            worker = created_worker = create_worker();
         }
         auto shared_resources = std::make_shared<rapidsmpf::ucxx::SharedResources>(
             worker, true, nranks, std::move(options)
         );
+        // A worker passed by the caller is kept alive by it, only stop our own.
+        ProgressThreadStopGuard stop_progress_thread_on_error{created_worker};
 
         // Create listener
-        shared_resources->register_listener(
-            worker->listenerBuilder(0, listener_callback, shared_resources.get()).build()
-        );
+        shared_resources->register_listener(create_listener(worker, shared_resources));
         auto listener = shared_resources->get_listener();
 
         // TODO: Enable when Logger can be created before the UCXX communicator object.
@@ -1195,6 +1305,7 @@ std::unique_ptr<rapidsmpf::ucxx::InitializedRank> init(
 
         register_self_endpoint(*worker, *shared_resources);
 
+        stop_progress_thread_on_error.dismiss();
         return std::make_unique<rapidsmpf::ucxx::InitializedRank>(
             std::move(shared_resources)
         );
@@ -1296,6 +1407,7 @@ std::shared_ptr<::ucxx::Endpoint> UCXX::get_endpoint(Rank rank) {
 std::unique_ptr<Communicator::Future> UCXX::send(
     std::unique_ptr<std::vector<std::uint8_t>> msg, Rank rank, Tag tag
 ) {
+    throw_if_aborted();
     RAPIDSMPF_EXPECTS(msg != nullptr, "msg cannot be null", std::invalid_argument);
     auto req = get_endpoint(rank)
                    ->tagSendBuilder(
@@ -1304,12 +1416,13 @@ std::unique_ptr<Communicator::Future> UCXX::send(
                        tag_with_rank(shared_resources_->rank(), static_cast<int>(tag))
                    )
                    .build();
-    return std::make_unique<Future>(req, std::move(msg));
+    return std::make_unique<Future>(req, std::move(msg), graveyard());
 }
 
 std::unique_ptr<Communicator::Future> UCXX::send(
     std::unique_ptr<Buffer> msg, Rank rank, Tag tag
 ) {
+    throw_if_aborted();
     RAPIDSMPF_EXPECTS(msg != nullptr, "msg buffer cannot be null", std::invalid_argument);
     RAPIDSMPF_EXPECTS(msg->is_latest_write_done(), "msg must be ready", std::logic_error);
     auto req =
@@ -1318,12 +1431,13 @@ std::unique_ptr<Communicator::Future> UCXX::send(
                 msg->data(), msg->size, tag_with_rank(shared_resources_->rank(), tag)
             )
             .build();
-    return std::make_unique<Future>(req, std::move(msg));
+    return std::make_unique<Future>(req, std::move(msg), graveyard());
 }
 
 std::unique_ptr<Communicator::Future> UCXX::recv(
     Rank rank, Tag tag, std::unique_ptr<Buffer> recv_buffer
 ) {
+    throw_if_aborted();
     RAPIDSMPF_EXPECTS(
         recv_buffer != nullptr, "recv buffer cannot be null", std::invalid_argument
     );
@@ -1338,12 +1452,13 @@ std::unique_ptr<Communicator::Future> UCXX::recv(
                        ::ucxx::TagMaskFull
                    )
                    .build();
-    return std::make_unique<Future>(req, std::move(recv_buffer));
+    return std::make_unique<Future>(req, std::move(recv_buffer), graveyard());
 }
 
 std::unique_ptr<Communicator::Future> UCXX::recv_sync_host_data(
     Rank rank, Tag tag, std::unique_ptr<std::vector<std::uint8_t>> synced_buffer
 ) {
+    throw_if_aborted();
     RAPIDSMPF_EXPECTS(
         synced_buffer != nullptr, "recv host buffer cannot be null", std::invalid_argument
     );
@@ -1355,10 +1470,11 @@ std::unique_ptr<Communicator::Future> UCXX::recv_sync_host_data(
                        ::ucxx::TagMaskFull
                    )
                    .build();
-    return std::make_unique<Future>(req, std::move(synced_buffer));
+    return std::make_unique<Future>(req, std::move(synced_buffer), graveyard());
 }
 
 std::pair<std::unique_ptr<std::vector<std::uint8_t>>, Rank> UCXX::recv_any(Tag tag) {
+    throw_if_aborted();
     progress_worker();
     auto probe = shared_resources_->get_worker()->tagProbe(
         ::ucxx::Tag(static_cast<int>(tag)), UserTagMask, true
@@ -1386,6 +1502,7 @@ std::pair<std::unique_ptr<std::vector<std::uint8_t>>, Rank> UCXX::recv_any(Tag t
 }
 
 std::unique_ptr<std::vector<std::uint8_t>> UCXX::recv_from(Rank src, Tag tag) {
+    throw_if_aborted();
     progress_worker();
     auto probe = shared_resources_->get_worker()->tagProbe(
         tag_with_rank(src, static_cast<int>(tag)), ::ucxx::TagMaskFull, true
@@ -1420,9 +1537,10 @@ UCXX::test_some(std::vector<std::unique_ptr<Communicator::Future>>& future_vecto
     std::vector<std::size_t> indices;
     indices.reserve(future_vector.size());
     for (std::size_t i = 0; i < future_vector.size(); i++) {
-        auto ucxx_future = dynamic_cast<Future const*>(future_vector[i].get());
+        auto ucxx_future = dynamic_cast<Future*>(future_vector[i].get());
         RAPIDSMPF_EXPECTS(ucxx_future != nullptr, "future isn't a UCXX::Future");
         if (ucxx_future->req_->isCompleted()) {
+            ucxx_future->completed_ = true;
             ucxx_future->req_->checkError();
             indices.push_back(i);
         } else {
@@ -1458,9 +1576,10 @@ std::unordered_map<std::size_t, std::unique_ptr<Communicator::Future>> UCXX::tes
     progress_worker();
     std::unordered_map<std::size_t, std::unique_ptr<Communicator::Future>> completed;
     for (auto it = future_map.begin(); it != future_map.end();) {
-        auto ucxx_future = dynamic_cast<Future const*>(it->second.get());
+        auto ucxx_future = dynamic_cast<Future*>(it->second.get());
         RAPIDSMPF_EXPECTS(ucxx_future != nullptr, "future isn't a UCXX::Future");
         if (ucxx_future->req_->isCompleted()) {
+            ucxx_future->completed_ = true;
             ucxx_future->req_->checkError();
             completed.insert(future_map.extract(it++));
         } else {
@@ -1475,6 +1594,7 @@ bool UCXX::test(std::unique_ptr<Communicator::Future>& future) {
     RAPIDSMPF_EXPECTS(ucxx_future != nullptr, "future isn't a UCXX::Future");
     progress_worker();
     auto flag = ucxx_future->req_->isCompleted();
+    ucxx_future->completed_ = flag;
     ucxx_future->req_->checkError();
     return flag;
 }
@@ -1482,23 +1602,24 @@ bool UCXX::test(std::unique_ptr<Communicator::Future>& future) {
 std::vector<std::unique_ptr<Buffer>> UCXX::wait_all(
     std::vector<std::unique_ptr<Communicator::Future>>&& futures
 ) {
-    std::vector<std::shared_ptr<::ucxx::Request>> reqs;
-    reqs.reserve(futures.size());
+    std::vector<Future*> ucxx_futures;
+    ucxx_futures.reserve(futures.size());
     for (auto const& future : futures) {
-        auto ucxx_future = dynamic_cast<Future const*>(future.get());
+        auto ucxx_future = dynamic_cast<Future*>(future.get());
         RAPIDSMPF_EXPECTS(ucxx_future != nullptr, "future isn't a UCXX::Future");
-        reqs.push_back(ucxx_future->req_);
+        ucxx_futures.push_back(ucxx_future);
     }
-    while (!std::ranges::all_of(reqs, [](auto&& req) {
-        auto flag = req->isCompleted();
-        req->checkError();
+    while (!std::ranges::all_of(ucxx_futures, [](Future* future) {
+        auto flag = future->req_->isCompleted();
+        future->completed_ = flag;
+        future->req_->checkError();
         return flag;
     }))
     {
         progress_worker();
     }
     std::vector<std::unique_ptr<Buffer>> result;
-    result.reserve(reqs.size());
+    result.reserve(futures.size());
     for (auto&& future : futures) {
         result.push_back(release_data(std::move(future)));
     }
@@ -1518,6 +1639,7 @@ std::unique_ptr<Buffer> UCXX::wait(std::unique_ptr<Communicator::Future> future)
     while (!ucxx_future->req_->isCompleted()) {
         progress_worker();
     }
+    ucxx_future->completed_ = true;
     ucxx_future->req_->checkError();
     ucxx_future->data_buffer_->unlock();
     return std::move(ucxx_future->data_buffer_);
@@ -1526,6 +1648,13 @@ std::unique_ptr<Buffer> UCXX::wait(std::unique_ptr<Communicator::Future> future)
 std::unique_ptr<Buffer> UCXX::release_data(std::unique_ptr<Communicator::Future> future) {
     auto ucxx_future = dynamic_cast<Future*>(future.get());
     RAPIDSMPF_EXPECTS(ucxx_future != nullptr, "future isn't a UCXX::Future");
+    // Its buffer may still be accessed until the completion was observed, e.g., by
+    // `test()`.
+    RAPIDSMPF_EXPECTS(
+        ucxx_future->completed_,
+        "the communication of the future has not completed",
+        std::logic_error
+    );
     RAPIDSMPF_EXPECTS(ucxx_future->data_buffer_ != nullptr, "future has no data");
     ucxx_future->data_buffer_->unlock();
     return std::move(ucxx_future->data_buffer_);
@@ -1536,6 +1665,11 @@ std::unique_ptr<std::vector<std::uint8_t>> UCXX::release_sync_host_data(
 ) {
     auto ucxx_future = dynamic_cast<Future*>(future.get());
     RAPIDSMPF_EXPECTS(ucxx_future != nullptr, "future isn't a UCXX::Future");
+    RAPIDSMPF_EXPECTS(
+        ucxx_future->completed_,
+        "the communication of the future has not completed",
+        std::logic_error
+    );
     RAPIDSMPF_EXPECTS(ucxx_future->synced_host_data_ != nullptr, "future has no data");
     return std::move(ucxx_future->synced_host_data_);
 }
@@ -1551,9 +1685,69 @@ std::string UCXX::str() const {
     return ss.str();
 }
 
+namespace {
+/// @brief How long `~UCXX()` waits for the cancellation of each endpoint's requests.
+constexpr auto cancel_inflight_period = std::chrono::milliseconds{100};
+
+/**
+ * @brief The in-flight communication of a destroyed UCXX future.
+ *
+ * Holds the request, which keeps the worker alive. Cancelled by `~UCXX()`, through the
+ * endpoints, on the UCX progress thread.
+ */
+class UcxxGrave final : public Communicator::FutureGraveyard::Grave {
+  public:
+    UcxxGrave(
+        std::shared_ptr<::ucxx::Request> req,
+        std::unique_ptr<Buffer> data_buffer,
+        std::unique_ptr<std::vector<std::uint8_t>> synced_host_data
+    )
+        : req_{std::move(req)},
+          data_buffer_{std::move(data_buffer)},
+          synced_host_data_{std::move(synced_host_data)} {}
+
+    [[nodiscard]] bool completed() noexcept override {
+        try {
+            return req_->isCompleted();
+        } catch (...) {
+            return false;
+        }
+    }
+
+  private:
+    std::shared_ptr<::ucxx::Request> req_;
+    std::unique_ptr<Buffer> data_buffer_;
+    std::unique_ptr<std::vector<std::uint8_t>> synced_host_data_;
+};
+}  // namespace
+
+UCXX::Future::~Future() noexcept {
+    if (completed_ || req_ == nullptr || graveyard_ == nullptr) {
+        return;
+    }
+    // Never query the request here, which takes its lock: a future may be destroyed in
+    // a UCX callback.
+    std::unique_ptr<FutureGraveyard::Grave> grave;
+    try {
+        grave = std::make_unique<UcxxGrave>(
+            std::move(req_), std::move(data_buffer_), std::move(synced_host_data_)
+        );
+    } catch (...) {
+        // Never free a buffer that may still be accessed, leak instead.
+        std::ignore = data_buffer_.release();
+        std::ignore = synced_host_data_.release();
+    }
+    graveyard_->bury(std::move(grave));
+}
+
 UCXX::~UCXX() noexcept {
     auto& log = logger();
     log->trace("UCXX destructor");
+    // Before stopping the progress thread, which cancels and progresses the requests.
+    graveyard()->release(
+        [this] { shared_resources_->cancel_inflight_requests(cancel_inflight_period); },
+        [this] { shared_resources_->progress_worker(); }
+    );
     shared_resources_->get_worker()->stopProgressThread();
 }
 
@@ -1574,18 +1768,17 @@ std::shared_ptr<UCXX> UCXX::split() {
 
     // Create a new worker using the same context
     auto worker = context->workerBuilder().build();
-    worker->setProgressThreadStartCallback(create_cuda_context_callback, nullptr);
+    worker->setProgressThreadStartCallback(create_cuda_context_callback);
     worker->startProgressThread(true);
 
     // Create new shared resources with nranks=1. We pass the parent's options
     // along so that the new communicator can also be split later.
     auto shared_resources =
         std::make_shared<SharedResources>(worker, true, 1, shared_resources_->options);
+    ProgressThreadStopGuard stop_progress_thread_on_error{worker};
 
     // Create listener
-    shared_resources->register_listener(
-        worker->listenerBuilder(0, listener_callback, shared_resources.get()).build()
-    );
+    shared_resources->register_listener(create_listener(worker, shared_resources));
 
     // Set up control callback
     register_control_callback(worker, shared_resources);
@@ -1595,11 +1788,13 @@ std::shared_ptr<UCXX> UCXX::split() {
     // the new communicator. The fresh logger is built from the options the
     // parent's `SharedResources` was constructed with.
     auto initialized_rank = std::make_unique<InitializedRank>(shared_resources);
-    return std::make_shared<UCXX>(
+    auto comm = std::make_shared<UCXX>(
         std::move(initialized_rank),
         progress_thread_,
         Logger::from_options(shared_resources_->options)
     );
+    stop_progress_thread_on_error.dismiss();
+    return comm;
 }
 
 }  // namespace ucxx

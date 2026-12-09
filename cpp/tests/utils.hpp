@@ -43,7 +43,13 @@
  */
 class TempDir {
   public:
-    TempDir() : path_(unique_path()) {
+    /**
+     * @brief Create a temporary directory.
+     *
+     * @param parent Directory to create it under. Defaults to `testing::TempDir()`.
+     */
+    explicit TempDir(std::optional<std::filesystem::path> parent = std::nullopt)
+        : path_(unique_path(parent.value_or(std::filesystem::path(testing::TempDir())))) {
         std::error_code ec;
         if (!std::filesystem::create_directories(path_, ec) || ec) {
             throw std::runtime_error(
@@ -69,9 +75,9 @@ class TempDir {
     }
 
   private:
-    static std::filesystem::path unique_path() {
+    static std::filesystem::path unique_path(std::filesystem::path const& parent) {
         static std::atomic<std::uint64_t> counter{0};
-        return std::filesystem::path(testing::TempDir())
+        return parent
                / ("tmp_" + std::to_string(::getpid()) + "_"
                   + std::to_string(counter.fetch_add(1, std::memory_order_relaxed)));
     }
@@ -110,6 +116,43 @@ class TempDir {
         std::move(spill_directory),
         std::chrono::milliseconds{100},
         allow_overbooking_by_default
+    );
+}
+
+/// @brief Pinned pool cap used by `create_br_with_capped_pinned_pool()`. CUDA rounds
+/// small caps up (to 32 MiB on the systems tested), so don't go lower. Tests skip if a
+/// platform rounds this to a pool that can serve `exceeds_capped_pinned_pool`.
+constexpr std::size_t capped_pinned_pool_size = 32ull << 20;
+
+/// @brief An allocation expected to exceed a pool capped at
+/// `capped_pinned_pool_size`. Tests verify that it does and skip otherwise.
+constexpr std::size_t exceeds_capped_pinned_pool = 4 * capped_pinned_pool_size;
+
+/**
+ * @brief Create a buffer resource whose pinned pool runs out before its reservations.
+ *
+ * The pinned pool is capped at @p pool_cap, but no `PINNED_HOST` limit is set, so a
+ * `PINNED_HOST` reservation larger than the cap succeeds and the allocation then fails
+ * with an out-of-memory `cuda::cuda_error`. This is how an exhausted (or fragmented)
+ * host NUMA node shows up for an uncapped pool. Requires pinned memory support.
+ *
+ * @param pool_cap The pinned pool's `max_pool_size`.
+ * @param memory_limits Limits of the other memory types.
+ * @param periodic_spill_check Pause of the periodic spill thread, `std::nullopt` for
+ * none.
+ * @return The buffer resource.
+ */
+[[nodiscard]] inline std::shared_ptr<rapidsmpf::BufferResource>
+create_br_with_capped_pinned_pool(
+    std::size_t pool_cap = capped_pinned_pool_size,
+    std::unordered_map<rapidsmpf::MemoryType, std::int64_t> memory_limits = {},
+    std::optional<rapidsmpf::Duration> periodic_spill_check = std::nullopt
+) {
+    return rapidsmpf::BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(),
+        rapidsmpf::PinnedPoolProperties{.max_pool_size = pool_cap},
+        std::move(memory_limits),
+        periodic_spill_check
     );
 }
 

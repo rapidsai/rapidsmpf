@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -35,8 +36,10 @@ class Context;
  * progress must be forced.
  *
  * While requests are pending and none of them fit into the available memory,
- * they wait for a reservation release or for the progress timeout. The timeout
- * path attempts a reservation without spilling queued data.
+ * they wait for a reservation release or for the progress timeout. By default the
+ * timeout path attempts a reservation without spilling queued data. With the
+ * `"memory_reserve_spill_on_timeout"` option, it first asks the spill manager for
+ * room and waits for that spill.
  */
 class MemoryReserveOrWait {
   public:
@@ -60,6 +63,13 @@ class MemoryReserveOrWait {
      * progress by selecting the smallest pending request and attempting to reserve
      * memory for it. This attempt may result in an empty reservation if the request
      * still cannot be satisfied.
+     *
+     * If the `"memory_reserve_spill_on_timeout"` key in @p options is true, a timeout
+     * first asks the periodic spill thread for room for the smallest pending request,
+     * with a `SpillManager::HeadroomRequester`, and keeps waiting while that request is
+     * pending. Progress is forced if the smallest pending request still doesn't fit once
+     * the spill thread has handled the request, or after the same cap as for any spill in
+     * flight.
      *
      * @param options Configuration options.
      * @param mem_type The memory type for which reservations are requested.
@@ -124,6 +134,7 @@ class MemoryReserveOrWait {
      * @param net_memory_delta Estimated net change in memory usage after the
      * reservation is allocated and the dependent operation completes. Smaller
      * values have higher priority.
+     * @param reservation_context Opaque telemetry attribution token.
      * @return A `MemoryReservation` representing the allocated memory, or an empty
      * reservation if progress could not be made.
      *
@@ -131,7 +142,9 @@ class MemoryReserveOrWait {
      * processed.
      */
     coro::task<MemoryReservation> reserve_or_wait(
-        std::size_t size, std::int64_t net_memory_delta
+        std::size_t size,
+        std::int64_t net_memory_delta,
+        ReservationContext reservation_context = {}
     );
 
     /**
@@ -148,6 +161,7 @@ class MemoryReserveOrWait {
      * @param size Number of bytes to reserve.
      * @param net_memory_delta Heuristic used to prioritize eligible requests. See
      * `reserve_or_wait()` for details and semantics.
+     * @param reservation_context Opaque telemetry attribution token.
      * @return A pair consisting of:
      *   - A `MemoryReservation` representing the allocated memory.
      *   - The number of bytes by which the reservation overbooked the available
@@ -159,7 +173,9 @@ class MemoryReserveOrWait {
      * @see reserve_or_wait()
      */
     coro::task<std::pair<MemoryReservation, std::size_t>> reserve_or_wait_or_overbook(
-        std::size_t size, std::int64_t net_memory_delta
+        std::size_t size,
+        std::int64_t net_memory_delta,
+        ReservationContext reservation_context = {}
     );
 
     /**
@@ -176,6 +192,7 @@ class MemoryReserveOrWait {
      * @param size Number of bytes to reserve.
      * @param net_memory_delta Heuristic used to prioritize eligible requests. See
      * `reserve_or_wait()` for details and semantics.
+     * @param reservation_context Opaque telemetry attribution token.
      * @return A `MemoryReservation` representing the allocated memory.
      *
      * @throws rapidsmpf::reservation_error If no progress is possible within the timeout.
@@ -185,7 +202,9 @@ class MemoryReserveOrWait {
      * @see reserve_or_wait()
      */
     coro::task<MemoryReservation> reserve_or_wait_or_fail(
-        std::size_t size, std::int64_t net_memory_delta
+        std::size_t size,
+        std::int64_t net_memory_delta,
+        ReservationContext reservation_context = {}
     );
 
     /**
@@ -250,6 +269,9 @@ class MemoryReserveOrWait {
         /// @brief Queue into which a reservation is pushed once the request is satisfied.
         coro::queue<MemoryReservation>& queue;
 
+        /// @brief Opaque telemetry token retained while this request is queued.
+        ReservationContext reservation_context;
+
         /// @brief When the request was submitted, used to measure how long it waited.
         Clock::time_point submitted_at;
 
@@ -312,6 +334,7 @@ class MemoryReserveOrWait {
     std::shared_ptr<CoroThreadPoolExecutor> executor_;
     std::shared_ptr<BufferResource> br_;
     Duration const timeout_;
+    bool const spill_on_timeout_;
     std::shared_ptr<Statistics> statistics_;
     std::string const stat_prefix_;
     mutable std::once_flag report_entries_once_;
@@ -351,6 +374,7 @@ class MemoryReserveOrWait {
  * - If set to `AllowOverbooking::NO`, the call fails if no progress is possible.
  * - If not provided, the default behavior is determined by the configuration option
  *   `"allow_overbooking_by_default"`.
+ * @param reservation_context Opaque telemetry attribution token for the request.
  * @return The allocated memory reservation.
  *
  * @throws std::runtime_error If shutdown occurs before the request can be processed.
@@ -387,7 +411,8 @@ coro::task<MemoryReservation> reserve_memory(
     std::size_t size,
     std::int64_t net_memory_delta,
     MemoryType mem_type = MemoryType::DEVICE,
-    std::optional<AllowOverbooking> allow_overbooking = std::nullopt
+    std::optional<AllowOverbooking> allow_overbooking = std::nullopt,
+    ReservationContext reservation_context = {}
 );
 
 }  // namespace rapidsmpf::streaming

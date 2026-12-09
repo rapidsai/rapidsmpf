@@ -6,10 +6,12 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/content_description.hpp>
@@ -52,9 +54,14 @@ class SpillableMessages {
      *
      * @param spill_order Order in which `try_spill()` picks
      * messages. Defaults to earliest inserted first.
+     * @param reservation_context Default telemetry context for messages inserted
+     * without an explicit context.
      */
-    explicit SpillableMessages(SpillOrder spill_order = SpillOrder::EARLIEST_FIRST)
-        : spill_order_{spill_order} {}
+    explicit SpillableMessages(
+        SpillOrder spill_order = SpillOrder::EARLIEST_FIRST,
+        ReservationContext reservation_context = {}
+    )
+        : spill_order_{spill_order}, default_reservation_context_{reservation_context} {}
 
     SpillableMessages(SpillableMessages const&) = delete;
     SpillableMessages& operator=(SpillableMessages const&) = delete;
@@ -70,6 +77,17 @@ class SpillableMessages {
     [[nodiscard]] MessageId insert(Message&& message);
 
     /**
+     * @brief Insert a new message with an explicit reservation context.
+     *
+     * @param message Message to insert.
+     * @param reservation_context Telemetry context for future spill reservations.
+     * @return Assigned `MessageId` of the inserted message.
+     */
+    [[nodiscard]] MessageId insert(
+        Message&& message, ReservationContext reservation_context
+    );
+
+    /**
      * @brief Extract and remove a message by ID.
      *
      * If the message is currently being spilled, this method blocks until spilling
@@ -79,8 +97,21 @@ class SpillableMessages {
      * @return Extracted `Message` instance.
      *
      * @throws std::out_of_range If the message ID is invalid or was already extracted.
+     * @throws Rethrows the exception of a failed spill of this message, which lost its
+     * payload (see `spill()`). The message is removed nonetheless.
      */
     [[nodiscard]] Message extract(MessageId mid);
+
+    /**
+     * @brief Remove a message without returning it.
+     *
+     * Use this instead of `extract()` to drop a message, e.g. in a fanout purge or a
+     * channel cleanup. A message whose spill failed (see `spill()`) is removed without
+     * an error, and an ID that no longer exists, e.g. after `clear()`, is ignored.
+     *
+     * @param mid Message identifier.
+     */
+    void discard(MessageId mid) noexcept;
 
     /**
      * @brief Create a deep copy of a message without removing it.
@@ -101,6 +132,8 @@ class SpillableMessages {
      * the message identifier is invalid.
      * @throws std::runtime_error If required memory cannot be allocated using
      * the provided reservation.
+     * @throws Rethrows the exception of a failed spill of this message, which lost its
+     * payload (see `spill()`).
      */
     [[nodiscard]] Message copy(MessageId mid, MemoryReservation& reservation);
 
@@ -117,6 +150,13 @@ class SpillableMessages {
      * If the message is currently being accessed by another thread, is already
      * spilled, not spillable, or does not exist, the operation returns immediately
      * without spilling.
+     *
+     * If the move throws, e.g. because the allocation in the target memory type fails,
+     * the exception is rethrown. `Message::move()` leaves the message empty in that case,
+     * so its payload is lost: the error is recorded and rethrown by `extract()` and
+     * `copy()` of this message, rather than handing out an empty message, and the
+     * message is not spilled again. `discard()` removes such a message without an
+     * error.
      *
      * @param mid Message identifier. If the message does not exist, zero is returned.
      * @param br Buffer resource used for allocations during the spill operation.
@@ -199,10 +239,12 @@ class SpillableMessages {
     struct Item {
         mutable std::mutex mutex;
         std::optional<Message> message;
+        ReservationContext reservation_context;
+        /// @brief Set if a spill of `message` failed and lost its payload.
+        std::exception_ptr spill_error{};
 
-        Item() noexcept = default;
-
-        Item(Message&& message) : message(std::move(message)) {}
+        Item(Message&& message, ReservationContext reservation_context)
+            : message(std::move(message)), reservation_context(reservation_context) {}
     };
 
     // Never lock the global mutex and an item's mutex at the same time!
@@ -211,6 +253,7 @@ class SpillableMessages {
     MessageId counter_{0};
     std::unordered_map<MessageId, std::shared_ptr<Item>> items_;
     mutable std::map<MessageId, ContentDescription> content_descriptions_;
+    ReservationContext default_reservation_context_;
 };
 
 }  // namespace rapidsmpf::streaming

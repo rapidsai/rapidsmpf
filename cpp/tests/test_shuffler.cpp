@@ -10,18 +10,22 @@
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <stdexcept>
 #include <thread>
 #include <tuple>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <cuda/stream>
 
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <rapidsmpf/communicator/single.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
+#include <rapidsmpf/memory/reservation_events.hpp>
 #include <rapidsmpf/memory/spill.hpp>
 #include <rapidsmpf/progress_thread.hpp>
 #include <rapidsmpf/shuffler/finish_counter.hpp>
@@ -30,6 +34,7 @@
 #include <rapidsmpf/utils/misc.hpp>
 
 #include "environment.hpp"
+#include "fake_communicator.hpp"
 #include "utils.hpp"
 
 extern Environment* GlobalEnvironment;
@@ -188,8 +193,8 @@ TEST(ReceivedChunks, spill_to_disk_and_unspill) {
     ASSERT_EQ(chunks.size(), 1);
     auto data = chunks[0].release_data_buffer();
     ASSERT_EQ(data->mem_type(), MemoryType::DISK);
-    auto const path = data->get_storage<rapidsmpf::Buffer::DiskBufferT>()->path();
-    EXPECT_TRUE(std::filesystem::exists(path));
+    EXPECT_FALSE(data->get_storage<rapidsmpf::Buffer::DiskBufferT>()->is_empty());
+    auto const disk_dir = br->disk_resource()->directory();
 
     std::vector<rapidsmpf::PackedData> packed_data;
     packed_data.emplace_back(chunks[0].release_metadata_buffer(), std::move(data));
@@ -198,7 +203,7 @@ TEST(ReceivedChunks, spill_to_disk_and_unspill) {
     );
     ASSERT_EQ(restored.size(), 1);
     EXPECT_EQ(restored[0].data->mem_type(), MemoryType::DEVICE);
-    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_TRUE(std::filesystem::is_empty(disk_dir));
     validate_packed_data(std::move(restored[0]), n_elements, 0, stream, *br);
 }
 
@@ -276,6 +281,43 @@ TEST(ReceivedChunks, spill_from_pinned_host_to_host) {
     EXPECT_EQ(received.spill(br.get(), data_size, MemoryType::PINNED_HOST), data_size);
     EXPECT_EQ(received.data_size(MemoryType::PINNED_HOST), 0UL);
     EXPECT_EQ(received.data_size(MemoryType::HOST), data_size);
+}
+
+TEST(ReceivedChunks, failed_spill_keeps_the_chunk) {
+    using rapidsmpf::MemoryType;
+    if (!rapidsmpf::is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "PinnedMemoryResource is not supported";
+    }
+    constexpr std::size_t n_elements = exceeds_capped_pinned_pool / sizeof(int);
+    constexpr std::size_t data_size = n_elements * sizeof(int);
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    // PINNED_HOST is the first spill target, and its allocation fails.
+    auto br = create_br_with_capped_pinned_pool();
+
+    rapidsmpf::shuffler::detail::ReceivedChunks received;
+    received.insert(
+        rapidsmpf::shuffler::detail::Chunk::from_packed_data(
+            0, 0, generate_packed_data(n_elements, 3, stream, *br)
+        )
+    );
+    try {
+        std::ignore = received.spill(br.get(), data_size);
+        GTEST_SKIP() << "the capped pinned pool served " << data_size << " bytes";
+    } catch (cuda::cuda_error const&) {
+    }
+
+    // The chunk, its payload and the accounting are unchanged.
+    EXPECT_EQ(received.data_size(MemoryType::DEVICE), data_size);
+    EXPECT_EQ(received.data_size(MemoryType::PINNED_HOST), 0UL);
+    auto chunks = received.extract(0);
+    ASSERT_EQ(chunks.size(), 1);
+    EXPECT_EQ(chunks[0].data_memory_type(), MemoryType::DEVICE);
+    rapidsmpf::PackedData packed{
+        chunks[0].release_metadata_buffer(), chunks[0].release_data_buffer()
+    };
+    EXPECT_NO_FATAL_FAILURE(
+        validate_packed_data(std::move(packed), n_elements, 3, stream, *br)
+    );
 }
 
 TEST(MetadataMessage, round_trip) {
@@ -899,6 +941,38 @@ TEST(Shuffler, InsertsDiskBackedData) {
     }
 }
 
+TEST(Shuffler, FailedOpportunisticSpillStillInsertsTheChunk) {
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    constexpr std::size_t n_elements = 1024;
+    auto br = create_br();
+    auto comm = GlobalEnvironment->split_comm();
+    ASSERT_EQ(comm->nranks(), 1);
+    rapidsmpf::shuffler::Shuffler shuffler(comm, /* op_id = */ 0, 1, br.get());
+
+    std::unordered_map<rapidsmpf::shuffler::PartID, rapidsmpf::PackedData> input;
+    auto [it, inserted] =
+        input.emplace(0, generate_packed_data(n_elements, 7, stream, *br));
+    ASSERT_TRUE(inserted);
+    auto const* const source = it->second.data.get();
+
+    // Force the opportunistic DEVICE -> HOST move, then make its copy throw. The
+    // trailing spill after insertion encounters the same locked buffer and throws too.
+    stream.sync();
+    std::ignore = it->second.data->exclusive_data_access();
+    br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, -(1LL << 40));
+    EXPECT_NO_THROW(shuffler.insert(std::move(input)));
+    EXPECT_TRUE(input.empty());  // Successfully consumed entries are erased.
+    br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, 1LL << 40);
+
+    auto extracted = shuffler.extract(0);
+    ASSERT_EQ(extracted.size(), 1);
+    ASSERT_EQ(extracted[0].data.get(), source);
+    EXPECT_EQ(extracted[0].data->mem_type(), rapidsmpf::MemoryType::DEVICE);
+    extracted[0].data->unlock();
+    validate_packed_data(std::move(extracted[0]), n_elements, 7, stream, *br);
+    shuffler.insert_finished();
+}
+
 TEST(Shuffler, SpillOnInsertAndExtraction) {
     rapidsmpf::shuffler::PartID const total_num_partitions = 2;
     auto stream = cuda::stream_ref{cudaStreamLegacy};
@@ -1071,6 +1145,160 @@ TEST(Shuffler, SpillOnInsertAccountsForReservations) {
     EXPECT_EQ(mr.get_main_record().num_current_allocs(), 0);
 
     shuffler.insert_finished();
+}
+
+// The reservations made by a Shuffler carry the context it was constructed with. With a
+// negative device limit, insert() spills every chunk through such a reservation. With
+// more than one rank, the receive buffers that the progress thread allocates carry it
+// too.
+TEST(Shuffler, ReservationContextIsRecorded) {
+    auto const context = rapidsmpf::ReservationContextCreator{}.create();
+    constexpr std::size_t n_elements = 100;
+    auto const& comm = GlobalEnvironment->comm_;
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    auto br = create_br();
+    auto const total_num_partitions =
+        rapidsmpf::safe_cast<rapidsmpf::shuffler::PartID>(comm->nranks());
+
+    // Generate the data first, since `generate_packed_data()` makes its own reservations
+    // without a context.
+    std::unordered_map<rapidsmpf::shuffler::PartID, rapidsmpf::PackedData> chunks;
+    for (rapidsmpf::shuffler::PartID pid = 0; pid < total_num_partitions; ++pid) {
+        chunks.emplace(pid, generate_packed_data(n_elements, 0, stream, *br));
+    }
+
+    br->start_reservation_event_recording();
+    {
+        rapidsmpf::shuffler::Shuffler shuffler(
+            comm,
+            0,
+            total_num_partitions,
+            br.get(),
+            rapidsmpf::shuffler::Shuffler::round_robin,
+            context
+        );
+        br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, -(1LL << 40));
+        shuffler.insert(std::move(chunks));
+        br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, 1LL << 40);
+
+        shuffler.insert_finished();
+        shuffler.wait(wait_timeout);
+        for (auto pid : shuffler.local_partitions()) {
+            EXPECT_EQ(
+                shuffler.extract(pid).size(),
+                rapidsmpf::safe_cast<std::size_t>(comm->nranks())
+            );
+        }
+    }
+    auto batch = br->stop_reservation_event_recording();
+
+    ASSERT_FALSE(batch.events.empty());
+    EXPECT_EQ(batch.dropped_event_count, 0);
+    std::int64_t delta_sum = 0;
+    for (auto const& event : batch.events) {
+        EXPECT_EQ(event.reservation_context, context);
+        delta_sum += event.byte_delta;
+    }
+    EXPECT_EQ(delta_sum, 0);
+}
+
+// Rank 0 owns every partition and sits at its device and host limits, with a disk
+// resource. Its received data fits only if the spill thread moves chunks already in
+// its ready postbox to disk, which happens only through the headroom requests of the
+// receive buffer allocator. The allocation timeout outlasts the test, so no message is
+// forced.
+TEST(Shuffler, ReceivesAtTheLimitsBySpillingToDisk) {
+    auto const& comm = GlobalEnvironment->comm_;
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    constexpr rapidsmpf::shuffler::PartID num_partitions = 4;
+    constexpr std::size_t n_elements = 10000;
+    constexpr std::int64_t unlimited = 1LL << 40;
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    TempDir temp_dir;
+    auto const statistics = rapidsmpf::Statistics::create();
+    auto br = rapidsmpf::BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(),
+        rapidsmpf::PinnedMemoryDisabled,
+        {{rapidsmpf::MemoryType::DEVICE, unlimited},
+         {rapidsmpf::MemoryType::HOST, unlimited}},
+        /* periodic_spill_check = */ std::chrono::milliseconds{1},
+        std::make_shared<rapidsmpf::StreamPool>(4),
+        statistics,
+        temp_dir.path(),
+        /* memory_reserve_timeout = */ std::chrono::hours{1}
+    );
+
+    std::unordered_map<rapidsmpf::shuffler::PartID, rapidsmpf::PackedData> chunks;
+    for (rapidsmpf::shuffler::PartID pid = 0; pid < num_partitions; ++pid) {
+        chunks.emplace(pid, generate_packed_data(n_elements, 0, stream, *br));
+    }
+    {
+        rapidsmpf::shuffler::Shuffler shuffler(
+            comm,
+            0,
+            num_partitions,
+            br.get(),
+            [](std::shared_ptr<rapidsmpf::Communicator> const&,
+               rapidsmpf::shuffler::PartID,
+               rapidsmpf::shuffler::PartID) -> rapidsmpf::Rank { return 0; }
+        );
+        if (comm->rank() == 0) {
+            // Its own chunks go straight to the ready postbox, where they can be
+            // spilled. Then no receive buffer fits until something is spilled, and
+            // device data can only be spilled to disk.
+            shuffler.insert(std::move(chunks));
+            br->set_memory_limit(
+                rapidsmpf::MemoryType::DEVICE,
+                rapidsmpf::safe_cast<std::int64_t>(
+                    br->device_mr_adaptor().current_allocated()
+                )
+            );
+            br->set_memory_limit(
+                rapidsmpf::MemoryType::HOST,
+                br->memory_limit(rapidsmpf::MemoryType::HOST)
+                    - br->memory_available(rapidsmpf::MemoryType::HOST)
+            );
+        }
+        GlobalEnvironment->barrier();
+        if (comm->rank() != 0) {
+            shuffler.insert(std::move(chunks));
+        }
+        shuffler.insert_finished();
+        bool finished{true};
+        try {
+            shuffler.wait(wait_timeout);
+        } catch (std::runtime_error const& e) {
+            finished = false;
+            ADD_FAILURE() << "the shuffle did not finish at the limits: " << e.what();
+        }
+        if (comm->rank() == 0) {
+            br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, unlimited);
+            br->set_memory_limit(rapidsmpf::MemoryType::HOST, unlimited);
+        }
+        if (!finished) {
+            // Without the limits, the stuck receives fit and the shuffle can shut down.
+            shuffler.wait(wait_timeout);
+        } else if (comm->rank() == 0) {
+            for (rapidsmpf::shuffler::PartID pid = 0; pid < num_partitions; ++pid) {
+                auto extracted = rapidsmpf::unspill_partitions(
+                    shuffler.extract(pid), br.get(), rapidsmpf::AllowOverbooking::YES
+                );
+                ASSERT_EQ(
+                    extracted.size(), rapidsmpf::safe_cast<std::size_t>(comm->nranks())
+                );
+                for (auto& packed : extracted) {
+                    validate_packed_data(std::move(packed), n_elements, 0, stream, *br);
+                }
+            }
+            EXPECT_FALSE(
+                statistics->has_stat("metadata-payload-exchange-forced-allocations")
+            );
+            EXPECT_GE(statistics->get_stat("receive-headroom-requests").count(), 1U);
+        }
+    }
+    GlobalEnvironment->barrier();
 }
 
 TEST(FinishCounterTests, zero_local_partitions_immediately_finished) {
@@ -1390,6 +1618,94 @@ TEST(ShufflerTest, multiple_shutdowns) {
         }));
     }
     std::ranges::for_each(futures, [](auto& future) { future.get(); });
+}
+
+TEST(Shuffler, progress_error_is_rethrown) {
+    auto comm = std::make_shared<FakeCommunicator>(
+        GlobalEnvironment->comm_, FakeCommunicator::Mode::FailWithInFlight
+    );
+    auto const state = comm->state();
+    auto br =
+        rapidsmpf::BufferResource::create(rmm::mr::get_current_device_resource_ref());
+    std::atomic<int> callback_count{0};
+    {
+        rapidsmpf::shuffler::Shuffler shuffler(comm, 0, 2, br.get(), [&]() {
+            ++callback_count;
+        });
+        shuffler.insert_finished();
+        // The error is rethrown by every call, not only the first one.
+        for (int i = 0; i < 2; ++i) {
+            EXPECT_THAT(
+                [&] { shuffler.wait(std::chrono::seconds{30}); }, ThrowsInjectedFailure()
+            );
+        }
+        for (auto pid : shuffler.local_partitions()) {
+            EXPECT_THAT(
+                [&] { std::ignore = shuffler.extract(pid); }, ThrowsInjectedFailure()
+            );
+        }
+        // The finished callback is invoked on failure, to wake up asynchronous waiters.
+        EXPECT_TRUE(eventually([&] { return callback_count.load() > 0; }));
+        EXPECT_EQ(callback_count.load(), 1);
+        EXPECT_NO_THROW(shuffler.shutdown());
+    }
+    // The failed shuffler is destroyed, but not its in-flight communication, which
+    // is kept alive by the communicator. The communicator is aborted, since that
+    // communication may still match later messages.
+    EXPECT_GT(state->live.load(), 0);
+    EXPECT_EQ(state->freed_in_flight.load(), 0);
+    EXPECT_TRUE(comm->is_aborted());
+    comm->complete_futures();
+    comm.reset();
+    EXPECT_EQ(state->live.load(), 0);
+}
+
+TEST(Shuffler, destroy_without_insert_finished_after_progress_error) {
+    auto comm = std::make_shared<FakeCommunicator>(
+        GlobalEnvironment->comm_, FakeCommunicator::Mode::FailAll
+    );
+    auto br =
+        rapidsmpf::BufferResource::create(rmm::mr::get_current_device_resource_ref());
+    {
+        rapidsmpf::shuffler::Shuffler shuffler(comm, 0, 2, br.get());
+        EXPECT_THAT(
+            [&] { shuffler.wait(std::chrono::seconds{30}); }, ThrowsInjectedFailure()
+        );
+        // Polling for completion fails too, instead of spinning forever.
+        EXPECT_THAT([&] { std::ignore = shuffler.finished(); }, ThrowsInjectedFailure());
+    }
+    // Destroying the failed shuffler without `insert_finished()` is not fatal. No
+    // communication was posted, so the communicator is not aborted, but the `op_id`
+    // must not be reused.
+    EXPECT_FALSE(comm->is_aborted());
+}
+
+TEST(Shuffler, error_after_completion_is_ignored) {
+    auto comm = std::make_shared<rapidsmpf::Single>(
+        std::make_shared<rapidsmpf::ProgressThread>(),
+        rapidsmpf::Logger::from_options(GlobalEnvironment->options())
+    );
+    auto br =
+        rapidsmpf::BufferResource::create(rmm::mr::get_current_device_resource_ref());
+    std::atomic<int> callback_count{0};
+    rapidsmpf::shuffler::Shuffler shuffler(comm, 0, 1, br.get(), [&]() {
+        ++callback_count;
+        throw std::runtime_error("finished callback failed");
+    });
+    shuffler.insert_finished();
+    // The finished callback throws after the shuffle completed, it doesn't fail.
+    EXPECT_NO_THROW(shuffler.wait(std::chrono::seconds{30}));
+    EXPECT_NO_THROW(std::ignore = shuffler.extract(0));
+    // Let the progress thread finish the iteration in which the callback threw: adding
+    // a function waits for the current iteration, removing it for the next one.
+    EXPECT_TRUE(eventually([&] { return callback_count.load() > 0; }));
+    auto const& progress_thread = comm->progress_thread();
+    progress_thread->remove_function(progress_thread->add_function([] {
+        return rapidsmpf::ProgressThread::ProgressState::Done;
+    }));
+    // Waiting again still doesn't throw, the error was not recorded.
+    EXPECT_NO_THROW(shuffler.wait(std::chrono::seconds{30}));
+    EXPECT_NO_THROW(std::ignore = shuffler.extract(0));
 }
 
 // Test that multiple threads can call wait() concurrently.

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <ranges>
@@ -17,6 +18,8 @@
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
+#include <rapidsmpf/detail/progress_error.hpp>
+#include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
@@ -133,7 +136,11 @@ class Shuffler::Progress {
 
             for (auto&& message : completed_messages) {
                 auto chunk = detail::Chunk::deserialize(
-                    message->metadata(), shuffler_.br_, false, message->release_data()
+                    message->metadata(),
+                    shuffler_.br_,
+                    false,
+                    message->release_data(),
+                    shuffler_.reservation_context_
                 );
 
                 RAPIDSMPF_EXPECTS(
@@ -219,7 +226,8 @@ Shuffler::Shuffler(
     PartID total_num_partitions,
     BufferResource* br,
     FinishedCallback&& finished_callback,
-    PartitionOwner partition_owner_fn
+    PartitionOwner partition_owner_fn,
+    ReservationContext reservation_context
 )
     : total_num_partitions{total_num_partitions},
       partition_owner{std::move(partition_owner_fn)},
@@ -227,6 +235,7 @@ Shuffler::Shuffler(
           RAPIDSMPF_EXPECTS(br != nullptr, "the buffer resource pointer cannot be NULL");
           return br;
       }()},
+      reservation_context_{reservation_context},
       to_send_{},
       received_{safe_cast<std::size_t>(total_num_partitions)},
       comm_{[&comm] {
@@ -237,7 +246,11 @@ Shuffler::Shuffler(
           comm_,
           op_id,
           all_remote_ranks(*comm_),
-          communicator::default_allocate_buffer,
+          communicator::MetadataPayloadExchange::ReceiveBufferPolicy{
+              .allocate = communicator::HeadroomRequestingAllocator{reservation_context},
+              .on_forced_receive =
+                  communicator::MoveForcedReceiveToDisk{reservation_context}
+          },
           br->memory_reserve_timeout(),
           br
       )},
@@ -249,15 +262,6 @@ Shuffler::Shuffler(
         total_num_partitions > 0, "number of partitions must be strictly positive"
     );
 
-    // We need to register the progress function with the progress thread, but
-    // that cannot be done in the constructor's initializer list because the
-    // Shuffler isn't fully constructed yet.
-    // NB: this only works because `Shuffler` is not movable, otherwise if moved,
-    // `this` will become invalid.
-    progress_thread_function_id_ = comm_->progress_thread()->add_function(
-        [progress = std::make_shared<Progress>(*this)]() { return (*progress)(); }
-    );
-
     // Register a spill function that spill buffers in this shuffler.
     // Note, the spill function can use `this` because a Shuffler isn't movable.
     spill_function_id_ = br_->spill_manager().add_spill_function(
@@ -266,6 +270,35 @@ Shuffler::Shuffler(
         },
         /* priority = */ 0
     );
+
+    // We need to register the progress function with the progress thread, but
+    // that cannot be done in the constructor's initializer list because the
+    // Shuffler isn't fully constructed yet.
+    // NB: this only works because `Shuffler` is not movable, otherwise if moved,
+    // `this` will become invalid.
+    // Register the progress function last, so that nothing can fail after it is
+    // registered. Otherwise, rolling back the constructor would have to remove it
+    // again, and removing it hangs.
+    try {
+        progress_thread_function_id_ = comm_->progress_thread()->add_function(
+            [progress = std::make_shared<Progress>(*this)]() { return (*progress)(); },
+            [this](std::exception_ptr error) {
+                rapidsmpf::detail::report_progress_error(
+                    std::move(error),
+                    mutex_,
+                    cv_,
+                    [this] { return can_extract_; },
+                    error_,
+                    finished_callback_,
+                    *comm_->logger(),
+                    "shuffle"
+                );
+            }
+        );
+    } catch (...) {
+        br_->spill_manager().remove_spill_function(spill_function_id_);
+        throw;
+    }
 }
 
 std::span<PartID const> Shuffler::local_partitions() const {
@@ -277,10 +310,15 @@ Shuffler::~Shuffler() {
 }
 
 void Shuffler::shutdown() {
-    RAPIDSMPF_EXPECTS_FATAL(
-        locally_finished_.load(std::memory_order_acquire),
-        "Destroying shuffler without `insert_finished()`"
-    );
+    {
+        // After a failure the caller may legitimately give up before
+        // `insert_finished()`.
+        std::lock_guard lock(mutex_);
+        RAPIDSMPF_EXPECTS_FATAL(
+            locally_finished_.load(std::memory_order_acquire) || error_ != nullptr,
+            "Destroying shuffler without `insert_finished()`"
+        );
+    }
     bool expected = true;
     if (active_.compare_exchange_strong(expected, false)) {
         auto& log = comm_->logger();
@@ -337,9 +375,13 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
         !locally_finished_.load(std::memory_order_acquire),
         "Can't insert after locally indicating finished"
     );
-    // Insert each chunk into the inbox.
-    for (auto& [pid, packed_data] : chunks) {
+    // Insert each chunk into the inbox. Erase entries as they are consumed, so if a
+    // later one throws, the caller can retry the map without duplicating earlier chunks
+    // or dereferencing their moved-from PackedData.
+    for (auto it = chunks.begin(); it != chunks.end();) {
+        auto& [pid, packed_data] = *it;
         if (packed_data.empty()) {  // skip empty packed data
+            it = chunks.erase(it);
             continue;
         }
 
@@ -348,7 +390,9 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
         bool const is_remote = dst_rank != comm_->rank();
         if (is_remote) {
             packed_data.data = br_->ensure_memory_type(
-                std::move(packed_data.data), mpe_->sendable_memory_types(dst_rank)
+                std::move(packed_data.data),
+                mpe_->sendable_memory_types(dst_rank),
+                reservation_context_
             );
         }
 
@@ -364,23 +408,52 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
                 is_remote ? mpe_->sendable_memory_types(dst_rank)
                           : std::span<MemoryType const>{MEMORY_TYPES}
             );
-            auto reservation = br_->try_reserve(packed_data.data->size, spill_targets);
+            auto reservation = br_->try_reserve(
+                packed_data.data->size, spill_targets, reservation_context_
+            );
             auto chunk = create_chunk(pid, std::move(packed_data));
-            // Spill the new chunk before inserting. If no target has room, the chunk
-            // is left on the device.
+            // Spill the new chunk before inserting. This is opportunistic: if no target
+            // has room or the move fails, insert the intact chunk on the device.
             if (reservation) {
-                chunk.set_data_buffer(
-                    br_->move(chunk.release_data_buffer(), *reservation)
-                );
+                auto data = chunk.release_data_buffer();
+                try {
+                    data = br_->move(std::move(data), *reservation);
+                } catch (...) {
+                    try {
+                        comm_->logger()->warn(
+                            "opportunistic spill while inserting partition ",
+                            pid,
+                            " failed; keeping it in device memory: ",
+                            rapidsmpf::detail::exception_message(std::current_exception())
+                        );
+                    } catch (...) {
+                        // Reporting is best effort under memory pressure.
+                    }
+                }
+                chunk.set_data_buffer(std::move(data));
             }
             insert(std::move(chunk));
         } else {
             insert(create_chunk(pid, std::move(packed_data)));
         }
+        it = chunks.erase(it);
     }
 
-    // Spill if current available device memory is still negative.
-    br_->spill_manager().spill_to_make_headroom(0);
+    // Spill if current available device memory is still negative. All chunks have been
+    // inserted at this point, so this is best effort: propagating an error would make a
+    // caller retry and insert them twice.
+    try {
+        std::ignore = br_->spill_manager().spill_to_make_headroom(0);
+    } catch (...) {
+        try {
+            comm_->logger()->warn(
+                "post-insert spill failed: ",
+                rapidsmpf::detail::exception_message(std::current_exception())
+            );
+        } catch (...) {
+            // Reporting is best effort under memory pressure.
+        }
+    }
 }
 
 void Shuffler::insert_finished() {
@@ -411,6 +484,12 @@ void Shuffler::insert_finished() {
 
 std::vector<PackedData> Shuffler::extract(PartID pid) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
+    {
+        std::lock_guard lock(mutex_);
+        if (error_) {
+            std::rethrow_exception(error_);
+        }
+    }
 
     // Quick return if the partition is empty.
     if (received_.is_empty(pid)) {
@@ -432,26 +511,36 @@ std::vector<PackedData> Shuffler::extract(PartID pid) {
 }
 
 bool Shuffler::finished() const {
+    {
+        std::lock_guard lock(mutex_);
+        if (error_) {
+            std::rethrow_exception(error_);
+        }
+    }
     return finish_counter_.all_finished() && received_.empty();
 }
 
 void Shuffler::wait(std::optional<std::chrono::milliseconds> timeout) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
     std::unique_lock lock(mutex_);
+    auto const ready = [&] { return can_extract_ || error_ != nullptr; };
     if (timeout.has_value()) {
         RAPIDSMPF_EXPECTS(
-            cv_.wait_for(lock, *timeout, [&] { return can_extract_; }),
+            cv_.wait_for(lock, *timeout, ready),
             "wait timeout reached",
             std::runtime_error
         );
     } else {
-        cv_.wait(lock, [&] { return can_extract_; });
+        cv_.wait(lock, ready);
+    }
+    if (error_) {
+        std::rethrow_exception(error_);
     }
 }
 
 std::size_t Shuffler::spill(std::size_t amount, MemoryType mem_type) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
-    return received_.spill(br_, amount, mem_type);
+    return received_.spill(br_, amount, mem_type, reservation_context_);
 }
 
 detail::ChunkID Shuffler::get_new_cid() {

@@ -4,12 +4,15 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <iterator>
 #include <thread>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <cuda/stream>
@@ -24,10 +27,12 @@
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
+#include <rapidsmpf/memory/reservation_events.hpp>
 #include <rapidsmpf/memory/spill.hpp>
 #include <rapidsmpf/statistics.hpp>
 
 #include "environment.hpp"
+#include "fake_communicator.hpp"
 #include "utils.hpp"
 
 using namespace rapidsmpf::coll;
@@ -163,6 +168,60 @@ TEST_P(AllGatherTest, basic_allgather) {
     } else {  // n_inserts == 0. No data is inserted.
         EXPECT_EQ(0, results.size());
     }
+}
+
+// The reservations made by an AllGather carry the context it was constructed with. They
+// come from spilling, which the spill manager runs on the calling thread, and, with more
+// than one rank, from the receive buffers that the progress thread allocates.
+TEST_F(BaseAllGatherTest, reservation_context_is_recorded) {
+    auto const context = rapidsmpf::ReservationContextCreator{}.create();
+    constexpr int n_elements = 100;
+    constexpr int n_inserts = 4;
+    auto const& comm = GlobalEnvironment->comm_;
+
+    // Generate the data first, since `generate_packed_data()` makes its own reservations
+    // without a context.
+    std::vector<rapidsmpf::PackedData> inputs;
+    for (int i = 0; i < n_inserts; i++) {
+        inputs.push_back(
+            generate_packed_data(n_elements, gen_offset(i, comm->rank()), stream, *br)
+        );
+    }
+
+    br->start_reservation_event_recording();
+    {
+        AllGather allgather{comm, 0, br.get(), nullptr, context};
+        for (int i = 0; i < n_inserts; i++) {
+            allgather.insert(i, std::move(inputs[static_cast<std::size_t>(i)]));
+        }
+        allgather.insert_finished();
+
+        // The progress thread moves the chunks between internal buffers, and a chunk is
+        // briefly in none of them. Retry until a device chunk has been spilled.
+        std::size_t spilled = 0;
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+        while (spilled == 0 && std::chrono::steady_clock::now() < deadline) {
+            spilled = br->spill_manager().spill(1, rapidsmpf::MemoryType::DEVICE);
+            if (spilled == 0) {
+                std::this_thread::yield();
+            }
+        }
+        EXPECT_GT(spilled, 0);
+
+        auto results =
+            allgather.wait_and_extract(AllGather::Ordered::YES, std::chrono::seconds{30});
+        EXPECT_EQ(results.size(), static_cast<std::size_t>(n_inserts * comm->nranks()));
+    }
+    auto batch = br->stop_reservation_event_recording();
+
+    ASSERT_FALSE(batch.events.empty());
+    EXPECT_EQ(batch.dropped_event_count, 0);
+    std::int64_t delta_sum = 0;
+    for (auto const& event : batch.events) {
+        EXPECT_EQ(event.reservation_context, context);
+        delta_sum += event.byte_delta;
+    }
+    EXPECT_EQ(delta_sum, 0);
 }
 
 TEST_F(BaseAllGatherTest, payload_statistics) {
@@ -343,6 +402,42 @@ TEST_P(AllGatherOrderedTest, non_uniform_inserts) {
             }
         }
     }
+}
+
+TEST_F(BaseAllGatherTest, progress_error_is_rethrown) {
+    auto comm = std::make_shared<FakeCommunicator>(
+        GlobalEnvironment->comm_, FakeCommunicator::Mode::FailWithInFlight
+    );
+    auto const state = comm->state();
+    std::atomic<int> callback_count{0};
+    {
+        AllGather allgather{comm, 0, br.get(), [&]() { ++callback_count; }};
+        // Without `insert_finished()`: destroying a failed allgather is not fatal.
+        allgather.insert(0, generate_packed_data(10, 0, stream, *br));
+        // The error is rethrown by every call, not only the first one.
+        for (int i = 0; i < 2; ++i) {
+            EXPECT_THAT(
+                [&] {
+                    std::ignore = allgather.wait_and_extract(
+                        AllGather::Ordered::NO, std::chrono::seconds{30}
+                    );
+                },
+                ThrowsInjectedFailure()
+            );
+        }
+        // The finished callback is invoked on failure, to wake up asynchronous waiters.
+        EXPECT_TRUE(eventually([&] { return callback_count.load() > 0; }));
+        EXPECT_EQ(callback_count.load(), 1);
+    }
+    // The failed allgather is destroyed, but not its in-flight communication, which
+    // is kept alive by the communicator. The communicator is aborted, since that
+    // communication may still match later messages.
+    EXPECT_GT(state->live.load(), 0);
+    EXPECT_EQ(state->freed_in_flight.load(), 0);
+    EXPECT_TRUE(comm->is_aborted());
+    comm->complete_futures();
+    comm.reset();
+    EXPECT_EQ(state->live.load(), 0);
 }
 
 // Test that reusing an OpID after a completed allgather doesn't cause cross-matching of
@@ -582,9 +677,10 @@ TEST(PostBox, spill_to_disk_preserves_payload) {
     // Spilling prefers host over disk, so move the payload to disk explicitly.
     packed_data = move_to_disk(std::move(packed_data), *br);
     ASSERT_EQ(packed_data.data->mem_type(), rapidsmpf::MemoryType::DISK);
-    auto const path =
-        (*packed_data.data->get_storage<rapidsmpf::Buffer::DiskBufferT>()).path();
-    EXPECT_TRUE(std::filesystem::exists(path));
+    EXPECT_FALSE(
+        packed_data.data->get_storage<rapidsmpf::Buffer::DiskBufferT>()->is_empty()
+    );
+    auto const disk_dir = br->disk_resource()->directory();
 
     std::vector<rapidsmpf::PackedData> spilled;
     spilled.emplace_back(std::move(packed_data));
@@ -592,9 +688,50 @@ TEST(PostBox, spill_to_disk_preserves_payload) {
         std::move(spilled), br.get(), rapidsmpf::AllowOverbooking::NO
     );
     ASSERT_EQ(restored.size(), 1);
-    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_TRUE(std::filesystem::is_empty(disk_dir));
     EXPECT_NO_FATAL_FAILURE(
         validate_packed_data(std::move(restored[0]), n_elements, 5, stream, *br)
+    );
+}
+
+// A spill whose target allocation fails leaves the chunk, and its payload, in place.
+TEST(PostBox, failed_spill_keeps_the_chunk) {
+    if (!rapidsmpf::is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory not supported on this system";
+    }
+    constexpr std::size_t n_elements = exceeds_capped_pinned_pool / sizeof(int);
+    constexpr std::size_t data_size = n_elements * sizeof(int);
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+    // PINNED_HOST is the first spill target, and its allocation fails.
+    auto br = create_br_with_capped_pinned_pool();
+    rapidsmpf::coll::detail::PostBox postbox;
+    postbox.insert(
+        rapidsmpf::coll::detail::Chunk::from_packed_data(
+            0,
+            0,
+            rapidsmpf::coll::detail::Chunk::INVALID_RANK,
+            generate_packed_data(n_elements, 5, stream, *br)
+        )
+    );
+
+    try {
+        std::ignore = postbox.spill(
+            br.get(),
+            data_size,
+            rapidsmpf::MemoryType::DEVICE,
+            rapidsmpf::preference_lt(
+                rapidsmpf::MemoryType::DEVICE, rapidsmpf::MEMORY_TYPES
+            )
+        );
+        GTEST_SKIP() << "the capped pinned pool served " << data_size << " bytes";
+    } catch (cuda::cuda_error const&) {
+    }
+
+    auto chunks = postbox.extract();
+    ASSERT_EQ(chunks.size(), 1);
+    EXPECT_EQ(chunks[0]->memory_type(), rapidsmpf::MemoryType::DEVICE);
+    EXPECT_NO_FATAL_FAILURE(
+        validate_packed_data(chunks[0]->release(), n_elements, 5, stream, *br)
     );
 }
 
