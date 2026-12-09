@@ -312,7 +312,9 @@ MemoryReservation BufferResource::reserve_device_memory_and_spill(
         // once the spill lock is held. All of it is spilled, but this call is judged
         // only on its own share.
         auto const [deficit, spilled] = spill_manager_.spill_to_make_headroom(
-            0, MemoryType::DEVICE, SpillReason::DEVICE_RESERVATION, reservation_context
+            0,
+            MemoryType::DEVICE,
+            {.reason = SpillReason::DEVICE_RESERVATION, .trigger = reservation_context}
         );
         RAPIDSMPF_EXPECTS(
             allow_overbooking == AllowOverbooking::YES

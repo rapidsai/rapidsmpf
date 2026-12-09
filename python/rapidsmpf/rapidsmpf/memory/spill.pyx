@@ -8,9 +8,9 @@ from libcpp.vector cimport vector
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
 from rapidsmpf.memory.buffer_resource cimport (AllowOverbooking,
-                                               BufferResource, SpillReason,
-                                               SpillRecorder,
+                                               BufferResource, SpillRecorder,
                                                cpp_BufferResource,
+                                               cpp_SpillCause,
                                                cpp_SpillRecorder)
 from rapidsmpf.memory.packed_data cimport (PackedData, cpp_PackedData,
                                            packed_data_vector_to_list)
@@ -104,8 +104,7 @@ def spill_partitions(
         unwrap_reservation_context(reservation_context)
     )
     cdef cpp_BufferResource* recorder_br
-    cdef SpillReason reason
-    cdef cpp_ReservationContext trigger
+    cdef cpp_SpillCause cause
     if recorder is None:
         with nogil:
             _ret = cpp_spill_partitions(
@@ -115,14 +114,13 @@ def spill_partitions(
             )
     else:
         recorder_br = recorder.buffer_resource()
-        reason = recorder._reason
-        trigger = recorder.trigger.c_obj
+        cause = recorder._cause
         with nogil:
             _ret = cpp_spill_partitions_recorded(
                 move(_partitions),
                 _br,
                 c_reservation_context,
-                cpp_SpillRecorder(deref(recorder_br), reason, trigger),
+                cpp_SpillRecorder(deref(recorder_br), cause),
             )
     return packed_data_vector_to_list(move(_ret), br)
 

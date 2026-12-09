@@ -421,15 +421,16 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
                 try {
                     data = br_->move(std::move(data), *reservation);
                     SpillRecorder{
-                        *br_, SpillReason::SHUFFLE_PLACEMENT, reservation_context_
-                    }
-                        .record({
-                            .owner = reservation_context_,
-                            .source_type = MemoryType::DEVICE,
-                            .destination_type = reservation->mem_type(),
-                            .bytes = nbytes,
-                            .start = start,
-                        });
+                        *br_,
+                        {.reason = SpillReason::SHUFFLE_PLACEMENT,
+                         .trigger = reservation_context_}
+                    }.record({
+                        .owner = reservation_context_,
+                        .source_type = MemoryType::DEVICE,
+                        .destination_type = reservation->mem_type(),
+                        .bytes = nbytes,
+                        .start = start,
+                    });
                 } catch (...) {
                     try {
                         comm_->logger()->warn(
@@ -456,7 +457,9 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
     // caller retry and insert them twice.
     try {
         std::ignore = br_->spill_manager().spill_to_make_headroom(
-            0, MemoryType::DEVICE, SpillReason::SHUFFLE_HEADROOM, reservation_context_
+            0,
+            MemoryType::DEVICE,
+            {.reason = SpillReason::SHUFFLE_HEADROOM, .trigger = reservation_context_}
         );
     } catch (...) {
         try {

@@ -33,7 +33,7 @@ std::vector<PackedData> spill_partitions(
         device_size, preference_lt(MemoryType::DEVICE, MEMORY_TYPES), reservation_context
     );
     if (!recorder) {
-        recorder.emplace(*br, SpillReason::UNKNOWN, reservation_context);
+        recorder.emplace(*br, SpillCause{.trigger = reservation_context});
     }
     for (auto& [_, data] : partitions) {
         if (data->mem_type() == MemoryType::DEVICE) {

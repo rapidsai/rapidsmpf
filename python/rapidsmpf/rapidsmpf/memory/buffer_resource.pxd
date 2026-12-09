@@ -130,15 +130,17 @@ cdef extern from "<rapidsmpf/memory/buffer_resource.hpp>" nogil:
         ) except +ex_handler
 
 cdef extern from "<rapidsmpf/memory/spill_events.hpp>" namespace "rapidsmpf" nogil:
+    cdef cppclass cpp_SpillCause "rapidsmpf::SpillCause":
+        SpillReason reason
+        cpp_ReservationContext trigger
+
     cdef cppclass cpp_SpillRecorder "rapidsmpf::SpillRecorder":
         cpp_SpillRecorder(
             cpp_BufferResource& br,
-            SpillReason reason,
-            cpp_ReservationContext trigger,
+            cpp_SpillCause cause,
         ) noexcept
         cpp_BufferResource& buffer_resource() noexcept
-        SpillReason reason() noexcept
-        cpp_ReservationContext trigger() noexcept
+        const cpp_SpillCause& cause() noexcept
 
 cdef class ReservationEvent:
     cdef readonly int64_t timestamp_ns
@@ -161,15 +163,11 @@ cdef class SpillEvent:
 cdef class SpillRecorder:
     cdef cpp_BufferResource* _br
     cdef BufferResource _owner
-    cdef SpillReason _reason
+    cdef cpp_SpillCause _cause
     cdef readonly ReservationContext trigger
 
     @staticmethod
-    cdef SpillRecorder from_cpp(
-        cpp_BufferResource* br,
-        SpillReason reason,
-        cpp_ReservationContext trigger,
-    )
+    cdef SpillRecorder from_cpp(const cpp_SpillRecorder& recorder)
     cdef cpp_BufferResource* buffer_resource(self) except NULL
 
 

@@ -166,7 +166,9 @@ TEST_F(StreamingSpillableMessages, SpillRecordsOwnerAndTrigger) {
     );
 
     br->start_memory_event_recording();
-    SpillRecorder const recorder{*br, SpillReason::DEVICE_RESERVATION, trigger};
+    SpillRecorder const recorder{
+        *br, {.reason = SpillReason::DEVICE_RESERVATION, .trigger = trigger}
+    };
     EXPECT_EQ(msgs.spill(mid, br.get(), recorder), sizeof(int));
     EXPECT_EQ(msgs.spill(mid, br.get(), recorder), 0);
     EXPECT_EQ(msgs.spill(unspillable, br.get(), recorder), 0);

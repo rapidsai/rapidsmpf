@@ -32,6 +32,12 @@ enum class SpillReason : std::uint8_t {
     HEADROOM_REQUEST,
 };
 
+/// @brief Attribution shared by all moves made for one spill request.
+struct SpillCause {
+    SpillReason reason = SpillReason::UNKNOWN;  ///< Why the spill was requested.
+    ReservationContext trigger{};  ///< Who requested it, or unattributed.
+};
+
 /**
  * @brief Get the name of a `SpillReason`.
  *
@@ -139,15 +145,10 @@ class SpillRecorder {
      *
      * @param br The buffer resource whose memory-event recording session receives
      * the events.
-     * @param reason Why the recorded spills happen.
-     * @param trigger Who causes them, or the unattributed context if no operator does.
+     * @param cause Attribution shared by all recorded spills of this request.
      */
-    explicit SpillRecorder(
-        BufferResource& br,
-        SpillReason reason = SpillReason::UNKNOWN,
-        ReservationContext trigger = {}
-    ) noexcept
-        : br_{&br}, reason_{reason}, trigger_{trigger} {}
+    explicit SpillRecorder(BufferResource& br, SpillCause cause = {}) noexcept
+        : br_{&br}, cause_{cause} {}
 
     /**
      * @brief Record a committed spill of buffered data.
@@ -168,20 +169,24 @@ class SpillRecorder {
         return *br_;
     }
 
+    /// @return The cause shared by all recorded spills of this request.
+    [[nodiscard]] constexpr SpillCause const& cause() const noexcept {
+        return cause_;
+    }
+
     /// @return Why the recorded spills happen.
     [[nodiscard]] constexpr SpillReason reason() const noexcept {
-        return reason_;
+        return cause_.reason;
     }
 
     /// @return Who causes the recorded spills.
     [[nodiscard]] constexpr ReservationContext trigger() const noexcept {
-        return trigger_;
+        return cause_.trigger;
     }
 
   private:
     BufferResource* br_;
-    SpillReason reason_;
-    ReservationContext trigger_;
+    SpillCause cause_;
 };
 
 }  // namespace rapidsmpf

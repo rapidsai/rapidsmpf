@@ -887,9 +887,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     ) noexcept;
 
     friend class SpillRecorder;
-    void record_spill(
-        SpillReason reason, ReservationContext trigger, SpillRecorder::Move const& move
-    ) noexcept;
+    void record_spill(SpillCause const& cause, SpillRecorder::Move const& move) noexcept;
 
     /** @brief Private constructor, use `create()` or `from_options()`. */
     BufferResource(

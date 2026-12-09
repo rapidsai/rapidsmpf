@@ -8,10 +8,8 @@ from rapidsmpf._detail.exception_handling cimport (
     CppExcept, ex_handler, throw_py_as_cpp_exception,
     translate_py_to_cpp_exception)
 from rapidsmpf.memory.buffer cimport MemoryType
-from rapidsmpf.memory.buffer_resource cimport (BufferResource, SpillReason,
-                                               SpillRecorder,
-                                               cpp_BufferResource)
-from rapidsmpf.memory.reservation_events cimport cpp_ReservationContext
+from rapidsmpf.memory.buffer_resource cimport (BufferResource, SpillRecorder,
+                                               cpp_SpillRecorder)
 
 import weakref
 
@@ -19,12 +17,10 @@ import weakref
 cdef object _call_python_spill_function(
     object func,
     size_t amount,
-    cpp_BufferResource* br,
-    SpillReason reason,
-    cpp_ReservationContext trigger,
+    const cpp_SpillRecorder& cpp_recorder,
 ):
     """Call ``func(amount, recorder)``, invalidating the recorder when it returns."""
-    cdef SpillRecorder recorder = SpillRecorder.from_cpp(br, reason, trigger)
+    cdef SpillRecorder recorder = SpillRecorder.from_cpp(cpp_recorder)
     try:
         return func(amount, recorder)
     finally:
@@ -34,9 +30,7 @@ cdef object _call_python_spill_function(
 cdef size_t cython_invoke_python_spill_function(
     void* py_spill_function,
     size_t amount,
-    cpp_BufferResource* br,
-    SpillReason reason,
-    cpp_ReservationContext trigger,
+    const cpp_SpillRecorder& recorder,
 ) noexcept nogil:
     """
     Invokes a Python spill function from C++ in a Cython-safe manner.
@@ -54,12 +48,8 @@ cdef size_t cython_invoke_python_spill_function(
         A pointer to a Python callable that implements a spill function.
     amount
         The amount of memory (in bytes) to be spilled.
-    br
-        The buffer resource that records the spills, from the C++ `SpillRecorder`.
-    reason
-        Why the spill happens, from the C++ `SpillRecorder`.
-    trigger
-        Who causes the spill, from the C++ `SpillRecorder`.
+    recorder
+        The C++ spill recorder for this request.
 
     Returns
     -------
@@ -73,7 +63,7 @@ cdef size_t cython_invoke_python_spill_function(
     with gil:
         try:
             return _call_python_spill_function(
-                <object?>py_spill_function, amount, br, reason, trigger
+                <object?>py_spill_function, amount, recorder
             )
         except BaseException as e:
             err = translate_py_to_cpp_exception(e)
@@ -96,13 +86,7 @@ cdef extern from *:
             rapidsmpf::SpillRecorder const& recorder
         ) -> std::size_t {
             return mem_type == rapidsmpf::MemoryType::DEVICE
-                       ? wrapper(
-                             py_spill_function,
-                             amount,
-                             &recorder.buffer_resource(),
-                             recorder.reason(),
-                             recorder.trigger()
-                         )
+                       ? wrapper(py_spill_function, amount, recorder)
                        : 0;
         };
     }
@@ -111,9 +95,7 @@ cdef extern from *:
          size_t (*wrapper)(
              void *,
              size_t,
-             cpp_BufferResource*,
-             SpillReason,
-             cpp_ReservationContext,
+             const cpp_SpillRecorder&,
          ),
          void *py_spill_function
     ) except +ex_handler nogil

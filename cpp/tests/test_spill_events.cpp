@@ -75,7 +75,9 @@ TEST(SpillEvents, RecorderStampsReasonAndTrigger) {
     auto const trigger = ReservationContextCreator{}.create();
     br->start_memory_event_recording();
     record(*br, owner);
-    SpillRecorder const recorder{*br, SpillReason::DEVICE_RESERVATION, trigger};
+    SpillRecorder const recorder{
+        *br, {.reason = SpillReason::DEVICE_RESERVATION, .trigger = trigger}
+    };
     EXPECT_EQ(recorder.reason(), SpillReason::DEVICE_RESERVATION);
     EXPECT_EQ(recorder.trigger(), trigger);
     auto const start = std::chrono::steady_clock::now();
@@ -116,7 +118,9 @@ TEST(SpillEvents, RecorderWorksFromAnyThread) {
     auto br = make_resource();
     auto const trigger = ReservationContextCreator{}.create();
     br->start_memory_event_recording();
-    SpillRecorder const recorder{*br, SpillReason::SHUFFLE_HEADROOM, trigger};
+    SpillRecorder const recorder{
+        *br, {.reason = SpillReason::SHUFFLE_HEADROOM, .trigger = trigger}
+    };
     std::thread([&] {
         recorder.record({
             .source_type = MemoryType::DEVICE,
@@ -140,13 +144,17 @@ TEST(SpillEvents, SpillManagerPassesCause) {
     br->start_memory_event_recording();
     EXPECT_EQ(
         br->spill_manager().spill(
-            10, MemoryType::DEVICE, SpillReason::SHUFFLE_HEADROOM, trigger
+            10,
+            MemoryType::DEVICE,
+            {.reason = SpillReason::SHUFFLE_HEADROOM, .trigger = trigger}
         ),
         10
     );
     br->set_memory_limit(MemoryType::DEVICE, -1);
     std::ignore = br->spill_manager().spill_to_make_headroom(
-        0, MemoryType::DEVICE, SpillReason::SHUFFLE_PLACEMENT, holder
+        0,
+        MemoryType::DEVICE,
+        {.reason = SpillReason::SHUFFLE_PLACEMENT, .trigger = holder}
     );
     br->set_memory_limit(MemoryType::DEVICE, 1024);
     auto batch = br->stop_memory_event_recording();
@@ -354,7 +362,9 @@ TEST(SpillEvents, SpillPartitionsUsesRecorder) {
         std::move(partitions),
         br.get(),
         owner,
-        SpillRecorder{*br, SpillReason::DEVICE_RESERVATION, trigger}
+        SpillRecorder{
+            *br, {.reason = SpillReason::DEVICE_RESERVATION, .trigger = trigger}
+        }
     );
     auto batch = br->stop_memory_event_recording();
 

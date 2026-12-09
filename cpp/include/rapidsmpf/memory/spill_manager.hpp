@@ -42,8 +42,8 @@ class SpillManager {
      * free, and the recorder of the spill request, and returns the actual number of
      * bytes spilled from that memory type. A spill function that holds no data in the
      * requested memory type returns zero. It records every move it completes with
-     * `SpillRecorder::record()`, which attributes it to the reason and trigger given to
-     * `spill()` or `spill_to_make_headroom()`.
+     * `SpillRecorder::record()`, which attributes it to the cause given to `spill()` or
+     * `spill_to_make_headroom()`.
      *
      * Spill functions must not capture owning references to the `BufferResource` that
      * owns this `SpillManager`, either directly or indirectly through objects that
@@ -137,21 +137,14 @@ class SpillManager {
      *
      * @param amount The amount of memory (in bytes) to spill.
      * @param mem_type The memory type to spill from.
-     * @param reason Why the spill happens, recorded with every move it makes.
-     * @param trigger Who causes the spill, or the unattributed context if no operator
-     * does.
+     * @param cause Attribution recorded with every move this request makes.
      * @return The actual amount of memory spilled (in bytes), which may be more, less
      * or equal to the requested.
      *
      * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
      * into, i.e. `MemoryType::DISK`.
      */
-    std::size_t spill(
-        std::size_t amount,
-        MemoryType mem_type,
-        SpillReason reason = SpillReason::UNKNOWN,
-        ReservationContext trigger = {}
-    );
+    std::size_t spill(std::size_t amount, MemoryType mem_type, SpillCause cause = {});
 
     /**
      * @brief Attempts to free up memory by spilling data until the requested headroom is
@@ -170,9 +163,7 @@ class SpillManager {
      * `headroom`.
      * @param mem_type The memory type to make headroom in, `MemoryType::DEVICE` by
      * default.
-     * @param reason Why the spill happens, recorded with every move it makes.
-     * @param trigger Who causes the spill, or the unattributed context if no operator
-     * does.
+     * @param cause Attribution recorded with every move this request makes.
      * @return The deficit found under the spill lock and what was spilled towards it.
      *
      * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
@@ -183,8 +174,7 @@ class SpillManager {
     HeadroomResult spill_to_make_headroom(
         std::int64_t headroom = 0,
         MemoryType mem_type = MemoryType::DEVICE,
-        SpillReason reason = SpillReason::UNKNOWN,
-        ReservationContext trigger = {}
+        SpillCause cause = {}
     );
 
     /**
@@ -419,8 +409,7 @@ class SpillManager {
      *
      * @param mem_type The memory type to make headroom in.
      * @param headroom The headroom to make, see `request_headroom()`.
-     * @param reason Why the check spills, see `spill_to_make_headroom()`.
-     * @param trigger Who the check spills for, see `spill_to_make_headroom()`.
+     * @param cause Attribution of the check's spills, see `spill_to_make_headroom()`.
      * @param failures Consecutive failed checks of @p mem_type. Only the first failure
      * of a streak, and its end, are reported.
      * @return The result of `spill_to_make_headroom()`, or `{headroom, 0}` if a spill
@@ -429,8 +418,7 @@ class SpillManager {
     HeadroomResult periodic_spill(
         MemoryType mem_type,
         std::int64_t headroom,
-        SpillReason reason,
-        ReservationContext trigger,
+        SpillCause cause,
         std::size_t& failures
     ) noexcept;
 

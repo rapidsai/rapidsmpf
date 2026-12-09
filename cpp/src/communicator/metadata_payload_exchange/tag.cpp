@@ -543,7 +543,7 @@ void TagMetadataPayloadExchange::try_move_to_disk(std::unique_ptr<Buffer>& buffe
     auto const start = std::chrono::steady_clock::now();
     buffer = br_->move(std::move(buffer), *reservation);
     if (source != MemoryType::DISK) {
-        SpillRecorder{*br_, SpillReason::FORCED_RECEIVE}.record({
+        SpillRecorder{*br_, {.reason = SpillReason::FORCED_RECEIVE}}.record({
             .owner = reservation_context_,
             .source_type = source,
             .destination_type = MemoryType::DISK,

@@ -321,24 +321,19 @@ cdef class SpillRecorder:
     ):
         self._br = br.ptr()
         self._owner = br
-        self._reason = reason
-        self.trigger = (
-            ReservationContext.from_cpp(unwrap_reservation_context(trigger))
-        )
+        self._cause.reason = reason
+        self._cause.trigger = unwrap_reservation_context(trigger)
+        self.trigger = ReservationContext.from_cpp(self._cause.trigger)
 
     @staticmethod
-    cdef SpillRecorder from_cpp(
-        cpp_BufferResource* br,
-        SpillReason reason,
-        cpp_ReservationContext trigger,
-    ):
-        # Non-owning reference to `br`. Owning it would let a spill thread drop
+    cdef SpillRecorder from_cpp(const cpp_SpillRecorder& recorder):
+        # Non-owning reference to the buffer resource. Owning it would let a spill thread drop
         # the last reference, destroying the buffer resource and its spill
         # thread from that thread, which isn't allowed.
         cdef SpillRecorder ret = SpillRecorder.__new__(SpillRecorder)
-        ret._br = br
-        ret._reason = reason
-        ret.trigger = ReservationContext.from_cpp(trigger)
+        ret._br = &recorder.buffer_resource()
+        ret._cause = recorder.cause()
+        ret.trigger = ReservationContext.from_cpp(ret._cause.trigger)
         return ret
 
     cdef cpp_BufferResource* buffer_resource(self) except NULL:
@@ -351,7 +346,7 @@ cdef class SpillRecorder:
     @property
     def reason(self):
         """Why the recorded spills happen."""
-        return self._reason
+        return self._cause.reason
 
     def __repr__(self):
         return f"SpillRecorder(reason={self.reason!r}, trigger={self.trigger})"

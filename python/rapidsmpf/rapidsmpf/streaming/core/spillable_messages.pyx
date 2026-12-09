@@ -9,8 +9,8 @@ from libcpp.map cimport map as cpp_map
 from libcpp.memory cimport make_shared, shared_ptr
 from libcpp.utility cimport move
 
-from rapidsmpf.memory.buffer_resource cimport (BufferResource, SpillReason,
-                                               SpillRecorder,
+from rapidsmpf.memory.buffer_resource cimport (BufferResource, SpillRecorder,
+                                               cpp_SpillCause,
                                                cpp_SpillRecorder)
 from rapidsmpf.memory.content_description cimport content_description_from_cpp
 from rapidsmpf.memory.reservation_events cimport (ReservationContext,
@@ -153,12 +153,11 @@ cdef class SpillableMessages:
             recorder = SpillRecorder(br)
         cdef cpp_BufferResource* _br = br.ptr()
         cdef cpp_BufferResource* recorder_br = recorder.buffer_resource()
-        cdef SpillReason reason = recorder._reason
-        cdef cpp_ReservationContext trigger = recorder.trigger.c_obj
+        cdef cpp_SpillCause cause = recorder._cause
         cdef size_t ret
         with nogil:
             ret = deref(self._handle).spill(
-                mid, _br, cpp_SpillRecorder(deref(recorder_br), reason, trigger)
+                mid, _br, cpp_SpillRecorder(deref(recorder_br), cause)
             )
         return ret
 

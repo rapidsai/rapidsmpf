@@ -63,11 +63,11 @@ std::uint64_t BufferResource::record_reservation_event(
 }
 
 void SpillRecorder::record(Move const& move) const noexcept {
-    br_->record_spill(reason_, trigger_, move);
+    br_->record_spill(cause_, move);
 }
 
 void BufferResource::record_spill(
-    SpillReason reason, ReservationContext trigger, SpillRecorder::Move const& move
+    SpillCause const& cause, SpillRecorder::Move const& move
 ) noexcept {
     if (move.bytes == 0 || !recording_enabled_.load(std::memory_order_acquire)) {
         return;
@@ -95,8 +95,8 @@ void BufferResource::record_spill(
         recording_->spill_events.push_back(
             {.start_ns = to_unix(start_ns),
              .end_ns = to_unix(end_ns),
-             .reason = reason,
-             .trigger = trigger,
+             .reason = cause.reason,
+             .trigger = cause.trigger,
              .owner = move.owner,
              .source_type = move.source_type,
              .destination_type = move.destination_type,
