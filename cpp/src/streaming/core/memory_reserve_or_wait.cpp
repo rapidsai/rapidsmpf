@@ -382,16 +382,21 @@ coro::task<void> MemoryReserveOrWait::periodic_memory_check() {
                 if (spill_on_timeout_ && spillable && !headroom_requested) {
                     headroom_requested = true;
                     std::size_t smallest{0};
+                    ReservationContext trigger{};
                     {
                         std::lock_guard lock(mutex_);
-                        if (!reservation_requests_.empty()) {
-                            smallest = reservation_requests_.begin()->size;
+                        if (auto const request = reservation_requests_.begin();
+                            request != reservation_requests_.end())
+                        {
+                            smallest = request->size;
+                            trigger = request->reservation_context;
                         }
                     }
                     if (headroom_requester.request(
                             spill_manager,
                             safe_cast<std::int64_t>(smallest),
-                            headroom_mem_types
+                            headroom_mem_types,
+                            trigger
                         ))
                     {
                         // Take an admission pass even if the spill is already done

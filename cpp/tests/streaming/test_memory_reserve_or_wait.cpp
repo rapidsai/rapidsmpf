@@ -139,10 +139,13 @@ class StreamingMemoryReserveOrWait
     // then, so the test can skip itself. A wait that ends early still fails, since
     // elapsed time is only ever a lower bound.
     static Actor admitted_unless_stalled(
-        MemoryReserveOrWait& mrow, std::size_t size, bool& stalled
+        MemoryReserveOrWait& mrow,
+        std::size_t size,
+        bool& stalled,
+        ReservationContext reservation_context = {}
     ) {
         auto const start = Clock::now();
-        auto res = co_await mrow.reserve_or_wait(size, 0);
+        auto res = co_await mrow.reserve_or_wait(size, 0, reservation_context);
         if (res.size() == 0) {
             // 10 rather than the exact cap factor, to not depend on its value.
             EXPECT_GT(Clock::now() - start, 10 * mrow.timeout());
@@ -388,10 +391,13 @@ class SpillTracker {
         br_->set_memory_limit(mem_type_, limit_);
         fid_ = br_->spill_manager().add_spill_function(
             [this](
-                std::size_t amount, MemoryType, rapidsmpf::SpillRecorder const&
+                std::size_t amount, MemoryType, SpillRecorder const& recorder
             ) -> std::size_t {
                 std::lock_guard lock(mutex_);
                 amounts_.push_back(amount);
+                causes_.push_back(
+                    {.reason = recorder.reason(), .trigger = recorder.trigger()}
+                );
                 auto const spilled = std::min(amount, spillable_);
                 spillable_ -= spilled;
                 limit_ += safe_cast<std::int64_t>(spilled);
@@ -411,6 +417,11 @@ class SpillTracker {
         return amounts_;
     }
 
+    [[nodiscard]] std::vector<SpillCause> causes() const {
+        std::lock_guard lock(mutex_);
+        return causes_;
+    }
+
   private:
     BufferResource* br_;
     MemoryType mem_type_;
@@ -419,6 +430,7 @@ class SpillTracker {
     std::size_t fid_{};
     mutable std::mutex mutex_;
     std::vector<std::size_t> amounts_;
+    std::vector<SpillCause> causes_;
 };
 
 TEST_P(StreamingMemoryReserveOrWait, DoesNotSpillBeforeProgressTimeout) {
@@ -1040,10 +1052,11 @@ TEST_P(StreamingMemoryReserveOrWait, SpillOnTimeoutAdmitsTheRequest) {
         br_stats.get(), /* available = */ 0, /* spillable = */ 10, mem_type()
     };
 
+    auto const trigger = ReservationContextCreator{}.create();
     bool stalled{false};
     std::vector<Actor> actors;
     // Admitted with a full reservation rather than the zero-size timeout result.
-    actors.push_back(admitted_unless_stalled(mrow, 10, stalled));
+    actors.push_back(admitted_unless_stalled(mrow, 10, stalled, trigger));
     run_actor_network(std::move(actors));
     if (stalled) {
         GTEST_SKIP() << "The run stalled until the spill wait cap, nothing to check";
@@ -1051,6 +1064,10 @@ TEST_P(StreamingMemoryReserveOrWait, SpillOnTimeoutAdmitsTheRequest) {
 
     // The timeout asked for room for the request, once.
     EXPECT_EQ(spills.amounts(), std::vector<std::size_t>{10});
+    auto const causes = spills.causes();
+    ASSERT_EQ(causes.size(), 1u);
+    EXPECT_EQ(causes.front().reason, SpillReason::HEADROOM_REQUEST);
+    EXPECT_EQ(causes.front().trigger, trigger);
     EXPECT_EQ(stats->get_stat(stat_name("wait-spill-rescued")).value(), 1.0);
     EXPECT_EQ(stats->get_stat(stat_name("wait-timeout")).value(), 0.0);
 }
