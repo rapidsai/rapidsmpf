@@ -4,7 +4,9 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <future>
+#include <latch>
 #include <stdexcept>
 #include <thread>
 
@@ -190,5 +192,90 @@ TEST(ProgressThreadTests, CanDoCudaWorkOnFirstCallback) {
 
     if (eptr) {
         std::rethrow_exception(eptr);
+    }
+}
+
+TEST(ProgressThreadTests, StopDisablesProgressThread) {
+    std::atomic<int> num_calls{0};
+    std::atomic<int> num_errors{0};
+    ProgressThread progress_thread;
+    auto id = progress_thread.add_function(
+        [&] {
+            ++num_calls;
+            return ProgressThread::ProgressState::InProgress;
+        },
+        [&](std::exception_ptr) { ++num_errors; }
+    );
+    while (num_calls == 0) {
+        std::this_thread::yield();
+    }
+
+    // Resuming a running thread keeps it running.
+    progress_thread.resume();
+    EXPECT_TRUE(progress_thread.is_running());
+
+    progress_thread.stop();
+    int const num_calls_at_stop = num_calls;
+    EXPECT_FALSE(progress_thread.is_running());
+    progress_thread.resume();
+    EXPECT_FALSE(progress_thread.is_running());
+    EXPECT_THROW(
+        progress_thread.add_function([] { return ProgressThread::ProgressState::Done; }),
+        std::logic_error
+    );
+    // Returns although the function is not done.
+    progress_thread.remove_function(id);
+
+    // The function is never called again, and it is not failed.
+    std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    EXPECT_EQ(num_calls, num_calls_at_stop);
+    EXPECT_EQ(num_errors, 0);
+}
+
+TEST(ProgressThreadTests, StopReleasesWaitingRemoveFunction) {
+    std::atomic<int> num_calls{0};
+    ProgressThread progress_thread;
+    auto id = progress_thread.add_function([&] {
+        ++num_calls;
+        return ProgressThread::ProgressState::InProgress;
+    });
+    while (num_calls == 0) {
+        std::this_thread::yield();
+    }
+    auto removed =
+        std::async(std::launch::async, [&] { progress_thread.remove_function(id); });
+    // The function never completes, so `remove_function` must still be waiting. This
+    // also gives it time to block before `stop()` is called.
+    ASSERT_EQ(
+        removed.wait_for(std::chrono::milliseconds{50}), std::future_status::timeout
+    );
+    progress_thread.stop();
+    ASSERT_EQ(removed.wait_for(std::chrono::seconds{30}), std::future_status::ready);
+    removed.get();
+}
+
+TEST(ProgressThreadTests, ConcurrentStopsWaitForThreadExit) {
+    for (int i = 0; i < 100; ++i) {
+        std::atomic<int> num_calls{0};
+        ProgressThread progress_thread;
+        auto id = progress_thread.add_function([&] {
+            ++num_calls;
+            return ProgressThread::ProgressState::InProgress;
+        });
+        std::latch go{2};
+        auto stop_and_count = [&] {
+            go.arrive_and_wait();
+            progress_thread.stop();
+            return num_calls.load();
+        };
+        auto a = std::async(std::launch::async, stop_and_count);
+        auto b = std::async(std::launch::async, stop_and_count);
+        auto const calls_a = a.get();
+        auto const calls_b = b.get();
+        // Nothing ran after either `stop()` returned, also the one that did not
+        // initiate the stop.
+        ASSERT_EQ(calls_a, num_calls.load()) << "iteration " << i;
+        ASSERT_EQ(calls_b, num_calls.load()) << "iteration " << i;
+        progress_thread.remove_function(id);
     }
 }

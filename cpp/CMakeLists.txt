@@ -189,7 +189,7 @@ add_library(
   src/bootstrap/utils.cpp
   src/communicator/communicator.cpp
   src/communicator/metadata_payload_exchange/core.cpp
-  src/communicator/metadata_payload_exchange/factory.cpp
+  src/communicator/metadata_payload_exchange/routed.cpp
   src/communicator/metadata_payload_exchange/tag.cpp
   src/communicator/single.cpp
   src/config.cpp
@@ -209,6 +209,7 @@ add_library(
   src/disk/disk_buffer.cpp
   src/pausable_thread_loop.cpp
   src/progress_thread.cpp
+  src/rank_topology.cpp
   src/rmm_resource_adaptor.cpp
   src/rrun/rrun.cpp
   src/shuffler/chunk.cpp

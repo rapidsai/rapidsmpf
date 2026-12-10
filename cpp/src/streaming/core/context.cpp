@@ -40,18 +40,19 @@ Context::Context(
     RAPIDSMPF_EXPECTS(executor_ != nullptr, "executor cannot be NULL");
     RAPIDSMPF_EXPECTS(br_ != nullptr, "br cannot be NULL");
 
-    // Setup a spilling function.
+    for (auto mem_type : MEMORY_TYPES) {
+        memory_[static_cast<std::size_t>(mem_type)] =
+            std::make_shared<MemoryReserveOrWait>(options_, mem_type, executor_, br_);
+    }
+
+    // Setup a spilling function. This must be the last statement that can throw,
+    // since only the destructor removes it.
     spill_function_id_ = br_->spill_manager().add_spill_function(
         [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
             return spillable_messages_->try_spill(br_.get(), amount, mem_type);
         },
         -1  // set priority lower than in the Shuffler and AllGather.
     );
-
-    for (auto mem_type : MEMORY_TYPES) {
-        memory_[static_cast<std::size_t>(mem_type)] =
-            std::make_shared<MemoryReserveOrWait>(options_, mem_type, executor_, br_);
-    }
 }
 
 Context::Context(

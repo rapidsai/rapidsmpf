@@ -103,6 +103,17 @@ class SpillableMessages {
     [[nodiscard]] Message extract(MessageId mid);
 
     /**
+     * @brief Remove a message without returning it.
+     *
+     * Use this instead of `extract()` to drop a message, e.g. in a fanout purge or a
+     * channel cleanup. A message whose spill failed (see `spill()`) is removed without
+     * an error, and an ID that no longer exists, e.g. after `clear()`, is ignored.
+     *
+     * @param mid Message identifier.
+     */
+    void discard(MessageId mid) noexcept;
+
+    /**
      * @brief Create a deep copy of a message without removing it.
      *
      * This method duplicates the message identified by `mid` while leaving the
@@ -144,7 +155,8 @@ class SpillableMessages {
      * the exception is rethrown. `Message::move()` leaves the message empty in that case,
      * so its payload is lost: the error is recorded and rethrown by `extract()` and
      * `copy()` of this message, rather than handing out an empty message, and the
-     * message is not spilled again.
+     * message is not spilled again. `discard()` removes such a message without an
+     * error.
      *
      * @param mid Message identifier. If the message does not exist, zero is returned.
      * @param br Buffer resource used for allocations during the spill operation.

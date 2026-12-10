@@ -38,6 +38,22 @@ Message SpillableMessages::extract(MessageId mid) {
     return std::exchange(item->message, std::nullopt).value();
 }
 
+void SpillableMessages::discard(MessageId mid) noexcept {
+    std::unique_lock global_lock(global_mutex_);
+    auto node = items_.extract(mid);
+    content_descriptions_.erase(mid);
+    global_lock.unlock();
+
+    if (node) {
+        auto& item = node.mapped();
+        std::unique_lock item_lock(item->mutex);
+        // A spill or copy may already hold this item. Taking the payload out leaves
+        // them an empty message, and it is destroyed below, after the locks are released.
+        auto doomed = std::exchange(item->message, std::nullopt);
+        item_lock.unlock();
+    }
+}
+
 Message SpillableMessages::copy(MessageId mid, MemoryReservation& reservation) {
     // Find item, if it exist.
     std::unique_lock global_lock(global_mutex_);

@@ -66,16 +66,25 @@ ProgressThread::~ProgressThread() {
 }
 
 void ProgressThread::stop() {
+    std::lock_guard control(control_mutex_);
+    {
+        std::lock_guard lock(mutex_);
+        stopped_ = true;
+        active_ = false;
+    }
+    cv_.notify_all();  // notify any thread waiting on active_
     thread_.stop();
 }
 
 ProgressThread::FunctionID ProgressThread::add_function(
     Function&& function, ErrorCallback&& on_error
 ) {
+    std::lock_guard control(control_mutex_);
     std::lock_guard lock(mutex_);
     if (thread_error_) {
         std::rethrow_exception(thread_error_);
     }
+    RAPIDSMPF_EXPECTS(!stopped_, "ProgressThread is stopped", std::logic_error);
     // We can use `this` as the thread address only because `ProgressThread` isn't
     // moveable or copyable.
     auto id =
@@ -123,6 +132,7 @@ void ProgressThread::remove_function(FunctionID function_id) {
 }
 
 void ProgressThread::pause() {
+    std::lock_guard control(control_mutex_);
     thread_.pause();
     {
         std::lock_guard lock(mutex_);
@@ -132,11 +142,12 @@ void ProgressThread::pause() {
 }
 
 void ProgressThread::resume() {
-    thread_.resume();
+    std::lock_guard control(control_mutex_);
     {
         std::lock_guard lock(mutex_);
-        // A failed thread loop cannot be resumed.
-        active_ = thread_error_ == nullptr;
+        thread_.resume();
+        // A failed or stopped thread loop cannot be resumed.
+        active_ = !stopped_ && thread_error_ == nullptr;
     }
     cv_.notify_all();
 }

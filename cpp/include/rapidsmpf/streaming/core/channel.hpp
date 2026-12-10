@@ -41,6 +41,15 @@ using Semaphore = coro::semaphore<std::numeric_limits<std::ptrdiff_t>::max()>;
  * In addition to sending messages through a channel, channel producers can communicate
  * metadata to consumers through a metadata side-channel.
  *
+ * Messages from a single sender are received in the order they were sent, each at
+ * most once.
+ *
+ * @note Every channel must eventually be drained (`drain`) or shut down (`shutdown`).
+ * Until then, a `receive` on an empty channel waits indefinitely (it never returns an
+ * empty message). `drain` delivers every message whose `send` returned `true`. After
+ * `shutdown`, messages sent but not yet received are never delivered and are discarded
+ * no later than when the channel is destroyed.
+ *
  * @note The `Channel` is bounded for the purposes of sending messages (via `send`), but
  * the side-channel is unbounded for the purposes of sending metadata (via
  * `send_metadata`). There is no implied ordering between metadata messages and ordinary
@@ -77,8 +86,10 @@ class Channel {
      * Suspends if the channel is full.
      *
      * @param msg The msg to send.
-     * @return A coroutine that evaluates to true if the msg was successfully sent or
-     * false if the channel was shut down.
+     * @return A coroutine that evaluates to true if the msg was put into the channel, or
+     * false if the channel is shut down or draining. On false, the caller should stop
+     * sending. A msg whose send evaluates to false may still be received, if the channel
+     * was shut down or drained while the send completed.
      *
      * @throws std::logic_error If the message is empty.
      */
@@ -108,8 +119,9 @@ class Channel {
      * messages.
      *
      * @param msg The metadata message to send.
-     * @return A coroutine that evaluates to true if the msg was successfully sent or
-     * false if the channel was shut down.
+     * @return A coroutine that evaluates to true if the msg was put into the metadata
+     * channel, or false if the metadata channel is shut down or draining, in which case
+     * the msg was not put into it.
      *
      * @throws std::logic_error If the message is empty.
      */
@@ -157,8 +169,11 @@ class Channel {
     /**
      * @brief Immediately shuts down the channel.
      *
-     * Any pending or future send/receive operations (including metadata messages) will
-     * complete with failure.
+     * Pending and future sends (including metadata messages) evaluate to false, and
+     * pending and future receives return an empty message. A pending `send` that
+     * evaluates to false may still have delivered its message, see `send`. Messages sent
+     * but not yet received are never delivered and are discarded no later than when the
+     * channel is destroyed.
      *
      * @return A coroutine representing the completion of the shutdown.
      */
@@ -167,7 +182,8 @@ class Channel {
     /**
      * @brief Immediately shuts down the metadata channel.
      *
-     * Any pending or future metadata send/receive operations will complete with failure.
+     * Pending and future metadata sends evaluate to false, and pending and future
+     * metadata receives return an empty message.
      *
      * @note If the producer has no metadata to provide, it should `shutdown_metadata`
      * before anything else.
@@ -219,8 +235,47 @@ class Channel {
     Channel(std::shared_ptr<SpillableMessages> spillable_messages)
         : sm_{std::move(spillable_messages)} {}
 
-    coro::ring_buffer<SpillableMessages::MessageId, 1> rb_;
+    /**
+     * @brief The ID of a message in `SpillableMessages`, owned by this handle.
+     *
+     * Destroying a handle that still owns its message extracts and destroys the
+     * message. Moving a handle moves the ownership.
+     */
+    class OwnedId {
+      public:
+        /**
+         * @brief Take ownership of the message with ID `id` in `sm`.
+         *
+         * @param sm The messages container, which must outlive the handle.
+         * @param id The message ID.
+         */
+        OwnedId(SpillableMessages* sm, SpillableMessages::MessageId id) noexcept
+            : sm_{sm}, id_{id} {}
+
+        ~OwnedId() noexcept;
+        OwnedId(OwnedId&& other) noexcept;
+        OwnedId& operator=(OwnedId&& other) noexcept;
+        OwnedId(OwnedId const&) = delete;
+        OwnedId& operator=(OwnedId const&) = delete;
+
+        /**
+         * @brief Extract the message and give up ownership.
+         *
+         * @return The message.
+         */
+        [[nodiscard]] Message release();
+
+      private:
+        /// @brief Extract and destroy the message, if the handle owns one.
+        void reset() noexcept;
+
+        SpillableMessages* sm_;
+        SpillableMessages::MessageId id_;
+    };
+
+    /// Declared before `rb_`, so it outlives the handles in `rb_`.
     std::shared_ptr<SpillableMessages> sm_;
+    coro::ring_buffer<OwnedId, 1> rb_;
     coro::queue<Message> metadata_;
     Metrics metrics_{};
 };
@@ -253,9 +308,8 @@ class ThrottlingAdaptor {
          *
          * @param msg The msg to send.
          *
-         * @return A coroutine that evaluates to a pair of true if the msg was
-         * successfully sent or false if the channel was shut down and a release task to
-         * be awaited on.
+         * @return A coroutine that evaluates to a pair of the result of `Channel::send`
+         * and a release task to be awaited on.
          *
          * @note It is permissible to release a receipt after the channel is shut down,
          * but any waiters will wake in a failed state.
