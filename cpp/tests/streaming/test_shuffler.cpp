@@ -95,8 +95,8 @@ TEST_F(BaseStreamingShuffle, progress_error_is_rethrown) {
     auto shuffler = std::make_unique<ShufflerAsync>(ctx, comm, op_id, total);
 
     // Awaiting completion does not hang: the failure wakes up the awaiters, which
-    // rethrow it, every time.
-    shuffler->insert_finished();
+    // rethrow it, every time. Without `insert_finished()`, which rejects the call once
+    // the shuffle failed.
     for (int i = 0; i < 2; ++i) {
         EXPECT_THAT([&] { coro::sync_wait(shuffler->wait()); }, ThrowsInjectedFailure());
     }

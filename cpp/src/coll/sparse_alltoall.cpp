@@ -106,6 +106,7 @@ SparseAlltoall::SparseAlltoall(
                     cv_,
                     [this] { return can_extract_; },
                     error_,
+                    failed_,
                     finished_callback_,
                     *comm_->logger(),
                     "sparse alltoall"
@@ -137,6 +138,7 @@ std::shared_ptr<Communicator> const& SparseAlltoall::comm() const noexcept {
 }
 
 void SparseAlltoall::insert(Rank dst, PackedData&& packed_data) {
+    rapidsmpf::detail::rethrow_if_failed(failed_, mutex_, error_);
     RAPIDSMPF_EXPECTS(
         !locally_finished_.load(std::memory_order_acquire),
         "SparseAlltoall::insert cannot be called after insert_finished()"
@@ -162,6 +164,7 @@ void SparseAlltoall::insert(Rank dst, PackedData&& packed_data) {
 }
 
 void SparseAlltoall::insert_finished() {
+    rapidsmpf::detail::rethrow_if_failed(failed_, mutex_, error_);
     RAPIDSMPF_EXPECTS(
         !locally_finished_.exchange(true, std::memory_order_acq_rel),
         "SparseAlltoall::insert_finished can only be called once"

@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <rapidsmpf/communicator/communicator.hpp>
+#include <rapidsmpf/progress_thread.hpp>
 
 /**
  * @brief Communicator posing as rank 0 of 2 ranks, whose communication never completes
@@ -296,6 +297,21 @@ class FakeCommunicator final : public rapidsmpf::Communicator {
     Mode mode_;
     std::shared_ptr<State> state_{std::make_shared<State>()};
 };
+
+/**
+ * @brief Wait until the progress thread finished its current iteration.
+ *
+ * An operation that failed is only seen as failed by its insertions once the iteration
+ * of the progress thread in which it reported the error finished: adding a function
+ * waits for the current iteration, removing it for the next one.
+ *
+ * @param progress_thread The progress thread.
+ */
+inline void finish_progress_iteration(rapidsmpf::ProgressThread& progress_thread) {
+    progress_thread.remove_function(progress_thread.add_function([] {
+        return rapidsmpf::ProgressThread::ProgressState::Done;
+    }));
+}
 
 /**
  * @brief Matcher for a callable throwing the error injected by `FakeCommunicator`.

@@ -231,6 +231,7 @@ class AllReduce {
     mutable std::mutex mutex_;  ///< Mutex for synchronization
     mutable std::condition_variable cv_;  ///< Condition variable for waiting
     std::exception_ptr error_{};  ///< Progress error, guarded by `mutex_`.
+    std::atomic<bool> failed_{false};  ///< Whether `error_` is set.
 
     Rank logical_rank_{-1};
     Rank nearest_pow2_{0};

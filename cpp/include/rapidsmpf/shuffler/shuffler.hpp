@@ -223,6 +223,9 @@ class Shuffler {
      *
      * @throws rapidsmpf::reservation_error If a chunk must be moved, no memory is
      * available, and overbooking is not allowed.
+     * @throws Rethrows the exception raised on the progress thread on behalf of this
+     * shuffler, if any, since data inserted into a failed shuffler is never sent. Once
+     * that happened, every subsequent call rethrows it.
      */
     void insert(std::unordered_map<PartID, PackedData>&& chunks);
 
@@ -235,6 +238,10 @@ class Shuffler {
      * @note If multiple threads are `insert()`ing, you must establish a happens-before
      * relationship between the completion of all `insert()`s and the final call to
      * `insert_finished()`.
+     *
+     * @throws Rethrows the exception raised on the progress thread on behalf of this
+     * shuffler, if any, since data inserted into a failed shuffler is never sent. Once
+     * that happened, every subsequent call rethrows it.
      */
     void insert_finished();
 
@@ -379,6 +386,7 @@ class Shuffler {
     std::condition_variable cv_;
     FinishedCallback finished_callback_;  ///< Called once when data can be extracted.
     std::exception_ptr error_{};  ///< Progress error, guarded by `mutex_`.
+    std::atomic<bool> failed_{false};  ///< Whether `error_` is set.
 
     class Progress;
 };

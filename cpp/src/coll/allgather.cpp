@@ -28,6 +28,7 @@
 namespace rapidsmpf::coll {
 
 void AllGather::insert(std::uint64_t sequence_number, PackedData&& packed_data) {
+    rapidsmpf::detail::rethrow_if_failed(failed_, mutex_, error_);
     // With more than one rank, the data is sent, so it must be in a sendable memory type.
     if (comm_->nranks() > 1) {
         packed_data.data = br_->ensure_memory_type(
@@ -65,6 +66,7 @@ void AllGather::insert(std::unique_ptr<detail::Chunk> chunk) {
 }
 
 void AllGather::insert_finished() {
+    rapidsmpf::detail::rethrow_if_failed(failed_, mutex_, error_);
     inserted_.insert(
         detail::Chunk::from_empty(
             nlocal_insertions_.load(std::memory_order_acquire),
@@ -202,6 +204,7 @@ AllGather::AllGather(
                     cv_,
                     [this] { return can_extract_; },
                     error_,
+                    failed_,
                     finished_callback_,
                     *comm_->logger(),
                     "allgather"

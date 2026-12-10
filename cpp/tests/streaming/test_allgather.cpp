@@ -241,9 +241,9 @@ TEST_P(StreamingAllGather, progress_error_is_rethrown) {
         GlobalEnvironment->comm_, FakeCommunicator::Mode::FailAll
     );
     streaming::AllGather op(ctx, comm, OpID{0});
-    op.insert_finished();
     // Awaiting completion does not hang: the failure wakes up the awaiters, which
-    // rethrow it, every time.
+    // rethrow it, every time. Without `insert_finished()`, which rejects the call once
+    // the operation failed.
     for (int i = 0; i < 2; ++i) {
         EXPECT_THAT([&] { coro::sync_wait(op.wait()); }, ThrowsInjectedFailure());
     }

@@ -404,6 +404,33 @@ TEST_P(AllGatherOrderedTest, non_uniform_inserts) {
     }
 }
 
+TEST_F(BaseAllGatherTest, insert_after_progress_error_throws) {
+    auto comm = std::make_shared<FakeCommunicator>(
+        GlobalEnvironment->comm_, FakeCommunicator::Mode::FailAll
+    );
+    {
+        AllGather allgather{comm, 0, br.get()};
+        EXPECT_THAT(
+            [&] {
+                std::ignore = allgather.wait_and_extract(
+                    AllGather::Ordered::NO, std::chrono::seconds{30}
+                );
+            },
+            ThrowsInjectedFailure()
+        );
+        // A failed allgather rejects data, which it would never send, every time.
+        finish_progress_iteration(*comm->progress_thread());
+        for (int i = 0; i < 2; ++i) {
+            EXPECT_THAT(
+                [&] { allgather.insert(0, generate_packed_data(10, 0, stream, *br)); },
+                ThrowsInjectedFailure()
+            );
+            EXPECT_THAT([&] { allgather.insert_finished(); }, ThrowsInjectedFailure());
+        }
+    }
+    // Destroying the failed allgather after a rejected `insert_finished()` is not fatal.
+}
+
 TEST_F(BaseAllGatherTest, progress_error_is_rethrown) {
     auto comm = std::make_shared<FakeCommunicator>(
         GlobalEnvironment->comm_, FakeCommunicator::Mode::FailWithInFlight

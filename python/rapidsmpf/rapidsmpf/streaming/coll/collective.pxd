@@ -16,6 +16,7 @@ cdef class Collective:
 
     cdef void _check_open(self) except *
     cdef void _mark_finished(self) except *
+    cdef void _check_can_finish(self) except *
     cdef void _cpp_insert_finished(self) except *
     cdef void _cpp_spawn_wait(self, object future) except *
     cdef void _cpp_release(self) noexcept

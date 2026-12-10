@@ -78,6 +78,9 @@ class AllGather {
      *
      * @param sequence_number The sequence number for this chunk.
      * @param chunk The chunk to insert.
+     *
+     * @throws Rethrows the exception raised on the progress thread on behalf of this
+     * allgather, if any, see `rapidsmpf::coll::AllGather::insert()`.
      */
     void insert(std::uint64_t sequence_number, PackedData&& chunk);
 

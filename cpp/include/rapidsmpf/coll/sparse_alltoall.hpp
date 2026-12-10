@@ -132,6 +132,9 @@ class SparseAlltoall {
      *
      * @throws rapidsmpf::reservation_error If the data must be moved, no memory is
      * available, and overbooking is not allowed.
+     * @throws Rethrows the exception raised on the progress thread on behalf of this
+     * collective, if any, since data inserted into a failed collective is never sent.
+     * Once that happened, every subsequent call rethrows it.
      */
     void insert(Rank dst, PackedData&& packed_data);
 
@@ -143,6 +146,10 @@ class SparseAlltoall {
      * @note If multiple threads are `insert()`ing, you must establish a happens-before
      * relationship between the completion of all `insert()`s and the final call to
      * `insert_finished()`.
+     *
+     * @throws Rethrows the exception raised on the progress thread on behalf of this
+     * collective, if any, since data inserted into a failed collective is never sent.
+     * Once that happened, every subsequent call rethrows it.
      */
     void insert_finished();
 
@@ -211,6 +218,7 @@ class SparseAlltoall {
     std::atomic<bool> locally_finished_{false};
     bool can_extract_{false};
     std::exception_ptr error_{};  ///< Progress error, guarded by `mutex_`.
+    std::atomic<bool> failed_{false};  ///< Whether `error_` is set.
 
     detail::PostBox outgoing_{};
     /// @brief Received chunks per source rank, spillable.

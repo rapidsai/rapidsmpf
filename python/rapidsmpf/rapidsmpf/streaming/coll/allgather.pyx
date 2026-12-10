@@ -142,9 +142,11 @@ cdef class AllGather(Collective):
         with nogil:
             self._handle.reset()
 
-    cdef void _cpp_insert_finished(self) except *:
+    cdef void _check_can_finish(self) except *:
         if self.in_context:
             raise ValueError("Cannot call aclose() from within a context")
+
+    cdef void _cpp_insert_finished(self) except *:
         with nogil:
             deref(self._handle).insert_finished()
 
@@ -204,7 +206,13 @@ cdef class AllGather(Collective):
 
     def __exit__(self, exc_type, exc, tb):
         self.in_context = False
-        self.insert_finished()
+        try:
+            self.insert_finished()
+        except Exception:
+            # The allgather failed. If the body raised, only the body's exception
+            # propagates, the failure is raised again by `aclose()`.
+            if exc_type is None:
+                raise
         return False  # do not suppress exceptions
 
     async def extract_all(self, Context ctx = None, *, bool ordered):

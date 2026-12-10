@@ -122,6 +122,29 @@ class SparseAlltoallTest : public ::testing::Test {
     std::shared_ptr<rapidsmpf::BufferResource> br;
 };
 
+TEST_F(SparseAlltoallTest, insert_after_progress_error_throws) {
+    auto comm = std::make_shared<FakeCommunicator>(
+        GlobalEnvironment->comm_, FakeCommunicator::Mode::FailAll
+    );
+    cuda::stream_ref const stream{cudaStreamLegacy};
+    {
+        rapidsmpf::coll::SparseAlltoall exchange(comm, 0, br.get(), {1}, {1});
+        EXPECT_THAT(
+            [&] { exchange.wait(std::chrono::seconds{30}); }, ThrowsInjectedFailure()
+        );
+        // A failed collective rejects data, which it would never send, every time.
+        finish_progress_iteration(*comm->progress_thread());
+        for (int i = 0; i < 2; ++i) {
+            EXPECT_THAT(
+                [&] { exchange.insert(1, generate_packed_data(10, 0, stream, *br)); },
+                ThrowsInjectedFailure()
+            );
+            EXPECT_THAT([&] { exchange.insert_finished(); }, ThrowsInjectedFailure());
+        }
+    }
+    // Destroying the failed collective after a rejected `insert_finished()` is not fatal.
+}
+
 TEST_F(SparseAlltoallTest, progress_error_is_rethrown) {
     auto comm = std::make_shared<FakeCommunicator>(
         GlobalEnvironment->comm_, FakeCommunicator::Mode::FailWithInFlight

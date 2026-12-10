@@ -91,6 +91,7 @@ AllReduce::AllReduce(
                            == Phase::ResultAvailable;
                 },
                 error_,
+                failed_,
                 finished_callback_,
                 *comm_->logger(),
                 "allreduce"
@@ -158,6 +159,8 @@ std::pair<std::unique_ptr<Buffer>, std::unique_ptr<Buffer>> AllReduce::wait_and_
 }
 
 bool AllReduce::is_ready() const {
+    // `error_`, not `failed_`: `failed_` is only set after the finished callback, and
+    // polling right after `wait()` threw must fail too.
     {
         std::lock_guard lock(mutex_);
         if (error_) {

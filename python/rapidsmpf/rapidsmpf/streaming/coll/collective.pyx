@@ -26,8 +26,14 @@ cdef class Collective:
 
     cdef void _mark_finished(self) except *:
         self._check_open()
+        self._check_can_finish()
         self._cpp_insert_finished()
         self._finishing = True
+
+    cdef void _check_can_finish(self) except *:
+        # Raises if inserting the finish markers is not allowed at this point, e.g.,
+        # inside a context. Subclasses override this.
+        pass
 
     cdef void _cpp_insert_finished(self) except *:
         raise NotImplementedError
@@ -57,7 +63,16 @@ cdef class Collective:
         if self._closed:
             return
         if not self._finishing:
-            self._mark_finished()
+            self._check_can_finish()
+            try:
+                self._cpp_insert_finished()
+            except Exception:
+                # The collective failed, so `insert_finished()` raised its error:
+                # release it and raise the error, as if it was raised while waiting.
+                self._cpp_release()
+                self._closed = True
+                raise
+            self._finishing = True
             self._skipped_insert_finished = True
         try:
             await self._wait()

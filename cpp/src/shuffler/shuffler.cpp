@@ -291,6 +291,7 @@ Shuffler::Shuffler(
                     cv_,
                     [this] { return can_extract_; },
                     error_,
+                    failed_,
                     finished_callback_,
                     *comm_->logger(),
                     "shuffle"
@@ -373,6 +374,7 @@ void Shuffler::insert(detail::Chunk&& chunk) {
 
 void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
+    rapidsmpf::detail::rethrow_if_failed(failed_, mutex_, error_);
     RAPIDSMPF_EXPECTS(
         !locally_finished_.load(std::memory_order_acquire),
         "Can't insert after locally indicating finished"
@@ -459,6 +461,7 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
 }
 
 void Shuffler::insert_finished() {
+    rapidsmpf::detail::rethrow_if_failed(failed_, mutex_, error_);
     // All insert() calls happen-before this point (API contract), so the
     // relaxed atomic_ref increments are visible and we can read directly.
     auto const& counts = outbound_chunk_counter_;
@@ -513,6 +516,8 @@ std::vector<PackedData> Shuffler::extract(PartID pid) {
 }
 
 bool Shuffler::finished() const {
+    // `error_`, not `failed_`: `failed_` is only set after the finished callback, and
+    // polling right after `wait()` threw must fail too.
     {
         std::lock_guard lock(mutex_);
         if (error_) {
