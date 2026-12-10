@@ -26,7 +26,6 @@
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
-#include <rapidsmpf/memory/resource_types.hpp>
 #include <rapidsmpf/shuffler/shuffler.hpp>
 
 #include "environment.hpp"

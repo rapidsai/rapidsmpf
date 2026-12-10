@@ -8,12 +8,13 @@
 #include <memory>
 #include <thread>
 
+#include <cuda/memory_resource>
+
 #include <coro/coro.hpp>
 
 #include <rapidsmpf/communicator/logger.hpp>
 #include <rapidsmpf/config.hpp>
 #include <rapidsmpf/error.hpp>
-#include <rapidsmpf/memory/resource_types.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/streaming/core/channel.hpp>
 #include <rapidsmpf/streaming/core/coro_executor.hpp>

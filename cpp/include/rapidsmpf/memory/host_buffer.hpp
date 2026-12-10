@@ -20,7 +20,6 @@
 
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/host_memory_resource.hpp>
-#include <rapidsmpf/memory/resource_types.hpp>
 
 namespace rapidsmpf {
 

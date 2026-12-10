@@ -23,7 +23,6 @@
 #include <rmm/error.hpp>
 
 #include <rapidsmpf/error.hpp>
-#include <rapidsmpf/memory/resource_types.hpp>
 #include <rapidsmpf/memory/scoped_memory_record.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 

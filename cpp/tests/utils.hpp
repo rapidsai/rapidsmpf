@@ -33,7 +33,6 @@
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
-#include <rapidsmpf/memory/resource_types.hpp>
 
 /**
  * @brief RAII temporary directory created under GTest's temp directory.

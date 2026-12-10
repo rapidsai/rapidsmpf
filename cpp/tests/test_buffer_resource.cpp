@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <rmm/error.hpp>
@@ -32,7 +33,6 @@
 #include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
 #include <rapidsmpf/memory/reservation_events.hpp>
-#include <rapidsmpf/memory/resource_types.hpp>
 #include <rapidsmpf/memory/spill.hpp>
 #include <rapidsmpf/rmm_resource_adaptor.hpp>
 #include <rapidsmpf/shuffler/shuffler.hpp>

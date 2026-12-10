@@ -8,6 +8,7 @@
 
 #include <mpi.h>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <rmm/mr/per_device_resource.hpp>
@@ -21,7 +22,6 @@
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/pinned_memory_resource.hpp>
-#include <rapidsmpf/memory/resource_types.hpp>
 #include <rapidsmpf/progress_thread.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/utils/string.hpp>

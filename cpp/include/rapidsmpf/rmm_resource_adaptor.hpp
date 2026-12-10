@@ -12,7 +12,6 @@
 
 #include <rapidsmpf/detail/rmm_resource_adaptor_impl.hpp>
 #include <rapidsmpf/memory/back_ref_mixin.hpp>
-#include <rapidsmpf/memory/resource_types.hpp>
 #include <rapidsmpf/memory/scoped_memory_record.hpp>
 
 namespace rapidsmpf {

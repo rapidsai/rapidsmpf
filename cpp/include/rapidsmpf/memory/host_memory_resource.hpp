@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <rmm/aligned.hpp>
@@ -20,7 +21,6 @@
 #include <rapidsmpf/detail/rmm_resource_adaptor_impl.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/back_ref_mixin.hpp>
-#include <rapidsmpf/memory/resource_types.hpp>
 #include <rapidsmpf/memory/scoped_memory_record.hpp>
 
 namespace rapidsmpf {
