@@ -151,12 +151,15 @@ TEST_P(StreamingAllGather, concurrent_wait) {
 
     // The finisher may run before the waiters suspend, in which case they find the
     // event already set. Both orders are valid.
+    // Not complete before this rank called `insert_finished()`.
+    EXPECT_FALSE(allgather.is_complete());
     std::vector<coro::task<void>> pipeline{};
     pipeline.push_back(ctx->executor()->schedule(waiter()));
     pipeline.push_back(ctx->executor()->schedule(waiter()));
     pipeline.push_back(ctx->executor()->schedule(extract()));
     pipeline.push_back(ctx->executor()->schedule(finisher()));
     streaming::run_actor_network(std::move(pipeline));
+    EXPECT_TRUE(allgather.is_complete());
     EXPECT_EQ(num_waited.load(), 2);
     EXPECT_EQ(num_extracted, 0);
 
@@ -247,4 +250,6 @@ TEST_P(StreamingAllGather, progress_error_is_rethrown) {
     for (int i = 0; i < 2; ++i) {
         EXPECT_THAT([&] { coro::sync_wait(op.wait()); }, ThrowsInjectedFailure());
     }
+    // A failed allgather is complete, so that it may be destroyed.
+    EXPECT_TRUE(op.is_complete());
 }

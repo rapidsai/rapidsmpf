@@ -103,6 +103,16 @@ class AllGather {
     [[nodiscard]] coro::task<void> wait();
 
     /**
+     * @brief Check whether the allgather completed or failed on this rank.
+     *
+     * The allgather may then be destroyed, and `wait()` returns, or rethrows its error,
+     * right away.
+     *
+     * @return True if the allgather completed or failed on this rank.
+     */
+    [[nodiscard]] bool is_complete() const noexcept;
+
+    /**
      * @brief Extract all gathered data.
      *
      * @param ordered If the extracted data should be ordered. If ordered, return data

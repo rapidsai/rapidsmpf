@@ -41,6 +41,11 @@ cdef class Collective:
     cdef void _cpp_spawn_wait(self, object future) except *:
         raise NotImplementedError
 
+    cdef bint _cpp_is_complete(self) noexcept:
+        # Whether the collective completed or failed on this rank, so that it may be
+        # released. Releasing a running collective terminates the process.
+        return False
+
     cdef void _cpp_release(self) noexcept:
         pass
 
@@ -67,10 +72,13 @@ cdef class Collective:
             try:
                 self._cpp_insert_finished()
             except Exception:
-                # The collective failed, so `insert_finished()` raised its error:
+                # If the collective failed, `insert_finished()` raised its error:
                 # release it and raise the error, as if it was raised while waiting.
-                self._cpp_release()
-                self._closed = True
+                # Otherwise, e.g., out of memory, it is still running and releasing it
+                # would terminate the process: only raise.
+                if self._cpp_is_complete():
+                    self._cpp_release()
+                    self._closed = True
                 raise
             self._finishing = True
             self._skipped_insert_finished = True
@@ -78,9 +86,11 @@ cdef class Collective:
             await self._wait()
         except Exception:
             # The collective failed: release it and raise its error. A cancellation is
-            # not an `Exception`, it returns while the collective keeps running.
-            self._cpp_release()
-            self._closed = True
+            # not an `Exception`, it returns while the collective keeps running, and so
+            # does an error raised before the collective completed.
+            if self._cpp_is_complete():
+                self._cpp_release()
+                self._closed = True
             raise
         self._cpp_release()
         self._closed = True
@@ -117,6 +127,10 @@ cdef class Collective:
         data from this rank. Calling
         :meth:`~rapidsmpf.communicator.communicator.Communicator.abort` on the
         failed rank makes the collective fail on all ranks instead.
+
+        If inserting the finish markers fails for another reason, e.g., out of
+        memory, ``aclose()`` raises that error without releasing the collective,
+        which is still running.
 
         Raises
         ------

@@ -145,6 +145,16 @@ class ShufflerAsync {
     [[nodiscard]] coro::task<void> wait();
 
     /**
+     * @brief Check whether the shuffle completed or failed on this rank.
+     *
+     * The shuffle may then be destroyed, and `wait()` returns, or rethrows its error,
+     * right away.
+     *
+     * @return True if the shuffle completed or failed on this rank.
+     */
+    [[nodiscard]] bool is_complete() const noexcept;
+
+    /**
      * @brief Extract all chunks belonging to the specified partition.
      *
      * @param pid The ID of the partition to extract.

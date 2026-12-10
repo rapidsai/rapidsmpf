@@ -58,6 +58,10 @@ void SparseAlltoall::insert_finished() {
     exchange_.insert_finished();
 }
 
+bool SparseAlltoall::is_complete() const noexcept {
+    return event_.is_set();
+}
+
 coro::task<void> SparseAlltoall::wait() {
     co_await event_;
     // The event is also set when the collective fails; the underlying `wait()` then

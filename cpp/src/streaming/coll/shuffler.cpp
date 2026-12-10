@@ -57,6 +57,10 @@ void ShufflerAsync::insert_finished() {
     shuffler_.insert_finished();
 }
 
+bool ShufflerAsync::is_complete() const noexcept {
+    return event_.is_set();
+}
+
 coro::task<void> ShufflerAsync::wait() {
     co_await event_;
     // The event is also set when the shuffle fails; the underlying `wait()` then returns

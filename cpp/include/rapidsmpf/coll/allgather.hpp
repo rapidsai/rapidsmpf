@@ -254,7 +254,10 @@ class AllGather {
     mutable std::mutex mutex_;  ///< Mutex protecting can_extract_
     std::condition_variable cv_;  ///< Notification for waiting on can_extract_
     std::exception_ptr error_{};  ///< Progress error, guarded by `mutex_`.
-    std::atomic<bool> failed_{false};  ///< Whether `error_` is set.
+    /// @brief Set once the progress error was reported and the finished callback
+    /// returned, so that `insert()` and `insert_finished()` can rethrow the error
+    /// without taking `mutex_`, see `detail::rethrow_if_failed()`.
+    std::atomic<bool> failed_{false};
     detail::PostBox inserted_{};  ///< Postbox for chunks inserted by user/event loop
     detail::PostBox for_extraction_{};  ///< Postbox for chunks ready for user extraction
     ProgressThread::FunctionID function_id_{};  ///< Function ID in progress thread

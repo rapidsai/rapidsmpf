@@ -72,11 +72,14 @@ TEST_F(BaseStreamingShuffle, concurrent_wait) {
 
     // The finisher may run before the waiters suspend, in which case they find the
     // event already set. Both orders are valid.
+    // Not complete before this rank called `insert_finished()`.
+    EXPECT_FALSE(shuffler.is_complete());
     std::vector<coro::task<void>> pipeline{};
     pipeline.push_back(ctx->executor()->schedule(waiter()));
     pipeline.push_back(ctx->executor()->schedule(waiter()));
     pipeline.push_back(ctx->executor()->schedule(finisher()));
     run_actor_network(std::move(pipeline));
+    EXPECT_TRUE(shuffler.is_complete());
     EXPECT_EQ(num_waited.load(), 3);
 
     // Awaiting a completed shuffle returns immediately.
@@ -100,6 +103,8 @@ TEST_F(BaseStreamingShuffle, progress_error_is_rethrown) {
     for (int i = 0; i < 2; ++i) {
         EXPECT_THAT([&] { coro::sync_wait(shuffler->wait()); }, ThrowsInjectedFailure());
     }
+    // A failed shuffle is complete, so that it may be destroyed.
+    EXPECT_TRUE(shuffler->is_complete());
     auto local_pids = shuffler->local_partitions();
     ASSERT_FALSE(local_pids.empty());
     for (auto pid : local_pids) {

@@ -218,7 +218,10 @@ class SparseAlltoall {
     std::atomic<bool> locally_finished_{false};
     bool can_extract_{false};
     std::exception_ptr error_{};  ///< Progress error, guarded by `mutex_`.
-    std::atomic<bool> failed_{false};  ///< Whether `error_` is set.
+    /// @brief Set once the progress error was reported and the finished callback
+    /// returned, so that `insert()` and `insert_finished()` can rethrow the error
+    /// without taking `mutex_`, see `detail::rethrow_if_failed()`.
+    std::atomic<bool> failed_{false};
 
     detail::PostBox outgoing_{};
     /// @brief Received chunks per source rank, spillable.

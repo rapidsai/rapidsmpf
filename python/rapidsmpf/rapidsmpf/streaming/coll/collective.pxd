@@ -19,4 +19,5 @@ cdef class Collective:
     cdef void _check_can_finish(self) except *
     cdef void _cpp_insert_finished(self) except *
     cdef void _cpp_spawn_wait(self, object future) except *
+    cdef bint _cpp_is_complete(self) noexcept
     cdef void _cpp_release(self) noexcept

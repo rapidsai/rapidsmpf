@@ -25,6 +25,7 @@ cdef extern from "<rapidsmpf/streaming/coll/sparse_alltoall.hpp>" nogil:
         ) except +ex_handler
         void insert(Rank dst, cpp_PackedData) except +ex_handler
         void insert_finished() except +ex_handler
+        bint is_complete() noexcept
         const shared_ptr[cpp_Communicator]& comm() except +ex_handler
         const shared_ptr[cpp_Context]& ctx() except +ex_handler
         vector[cpp_PackedData] extract(Rank src) except +ex_handler

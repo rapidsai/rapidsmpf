@@ -55,6 +55,10 @@ void AllGather::insert_finished() {
     gatherer_.insert_finished();
 }
 
+bool AllGather::is_complete() const noexcept {
+    return event_.is_set();
+}
+
 coro::task<void> AllGather::wait() {
     co_await event_;
     // The event is also set when the allgather fails; the underlying `wait()` then
