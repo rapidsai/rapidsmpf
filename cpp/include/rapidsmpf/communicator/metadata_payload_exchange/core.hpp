@@ -20,79 +20,15 @@
 namespace rapidsmpf::communicator {
 
 /**
- * @brief Interface for exchanging serialized metadata and payload between ranks.
+ * @brief Interface of the current exchange implementations, such as
+ * `TagMetadataPayloadExchange`.
  *
- * The `MetadataPayloadExchange` class defines an abstract interface for transmitting
- * messages that contain both serialized metadata and a data payload. This abstraction
- * simplifies scenarios where metadata and payload must be exchanged together as a
- * single logical unit.
- *
- * Concrete implementations, such as `TagMetadataPayloadExchange`, use the
- * `Communicator` to implement this interface. In the future, other implementations
- * may leverage specialized features beyond the basic `Communicator` API to further
- * optimize this communication pattern.
+ * Kept until the flat design is complete. The collectives use
+ * `RoutedMetadataPayloadExchange`, which defines the semantics of exchanging messages,
+ * receive buffer allocation and termination that implementations follow.
  *
  * @note This class is not thread-safe. All methods except `sendable_memory_types()` must
  * be called from the same thread.
- *
- * @note All concrete implementations are expected to provide a constructor with
- * the following signature:
- * @code
- * DerivedMetadataPayloadExchange(
- *     std::shared_ptr<Communicator> comm,
- *     OpID op_id,
- *     std::vector<Rank> peers,
- *     MetadataPayloadExchange::ReceiveBufferPolicy receive_buffer_policy,
- *     Duration allocation_timeout,
- *     BufferResource* br
- * );
- * @endcode
- *
- * The exchange only communicates with its `peers`: messages can only be sent to a
- * peer, are only received from peers, and `finish()` and `is_idle()` only involve
- * peers. The peers must not include the calling rank or duplicates, and the peer
- * relation must be symmetric: if rank A has rank B as a peer, rank B has rank A as a
- * peer. This is not checked: if rank B does not have rank A as a peer, rank A waits
- * forever for the termination marker of rank B and never becomes idle, and messages
- * from rank A stay unreceived on rank B, where a later exchange reusing the operation
- * ID may receive them. Use `all_remote_ranks()` to communicate with every
- * other rank.
- *
- * An exchange is used in three steps:
- * 1. Send messages with `send()`, and call `progress()`, `recv()` and `release_sent()`
- *    regularly.
- * 2. Call `finish()` once no more messages will be sent.
- * 3. Keep calling `progress()`, `recv()` and `release_sent()` until `is_idle()` returns
- *    `true`.
- *
- * Only then can the exchange be destroyed and its operation ID be reused.
- *
- * Receive buffers are allocated with `ReceiveBufferPolicy::allocate`, which is called
- * on the thread calling `progress()` and must not block or spill. Implementations
- * follow these rules:
- * - When called with `AllocationMode::MAY_FAIL`, the allocator may return `nullptr` to
- *   indicate that memory is not available right now. The message is kept and the
- *   allocation is retried on later calls to `progress()`. A message is never dropped
- *   or delivered without its payload.
- * - If no allocation succeeds within `allocation_timeout`, one pending message is
- *   forced: the allocator is called with `AllocationMode::MUST_SUCCEED` and must
- *   return a buffer or throw. An exception thrown by the allocator propagates out of
- *   `progress()` and is a fatal, unrecoverable error: the exchange can't be used
- *   afterwards. Only one message is forced per timeout. The timeout measures time
- *   without any successful allocation, not how long a single message has waited, so
- *   a message can wait longer while other allocations keep succeeding.
- * - The order in which pending allocations are retried is implementation defined.
- *
- * A forced receive buffer may overbook memory. If
- * `ReceiveBufferPolicy::on_forced_receive` is set, it is called on the thread calling
- * `progress()` with the received payload of each message whose receive buffer was forced,
- * before the message is delivered, and returns the payload to deliver, for example the
- * payload moved to a lower memory type (see `MoveForcedReceiveToDisk`). `progress()`
- * blocks while it runs. Without it, the payload is delivered in the forced buffer. An
- * exception thrown by it propagates out of `progress()` and is a fatal, unrecoverable
- * error, like one thrown by the allocator.
- *
- * Only payloads in `sendable_memory_types()` of their destination can be sent.
  */
 class MetadataPayloadExchange {
   public:
@@ -380,7 +316,7 @@ class MetadataPayloadExchange {
 };
 
 /**
- * @brief The receive buffer allocator of a `MetadataPayloadExchange`.
+ * @brief The receive buffer allocator of a `RoutedMetadataPayloadExchange`.
  *
  * See `MetadataPayloadExchange::AllocateBufferFn`. Reserves memory in
  * `ADDRESSABLE_MEMORY_TYPES`, in order of preference, without overbooking. If nothing
@@ -430,8 +366,8 @@ class HeadroomRequestingAllocator {
 };
 
 /**
- * @brief A forced-receive function of a `MetadataPayloadExchange` that moves the payload
- * to disk.
+ * @brief A forced-receive function of a `RoutedMetadataPayloadExchange` that moves the
+ * payload to disk.
  *
  * See `MetadataPayloadExchange::OnForcedReceiveFn`. Moves the
  * payload of a message whose receive buffer was forced to disk, which frees the forced,

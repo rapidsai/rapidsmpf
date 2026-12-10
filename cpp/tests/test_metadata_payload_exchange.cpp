@@ -24,7 +24,8 @@
 #include <rmm/resource_ref.hpp>
 
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
-#include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/routed.hpp>
+#include <rapidsmpf/config.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
@@ -71,7 +72,7 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
         OnForcedReceiveFn on_forced_receive = MoveForcedReceiveToDisk{}
     ) {
         finish_and_wait();
-        comm_interface = std::make_unique<TagMetadataPayloadExchange>(
+        comm_interface = std::make_unique<RoutedMetadataPayloadExchange>(
             exchange_comm,
             op_id,
             peers.value_or(all_remote_ranks(*exchange_comm)),
@@ -352,7 +353,7 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
     std::shared_ptr<BufferResource> br;
     /// @brief The communicator of the exchange under test.
     std::shared_ptr<Communicator> exchange_comm;
-    std::unique_ptr<TagMetadataPayloadExchange> comm_interface;
+    std::unique_ptr<RoutedMetadataPayloadExchange> comm_interface;
 };
 
 TEST_F(MetadataPayloadExchangeTest, InitialState) {
@@ -1462,7 +1463,7 @@ TEST_F(MetadataPayloadExchangeTest, RejectsInvalidPeers) {
             return allocate_receive_buffer(size);
         };
     auto const make = [&](std::vector<Rank> peers) {
-        return TagMetadataPayloadExchange(
+        return RoutedMetadataPayloadExchange(
             GlobalEnvironment->comm_,
             OpID{44},
             std::move(peers),
@@ -1910,13 +1911,62 @@ TEST_F(MetadataPayloadExchangeTest, OnForcedReceiveReturningNullptrThrows) {
 
 TEST_F(MetadataPayloadExchangeTest, RejectsEmptyAllocator) {
     EXPECT_THROW(
-        TagMetadataPayloadExchange(
+        RoutedMetadataPayloadExchange(
             GlobalEnvironment->comm_,
             OpID{44},
             all_remote_ranks(*comm),
             ReceiveBufferPolicy{},
             std::chrono::hours{1},
             br.get()
+        ),
+        std::invalid_argument
+    );
+}
+
+// `from_options()` with the options of the communicator, as the shuffler and the
+// collectives use it, creates a working exchange. No option is read yet.
+TEST_F(MetadataPayloadExchangeTest, FromOptionsCreatesWorkingExchange) {
+    AllocateBufferFn const allocate_fn =
+        [this](BufferResource*, std::size_t size, AllocationMode) {
+            return allocate_receive_buffer(size);
+        };
+    finish_and_wait();
+    comm_interface = RoutedMetadataPayloadExchange::from_options(
+        exchange_comm,
+        OpID{45},
+        all_remote_ranks(*exchange_comm),
+        ReceiveBufferPolicy{.allocate = allocate_fn},
+        std::chrono::hours{1},
+        br.get(),
+        exchange_comm->options()
+    );
+    ASSERT_NE(comm_interface, nullptr);
+    EXPECT_TRUE(comm_interface->is_idle());
+    if (comm->nranks() > 1) {
+        Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+        Rank const prev_rank = (comm->rank() - 1 + comm->nranks()) % comm->nranks();
+        constexpr std::size_t data_size = 1024;
+        comm_interface->send(create_test_message(next_rank, {0x2a}, data_size));
+        auto const received = receive(1);
+        ASSERT_EQ(received.size(), 1);
+        EXPECT_EQ(received[0]->peer_rank(), prev_rank);
+        EXPECT_EQ(received[0]->metadata(), std::vector<std::uint8_t>{0x2a});
+        verify_data_content(received[0]->data(), data_size);
+    }
+    finish_and_wait();
+}
+
+// `from_options()` validates its arguments like the constructor.
+TEST_F(MetadataPayloadExchangeTest, FromOptionsRejectsEmptyAllocator) {
+    EXPECT_THROW(
+        std::ignore = RoutedMetadataPayloadExchange::from_options(
+            GlobalEnvironment->comm_,
+            OpID{44},
+            all_remote_ranks(*comm),
+            ReceiveBufferPolicy{},
+            std::chrono::hours{1},
+            br.get(),
+            config::Options{}
         ),
         std::invalid_argument
     );

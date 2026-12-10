@@ -22,22 +22,21 @@
 namespace rapidsmpf::communicator {
 
 /**
- * @brief Tag-based implementation of MetadataPayloadExchange.
+ * @brief The tag-based transport used by `RoutedMetadataPayloadExchange`.
  *
- * This implementation provides the same communication protocol as
- * TagMetadataPayloadExchange but works with the abstract Message.
+ * Sends metadata and payloads with the tag API of the `Communicator`.
  */
 class TagMetadataPayloadExchange : public MetadataPayloadExchange {
   public:
     /**
      * @brief Constructor for TagMetadataPayloadExchange.
      *
-     * See `MetadataPayloadExchange` for how receive buffers are allocated, how the
+     * See `RoutedMetadataPayloadExchange` for how receive buffers are allocated, how the
      * allocation timeout forces progress, and what happens to forced receives.
      *
      * @param comm The communicator to use for operations.
      * @param op_id The operation ID for tagging messages.
-     * @param peers The ranks to communicate with. See `MetadataPayloadExchange`.
+     * @param peers The ranks to communicate with. See `RoutedMetadataPayloadExchange`.
      * @param receive_buffer_policy How receive buffers for incoming data are allocated
      * and how forced receives are handled.
      * @param allocation_timeout Progress timeout for receive buffer allocations.
