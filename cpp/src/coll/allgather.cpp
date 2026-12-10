@@ -28,6 +28,7 @@
 namespace rapidsmpf::coll {
 
 void AllGather::insert(std::uint64_t sequence_number, PackedData&& packed_data) {
+    progress_error_.rethrow_if_failed(mutex_);
     // With more than one rank, the data is sent, so it must be in a sendable memory type.
     if (comm_->nranks() > 1) {
         packed_data.data = br_->ensure_memory_type(
@@ -65,6 +66,7 @@ void AllGather::insert(std::unique_ptr<detail::Chunk> chunk) {
 }
 
 void AllGather::insert_finished() {
+    progress_error_.rethrow_if_failed(mutex_);
     inserted_.insert(
         detail::Chunk::from_empty(
             nlocal_insertions_.load(std::memory_order_acquire),
@@ -106,7 +108,7 @@ std::vector<PackedData> AllGather::wait_and_extract(
 
 void AllGather::wait(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mutex_);
-    auto const ready = [&]() { return can_extract_ || error_ != nullptr; };
+    auto const ready = [&]() { return can_extract_ || progress_error_.has_error(lock); };
     if (timeout < std::chrono::milliseconds{0}) {
         cv_.wait(lock, ready);
     } else {
@@ -114,9 +116,7 @@ void AllGather::wait(std::chrono::milliseconds timeout) {
             cv_.wait_for(lock, timeout, ready), "wait timeout reached", std::runtime_error
         );
     }
-    if (error_) {
-        std::rethrow_exception(error_);
-    }
+    progress_error_.rethrow_if_error(lock);
 }
 
 std::size_t AllGather::spill(
@@ -152,7 +152,8 @@ AllGather::~AllGather() noexcept {
         // `insert_finished()`.
         std::lock_guard lock(mutex_);
         RAPIDSMPF_EXPECTS_FATAL(
-            locally_finished_.load(std::memory_order_acquire) || error_ != nullptr,
+            locally_finished_.load(std::memory_order_acquire)
+                || progress_error_.has_error(lock),
             "Destroying allgather without `insert_finished()`"
         );
     }
@@ -204,12 +205,11 @@ AllGather::AllGather(
         function_id_ = comm_->progress_thread()->add_function(
             [this]() { return event_loop(); },
             [this](std::exception_ptr error) {
-                rapidsmpf::detail::report_progress_error(
+                progress_error_.report(
                     std::move(error),
                     mutex_,
                     cv_,
                     [this] { return can_extract_; },
-                    error_,
                     finished_callback_,
                     *comm_->logger(),
                     "allgather"

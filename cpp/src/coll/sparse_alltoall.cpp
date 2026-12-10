@@ -100,12 +100,11 @@ SparseAlltoall::SparseAlltoall(
         function_id_ = comm_->progress_thread()->add_function(
             [this]() { return event_loop(); },
             [this](std::exception_ptr error) {
-                rapidsmpf::detail::report_progress_error(
+                progress_error_.report(
                     std::move(error),
                     mutex_,
                     cv_,
                     [this] { return can_extract_; },
-                    error_,
                     finished_callback_,
                     *comm_->logger(),
                     "sparse alltoall"
@@ -124,7 +123,8 @@ SparseAlltoall::~SparseAlltoall() noexcept {
         // `insert_finished()`.
         std::lock_guard lock(mutex_);
         RAPIDSMPF_EXPECTS_FATAL(
-            locally_finished_.load(std::memory_order_acquire) || error_ != nullptr,
+            locally_finished_.load(std::memory_order_acquire)
+                || progress_error_.has_error(lock),
             "Destroying SparseAlltoall without `insert_finished()`"
         );
     }
@@ -137,6 +137,7 @@ std::shared_ptr<Communicator> const& SparseAlltoall::comm() const noexcept {
 }
 
 void SparseAlltoall::insert(Rank dst, PackedData&& packed_data) {
+    progress_error_.rethrow_if_failed(mutex_);
     RAPIDSMPF_EXPECTS(
         !locally_finished_.load(std::memory_order_acquire),
         "SparseAlltoall::insert cannot be called after insert_finished()"
@@ -162,6 +163,7 @@ void SparseAlltoall::insert(Rank dst, PackedData&& packed_data) {
 }
 
 void SparseAlltoall::insert_finished() {
+    progress_error_.rethrow_if_failed(mutex_);
     RAPIDSMPF_EXPECTS(
         !locally_finished_.exchange(true, std::memory_order_acq_rel),
         "SparseAlltoall::insert_finished can only be called once"
@@ -170,7 +172,7 @@ void SparseAlltoall::insert_finished() {
 
 void SparseAlltoall::wait(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mutex_);
-    auto const ready = [&]() { return can_extract_ || error_ != nullptr; };
+    auto const ready = [&]() { return can_extract_ || progress_error_.has_error(lock); };
     if (timeout < std::chrono::milliseconds{0}) {
         cv_.wait(lock, ready);
     } else {
@@ -180,9 +182,7 @@ void SparseAlltoall::wait(std::chrono::milliseconds timeout) {
             std::runtime_error
         );
     }
-    if (error_) {
-        std::rethrow_exception(error_);
-    }
+    progress_error_.rethrow_if_error(lock);
 }
 
 std::vector<PackedData> SparseAlltoall::extract(Rank src) {
@@ -192,9 +192,7 @@ std::vector<PackedData> SparseAlltoall::extract(Rank src) {
     );
     {
         std::lock_guard lock{mutex_};
-        if (error_) {
-            std::rethrow_exception(error_);
-        }
+        progress_error_.rethrow_if_error(lock);
         RAPIDSMPF_EXPECTS(can_extract_, "Extracting before all chunks are ready");
     }
     auto chunks = it->second.extract();

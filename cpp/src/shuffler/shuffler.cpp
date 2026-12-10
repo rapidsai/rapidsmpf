@@ -287,12 +287,11 @@ Shuffler::Shuffler(
         progress_thread_function_id_ = comm_->progress_thread()->add_function(
             [progress = std::make_shared<Progress>(*this)]() { return (*progress)(); },
             [this](std::exception_ptr error) {
-                rapidsmpf::detail::report_progress_error(
+                progress_error_.report(
                     std::move(error),
                     mutex_,
                     cv_,
                     [this] { return can_extract_; },
-                    error_,
                     finished_callback_,
                     *comm_->logger(),
                     "shuffle"
@@ -319,7 +318,8 @@ void Shuffler::shutdown() {
         // `insert_finished()`.
         std::lock_guard lock(mutex_);
         RAPIDSMPF_EXPECTS_FATAL(
-            locally_finished_.load(std::memory_order_acquire) || error_ != nullptr,
+            locally_finished_.load(std::memory_order_acquire)
+                || progress_error_.has_error(lock),
             "Destroying shuffler without `insert_finished()`"
         );
     }
@@ -375,6 +375,7 @@ void Shuffler::insert(detail::Chunk&& chunk) {
 
 void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
+    progress_error_.rethrow_if_failed(mutex_);
     RAPIDSMPF_EXPECTS(
         !locally_finished_.load(std::memory_order_acquire),
         "Can't insert after locally indicating finished"
@@ -478,6 +479,7 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
 }
 
 void Shuffler::insert_finished() {
+    progress_error_.rethrow_if_failed(mutex_);
     // All insert() calls happen-before this point (API contract), so the
     // relaxed atomic_ref increments are visible and we can read directly.
     auto const& counts = outbound_chunk_counter_;
@@ -507,9 +509,7 @@ std::vector<PackedData> Shuffler::extract(PartID pid) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
     {
         std::lock_guard lock(mutex_);
-        if (error_) {
-            std::rethrow_exception(error_);
-        }
+        progress_error_.rethrow_if_error(lock);
     }
 
     // Quick return if the partition is empty.
@@ -534,9 +534,8 @@ std::vector<PackedData> Shuffler::extract(PartID pid) {
 bool Shuffler::finished() const {
     {
         std::lock_guard lock(mutex_);
-        if (error_) {
-            std::rethrow_exception(error_);
-        }
+        // Not `rethrow_if_failed()`, which lags behind `wait()`.
+        progress_error_.rethrow_if_error(lock);
     }
     return finish_counter_.all_finished() && received_.empty();
 }
@@ -544,7 +543,7 @@ bool Shuffler::finished() const {
 void Shuffler::wait(std::optional<std::chrono::milliseconds> timeout) {
     RAPIDSMPF_NVTX_FUNC_RANGE();
     std::unique_lock lock(mutex_);
-    auto const ready = [&] { return can_extract_ || error_ != nullptr; };
+    auto const ready = [&] { return can_extract_ || progress_error_.has_error(lock); };
     if (timeout.has_value()) {
         RAPIDSMPF_EXPECTS(
             cv_.wait_for(lock, *timeout, ready),
@@ -554,9 +553,7 @@ void Shuffler::wait(std::optional<std::chrono::milliseconds> timeout) {
     } else {
         cv_.wait(lock, ready);
     }
-    if (error_) {
-        std::rethrow_exception(error_);
-    }
+    progress_error_.rethrow_if_error(lock);
 }
 
 std::size_t Shuffler::spill(

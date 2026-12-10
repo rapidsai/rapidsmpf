@@ -204,6 +204,9 @@ cdef class ShufflerAsync(Collective):
                 move(cpp_OwningWrapper(<void*><PyObject*>future, py_deleter))
             )
 
+    cdef bint _cpp_is_complete(self) noexcept:
+        return deref(self._handle).is_complete()
+
     cdef void _cpp_release(self) noexcept:
         with nogil:
             self._handle.reset()

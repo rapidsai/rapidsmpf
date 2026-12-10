@@ -18,6 +18,7 @@
 #include <rapidsmpf/coll/utils.hpp>
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
+#include <rapidsmpf/detail/progress_error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
 #include <rapidsmpf/memory/spill_manager.hpp>
@@ -132,6 +133,9 @@ class SparseAlltoall {
      *
      * @throws rapidsmpf::reservation_error If the data must be moved, no memory is
      * available, and overbooking is not allowed.
+     * @throws Rethrows the exception raised on the progress thread on behalf of this
+     * collective, if any, since data inserted into a failed collective is never sent.
+     * Once that happened, every subsequent call rethrows it.
      */
     void insert(Rank dst, PackedData&& packed_data);
 
@@ -143,6 +147,10 @@ class SparseAlltoall {
      * @note If multiple threads are `insert()`ing, you must establish a happens-before
      * relationship between the completion of all `insert()`s and the final call to
      * `insert_finished()`.
+     *
+     * @throws Rethrows the exception raised on the progress thread on behalf of this
+     * collective, if any, since data inserted into a failed collective is never sent.
+     * Once that happened, every subsequent call rethrows it.
      */
     void insert_finished();
 
@@ -214,7 +222,8 @@ class SparseAlltoall {
     std::condition_variable cv_;
     std::atomic<bool> locally_finished_{false};
     bool can_extract_{false};
-    std::exception_ptr error_{};  ///< Progress error, guarded by `mutex_`.
+    /// @brief Progress error, guarded by `mutex_`.
+    rapidsmpf::detail::ProgressError progress_error_{};
 
     detail::PostBox outgoing_{};
     /// @brief Received chunks per source rank, spillable.

@@ -1773,6 +1773,21 @@ TEST(Shuffler, destroy_without_insert_finished_after_progress_error) {
         );
         // Polling for completion fails too, instead of spinning forever.
         EXPECT_THAT([&] { std::ignore = shuffler.finished(); }, ThrowsInjectedFailure());
+        // A failed shuffler rejects data, which it would never send.
+        finish_progress_iteration(*comm->progress_thread());
+        for (int i = 0; i < 2; ++i) {
+            EXPECT_THAT(
+                [&] {
+                    shuffler.insert(
+                        std::unordered_map<
+                            rapidsmpf::shuffler::PartID,
+                            rapidsmpf::PackedData>{}
+                    );
+                },
+                ThrowsInjectedFailure()
+            );
+            EXPECT_THAT([&] { shuffler.insert_finished(); }, ThrowsInjectedFailure());
+        }
     }
     // Destroying the failed shuffler without `insert_finished()` is not fatal. No
     // communication was posted, so the communicator is not aborted, but the `op_id`

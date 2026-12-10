@@ -94,6 +94,16 @@ class SparseAlltoall {
      */
     [[nodiscard]] coro::task<void> wait();
 
+    /**
+     * @brief Check whether the collective completed or failed on this rank.
+     *
+     * The collective may then be destroyed, and `wait()` returns, or rethrows its error,
+     * right away.
+     *
+     * @return True if the collective completed or failed on this rank.
+     */
+    [[nodiscard]] bool is_complete() const noexcept;
+
     /// @copydoc rapidsmpf::coll::SparseAlltoall::extract
     [[nodiscard]] std::vector<PackedData> extract(Rank src);
 

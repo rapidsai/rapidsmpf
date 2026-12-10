@@ -36,6 +36,7 @@ cdef extern from "<rapidsmpf/streaming/coll/allgather.hpp>" nogil:
         ) except +ex_handler
         void insert(uint64_t, cpp_PackedData) except +ex_handler
         void insert_finished() except +ex_handler
+        bint is_complete() noexcept
         const shared_ptr[cpp_Communicator]& comm() except +ex_handler
 
 

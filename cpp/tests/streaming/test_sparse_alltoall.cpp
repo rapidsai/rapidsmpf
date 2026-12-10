@@ -192,11 +192,14 @@ TEST_P(StreamingSparseAlltoall, concurrent_wait) {
 
     // The finisher may run before the waiters suspend, in which case they find the
     // event already set. Both orders are valid.
+    // Not complete before this rank called `insert_finished()`.
+    EXPECT_FALSE(exchange.is_complete());
     std::vector<coro::task<void>> pipeline{};
     pipeline.push_back(ctx->executor()->schedule(waiter()));
     pipeline.push_back(ctx->executor()->schedule(waiter()));
     pipeline.push_back(ctx->executor()->schedule(finisher()));
     streaming::run_actor_network(std::move(pipeline));
+    EXPECT_TRUE(exchange.is_complete());
     EXPECT_EQ(num_waited.load(), 3);
 
     // Awaiting a completed collective returns immediately.
@@ -260,10 +263,12 @@ TEST_P(StreamingSparseAlltoall, progress_error_is_rethrown) {
     );
     auto [srcs, dsts] = ring_peers(comm);
     streaming::SparseAlltoall op(ctx, comm, OpID{0}, srcs, dsts);
-    op.insert_finished();
     // Awaiting completion does not hang: the failure wakes up the awaiters, which
-    // rethrow it, every time.
+    // rethrow it, every time. Without `insert_finished()`, which rejects the call once
+    // the operation failed.
     for (int i = 0; i < 2; ++i) {
         EXPECT_THAT([&] { coro::sync_wait(op.wait()); }, ThrowsInjectedFailure());
     }
+    // A failed collective is complete, so that it may be destroyed.
+    EXPECT_TRUE(op.is_complete());
 }

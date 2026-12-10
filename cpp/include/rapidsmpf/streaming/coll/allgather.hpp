@@ -78,6 +78,9 @@ class AllGather {
      *
      * @param sequence_number The sequence number for this chunk.
      * @param chunk The chunk to insert.
+     *
+     * @throws Rethrows the exception raised on the progress thread on behalf of this
+     * allgather, if any, see `rapidsmpf::coll::AllGather::insert()`.
      */
     void insert(std::uint64_t sequence_number, PackedData&& chunk);
 
@@ -98,6 +101,16 @@ class AllGather {
      * allgather, if it failed.
      */
     [[nodiscard]] coro::task<void> wait();
+
+    /**
+     * @brief Check whether the allgather completed or failed on this rank.
+     *
+     * The allgather may then be destroyed, and `wait()` returns, or rethrows its error,
+     * right away.
+     *
+     * @return True if the allgather completed or failed on this rank.
+     */
+    [[nodiscard]] bool is_complete() const noexcept;
 
     /**
      * @brief Extract all gathered data.
