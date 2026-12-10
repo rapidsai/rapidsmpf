@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <rapidsmpf/communicator/logger.hpp>
+#include <rapidsmpf/config.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/progress_thread.hpp>
@@ -596,13 +597,12 @@ class Communicator {
      *
      * Components that create communication operations on this communicator, such as
      * the shuffler and the collectives, read their communication settings from these
-     * options (see `make_metadata_payload_exchange()`).
+     * options (see `RoutedMetadataPayloadExchange::from_options()`).
      *
      * `UCXX` returns the options it was created with. `MPI` and `Single` do not keep
      * their creation options and use the default implementation, which returns new empty
-     * options on every call: every setting has its default value (so options that select
-     * a component, such as the metadata payload exchange, do not apply to them), and
-     * nothing set through the returned handle is kept.
+     * options on every call: every setting has its default value, and nothing set
+     * through the returned handle is kept.
      *
      * @return The options. `config::Options` is a shared handle: copies share their
      * values.

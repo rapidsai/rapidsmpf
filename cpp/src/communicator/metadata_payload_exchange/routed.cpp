@@ -26,6 +26,27 @@ RoutedMetadataPayloadExchange::RoutedMetadataPayloadExchange(
           br
       )} {}
 
+std::unique_ptr<RoutedMetadataPayloadExchange>
+RoutedMetadataPayloadExchange::from_options(
+    std::shared_ptr<Communicator> comm,
+    OpID op_id,
+    std::vector<Rank> peers,
+    ReceiveBufferPolicy receive_buffer_policy,
+    Duration allocation_timeout,
+    BufferResource* br,
+    [[maybe_unused]] config::Options options
+) {
+    // No option is read yet; route settings will be read from `options` here.
+    return std::make_unique<RoutedMetadataPayloadExchange>(
+        std::move(comm),
+        op_id,
+        std::move(peers),
+        std::move(receive_buffer_policy),
+        allocation_timeout,
+        br
+    );
+}
+
 std::span<MemoryType const> RoutedMetadataPayloadExchange::sendable_memory_types(
     Rank dst
 ) const {

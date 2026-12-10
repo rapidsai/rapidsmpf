@@ -74,7 +74,7 @@ SparseAlltoall::SparseAlltoall(
     // The peers are the union of the sources and the destinations.
     std::set<Rank> peers{srcs_.begin(), srcs_.end()};
     peers.insert(dsts_.begin(), dsts_.end());
-    exchange_ = std::make_unique<communicator::RoutedMetadataPayloadExchange>(
+    exchange_ = communicator::RoutedMetadataPayloadExchange::from_options(
         comm_,
         op_id,
         std::vector<Rank>(peers.begin(), peers.end()),
@@ -84,7 +84,8 @@ SparseAlltoall::SparseAlltoall(
                 communicator::MoveForcedReceiveToDisk{reservation_context}
         },
         br_->memory_reserve_timeout(),
-        br_
+        br_,
+        comm_->options()
     );
     // SparseAlltoall isn't movable, so the spill function can capture `this`.
     spill_function_id_ = br_->spill_manager().add_spill_function(
