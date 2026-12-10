@@ -366,8 +366,8 @@ class HeadroomRequestingAllocator {
 };
 
 /**
- * @brief A forced-receive function of a `MetadataPayloadExchange` that moves the payload
- * to disk.
+ * @brief A forced-receive function of a `RoutedMetadataPayloadExchange` that moves the
+ * payload to disk.
  *
  * See `MetadataPayloadExchange::OnForcedReceiveFn`. Moves the
  * payload of a message whose receive buffer was forced to disk, which frees the forced,
