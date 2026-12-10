@@ -28,14 +28,6 @@
 namespace rapidsmpf::coll {
 
 void AllGather::insert(std::uint64_t sequence_number, PackedData&& packed_data) {
-    // With more than one rank, the data is sent, so it must be in a sendable memory type.
-    if (comm_->nranks() > 1) {
-        packed_data.data = br_->ensure_memory_type(
-            std::move(packed_data.data),
-            exchange_->sendable_memory_types(next_rank()),
-            reservation_context_
-        );
-    }
     nlocal_insertions_.fetch_add(1, std::memory_order_relaxed);
     return insert(
         detail::Chunk::from_packed_data(
@@ -122,7 +114,7 @@ void AllGather::wait(std::chrono::milliseconds timeout) {
 std::size_t AllGather::spill(std::size_t amount, MemoryType mem_type) {
     // Spill from ready post box then inserted postbox.
     // NB: the inserted postbox holds chunks waiting to be sent, so it must only
-    // spill to sendable (addressable) memory types.
+    // spill to sendable memory types.
     std::size_t spilled = for_extraction_.spill(
         br_, amount, mem_type, preference_lt(mem_type, MEMORY_TYPES), reservation_context_
     );

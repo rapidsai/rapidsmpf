@@ -190,7 +190,7 @@ add_library(
   src/communicator/communicator.cpp
   src/communicator/metadata_payload_exchange/core.cpp
   src/communicator/metadata_payload_exchange/routed.cpp
-  src/communicator/metadata_payload_exchange/tag.cpp
+  src/communicator/metadata_payload_exchange/tag_transport.cpp
   src/communicator/single.cpp
   src/config.cpp
   src/cuda_event.cpp

@@ -1421,32 +1421,233 @@ TEST_F(MetadataPayloadExchangeTest, KeepsForcedReceiveInMemoryWithoutDiskSpace) 
 TEST_F(MetadataPayloadExchangeTest, SendableMemoryTypes) {
     for (Rank rank = 0; rank < comm->nranks(); ++rank) {
         EXPECT_TRUE(
-            std::ranges::equal(
-                comm_interface->sendable_memory_types(rank), ADDRESSABLE_MEMORY_TYPES
-            )
+            std::ranges::equal(comm_interface->sendable_memory_types(rank), MEMORY_TYPES)
         );
     }
 }
 
-TEST_F(MetadataPayloadExchangeTest, RejectsDiskBackedSend) {
+// A disk-backed payload is staged into a memory type the transport takes before it is
+// sent. A retained message keeps its disk-backed payload.
+TEST_F(MetadataPayloadExchangeTest, StagesDiskBackedSend) {
     if (comm->nranks() < 2) {
         GTEST_SKIP() << "Test requires at least 2 ranks";
     }
-    Rank next_rank = (comm->rank() + 1) % comm->nranks();
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr std::size_t data_size = 512;
+    using AfterSend = MetadataPayloadExchange::AfterSend;
 
     TempDir temp_dir;
-    auto disk_br = make_disk_br(temp_dir);
-    auto data =
-        disk_br->make_buffer(stream, disk_br->reserve_or_fail(64, MemoryType::DISK));
-    EXPECT_THROW(
-        comm_interface->send(
-            std::make_unique<MetadataPayloadExchange::Message>(
-                next_rank, std::vector<std::uint8_t>{0x01}, std::move(data)
-            )
-        ),
-        std::invalid_argument
+    auto statistics = Statistics::create();
+    auto disk_br =
+        make_disk_br(temp_dir, std::numeric_limits<std::int64_t>::max(), statistics);
+    reset_exchange(
+        [this](BufferResource*, std::size_t size, AllocationMode) {
+            return allocate_receive_buffer(size);
+        },
+        std::chrono::hours{1},
+        OpID{42},
+        disk_br.get()
     );
-    EXPECT_TRUE(comm_interface->is_idle());
+    GlobalEnvironment->barrier();
+
+    auto const make_message = [&](std::uint8_t i, AfterSend after_send) {
+        auto msg = create_test_message(next_rank, {i}, data_size);
+        auto res = disk_br->reserve_or_fail(data_size, MemoryType::DISK);
+        auto on_disk = disk_br->move(msg->release_data(), res);
+        return std::make_unique<MetadataPayloadExchange::Message>(
+            next_rank, msg->release_metadata(), std::move(on_disk), after_send
+        );
+    };
+    std::vector<std::unique_ptr<MetadataPayloadExchange::Message>> messages;
+    messages.push_back(make_message(0, AfterSend::DISCARD));
+    messages.push_back(make_message(1, AfterSend::RETAIN));
+    comm_interface->send(std::move(messages));
+
+    auto received = receive(2);
+    ASSERT_EQ(received.size(), 2);
+    for (std::uint8_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(received[i]->metadata(), std::vector{i});
+        EXPECT_EQ(received[i]->data()->mem_type(), MemoryType::DEVICE);
+        verify_data_content(received[i]->data(), data_size);
+    }
+
+    auto sent = release_sent(1);
+    ASSERT_EQ(sent.size(), 1);
+    EXPECT_EQ(sent[0]->metadata(), std::vector<std::uint8_t>{1});
+    auto retained = sent[0]->release_data();
+    ASSERT_NE(retained, nullptr);
+    EXPECT_EQ(retained->mem_type(), MemoryType::DISK);
+    auto host_res = disk_br->reserve_or_fail(data_size, MemoryType::HOST);
+    auto in_memory = disk_br->move(std::move(retained), host_res);
+    in_memory->stream().sync();
+    verify_data_content(in_memory.get(), data_size);
+
+    auto const stat = statistics->get_stat("metadata-payload-exchange-staged-sends");
+    EXPECT_EQ(stat.count(), 2);
+    EXPECT_EQ(stat.value(), 2 * data_size);
+    finish_and_wait();
+}
+
+// A receive buffer the transport can't write into, such as a disk-backed one, is
+// filled through a staging buffer.
+TEST_F(MetadataPayloadExchangeTest, StagesReceiveIntoDisk) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr std::size_t data_size = 512;
+
+    TempDir temp_dir;
+    auto statistics = Statistics::create();
+    auto disk_br =
+        make_disk_br(temp_dir, std::numeric_limits<std::int64_t>::max(), statistics);
+    reset_exchange(
+        [&](BufferResource*, std::size_t size, AllocationMode) {
+            return disk_br->make_buffer(
+                stream, disk_br->reserve_or_fail(size, MemoryType::DISK)
+            );
+        },
+        std::chrono::hours{1},
+        OpID{42},
+        disk_br.get()
+    );
+    GlobalEnvironment->barrier();
+
+    comm_interface->send(create_test_message(next_rank, {0x01}, data_size));
+
+    auto received = receive(1);
+    ASSERT_EQ(received.size(), 1);
+    EXPECT_EQ(received[0]->metadata(), std::vector<std::uint8_t>{0x01});
+    auto on_disk = received[0]->release_data();
+    ASSERT_NE(on_disk, nullptr);
+    EXPECT_EQ(on_disk->mem_type(), MemoryType::DISK);
+    auto host_res = disk_br->reserve_or_fail(data_size, MemoryType::HOST);
+    auto in_memory = disk_br->move(std::move(on_disk), host_res);
+    in_memory->stream().sync();
+    verify_data_content(in_memory.get(), data_size);
+
+    auto const stat = statistics->get_stat("metadata-payload-exchange-staged-receives");
+    EXPECT_EQ(stat.count(), 1);
+    EXPECT_EQ(stat.value(), data_size);
+    finish_and_wait();
+}
+
+// A forced receive buffer that the transport can't write into is filled through a
+// staging buffer, and the forced payload is delivered in the allocated memory type.
+TEST_F(MetadataPayloadExchangeTest, StagesForcedReceive) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr std::size_t data_size = 512;
+
+    TempDir temp_dir;
+    auto statistics = Statistics::create();
+    auto disk_br =
+        make_disk_br(temp_dir, std::numeric_limits<std::int64_t>::max(), statistics);
+    reset_exchange(
+        [&](BufferResource*,
+            std::size_t size,
+            AllocationMode mode) -> std::unique_ptr<Buffer> {
+            if (mode == AllocationMode::MAY_FAIL) {
+                return nullptr;
+            }
+            return disk_br->make_buffer(
+                stream, disk_br->reserve_or_fail(size, MemoryType::DISK)
+            );
+        },
+        std::chrono::milliseconds{10},
+        OpID{42},
+        disk_br.get(),
+        std::nullopt,
+        OnForcedReceiveFn{}
+    );
+    GlobalEnvironment->barrier();
+
+    comm_interface->send(create_test_message(next_rank, {0x01}, data_size));
+
+    auto received = receive(1);
+    ASSERT_EQ(received.size(), 1);
+    auto on_disk = received[0]->release_data();
+    ASSERT_NE(on_disk, nullptr);
+    EXPECT_EQ(on_disk->mem_type(), MemoryType::DISK);
+    auto host_res = disk_br->reserve_or_fail(data_size, MemoryType::HOST);
+    auto in_memory = disk_br->move(std::move(on_disk), host_res);
+    in_memory->stream().sync();
+    verify_data_content(in_memory.get(), data_size);
+
+    EXPECT_EQ(
+        statistics->get_stat("metadata-payload-exchange-forced-allocations").count(), 1
+    );
+    EXPECT_EQ(
+        statistics->get_stat("metadata-payload-exchange-staged-receives").count(), 1
+    );
+    finish_and_wait();
+}
+
+// With `AllocationMode::MAY_FAIL`, a receive staging buffer that doesn't fit fails the
+// allocation. It is retried, and once the allocation timeout passes, the forced
+// allocation overbooks the staging buffer.
+TEST_F(MetadataPayloadExchangeTest, DefersReceiveWhenStagingDoesNotFit) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    constexpr std::size_t data_size = 512;
+
+    // No device or host memory fits, but disk does.
+    TempDir temp_dir;
+    auto statistics = Statistics::create();
+    auto full_br = BufferResource::create(
+        *mr,
+        PinnedMemoryDisabled,
+        {{MemoryType::DEVICE, 0},
+         {MemoryType::HOST, 0},
+         {MemoryType::DISK, std::numeric_limits<std::int64_t>::max()}},
+        std::nullopt,
+        std::make_shared<StreamPool>(1),
+        statistics,
+        temp_dir.path()
+    );
+    std::size_t may_fail_calls = 0;
+    reset_exchange(
+        [&](BufferResource*, std::size_t size, AllocationMode mode) {
+            if (mode == AllocationMode::MAY_FAIL) {
+                ++may_fail_calls;
+            }
+            return full_br->make_buffer(
+                stream, full_br->reserve_or_fail(size, MemoryType::DISK)
+            );
+        },
+        std::chrono::milliseconds{10},
+        OpID{42},
+        full_br.get(),
+        std::nullopt,
+        OnForcedReceiveFn{}
+    );
+    GlobalEnvironment->barrier();
+
+    comm_interface->send(create_test_message(next_rank, {0x01}, data_size));
+
+    auto received = receive(1);
+    ASSERT_EQ(received.size(), 1);
+    EXPECT_GE(may_fail_calls, 1);
+    auto on_disk = received[0]->release_data();
+    ASSERT_NE(on_disk, nullptr);
+    EXPECT_EQ(on_disk->mem_type(), MemoryType::DISK);
+    auto host_res =
+        full_br->reserve(MemoryType::HOST, data_size, AllowOverbooking::YES).first;
+    auto in_memory = full_br->move(std::move(on_disk), host_res);
+    in_memory->stream().sync();
+    verify_data_content(in_memory.get(), data_size);
+
+    EXPECT_EQ(
+        statistics->get_stat("metadata-payload-exchange-forced-allocations").count(), 1
+    );
+    EXPECT_EQ(
+        statistics->get_stat("metadata-payload-exchange-staged-receives").count(), 1
+    );
+    finish_and_wait();
 }
 
 TEST_F(MetadataPayloadExchangeTest, AllRemoteRanks) {

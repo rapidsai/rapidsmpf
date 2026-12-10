@@ -774,9 +774,9 @@ TEST_F(BaseAllGatherTest, forces_receive_allocations_without_memory) {
     }
 }
 
-// Spilling from HOST moves data at rest (waiting for extraction) to disk, but never the
-// chunks still waiting to be sent, since sendable memory types exclude disk.
-TEST_F(BaseAllGatherTest, spill_from_host_skips_pending_sends) {
+// Spilling from HOST moves data at rest (waiting for extraction) to disk, and also the
+// chunks still waiting to be sent, since disk is a sendable memory type.
+TEST_F(BaseAllGatherTest, spill_from_host_includes_pending_sends) {
     using rapidsmpf::MemoryType;
     constexpr std::size_t n_elements = 16;
     constexpr std::size_t data_size = n_elements * sizeof(int);
@@ -799,26 +799,25 @@ TEST_F(BaseAllGatherTest, spill_from_host_skips_pending_sends) {
     }
     ASSERT_EQ(spilled, data_size);
 
-    // Chunk 1 is stuck waiting to be sent while the progress thread is paused. Since
-    // there is no sendable memory type below HOST, spilling must leave it in place.
+    // Chunk 1 is stuck waiting to be sent while the progress thread is paused. It spills
+    // to disk, and is sent from disk later.
     comm->progress_thread()->pause();
     allgather.insert(
         1, generate_packed_data(n_elements, 1, stream, *disk_br, MemoryType::HOST)
     );
-    EXPECT_EQ(spill_manager.spill(data_size, MemoryType::HOST), 0UL);
+    EXPECT_EQ(spill_manager.spill(data_size, MemoryType::HOST), data_size);
     comm->progress_thread()->resume();
 
     allgather.insert_finished();
     auto results =
         allgather.wait_and_extract(AllGather::Ordered::YES, std::chrono::seconds{30});
     ASSERT_EQ(results.size(), 2 * comm->nranks());
-    // Exactly one chunk, the one at rest, was moved to disk.
+    // Both local chunks, the one at rest and the pending send, were moved to disk.
     auto const n_disk = std::count_if(results.begin(), results.end(), [](auto const& r) {
         return r.data->mem_type() == MemoryType::DISK;
     });
-    EXPECT_EQ(n_disk, 1);
-    // The pending send survived the spill in host memory.
-    EXPECT_EQ(results[comm->rank() * 2 + 1].data->mem_type(), MemoryType::HOST);
+    EXPECT_EQ(n_disk, 2);
+    EXPECT_EQ(results[comm->rank() * 2 + 1].data->mem_type(), MemoryType::DISK);
 }
 
 // Chunks at rest in host memory spill to disk, and a full target gives a partial spill.
