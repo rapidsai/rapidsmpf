@@ -3,11 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <chrono>
 #include <cstdint>
 #include <vector>
 
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
 #include <rapidsmpf/error.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
 namespace rapidsmpf::communicator {
@@ -54,7 +56,8 @@ std::unique_ptr<Buffer> HeadroomRequestingAllocator::operator()(
             if (requester_.request(
                     br->spill_manager(),
                     safe_cast<std::int64_t>(size),
-                    ADDRESSABLE_MEMORY_TYPES
+                    ADDRESSABLE_MEMORY_TYPES,
+                    reservation_context_
                 ))
             {
                 br->statistics()->add_stat("receive-headroom-requests", 1);
@@ -93,7 +96,18 @@ std::unique_ptr<Buffer> MoveForcedReceiveToDisk::operator()(
     }
     // `move()` only consumes `buffer` on success, so it is left intact if the move
     // throws.
+    auto const source = buffer->mem_type();
+    auto const start = std::chrono::steady_clock::now();
     auto ret = br->move(std::move(buffer), *reservation);
+    if (source != MemoryType::DISK) {
+        SpillRecorder{*br, {.reason = SpillReason::FORCED_RECEIVE}}.record({
+            .owner = reservation_context_,
+            .source_type = source,
+            .destination_type = MemoryType::DISK,
+            .bytes = size,
+            .start = start,
+        });
+    }
     br->statistics()->add_bytes_stat("metadata-payload-exchange-moved-to-disk", size);
     return ret;
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import os
 import pathlib
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -13,16 +14,19 @@ import rmm
 import rmm.mr
 from rmm.pylibrmm.stream import Stream
 
-from rapidsmpf.config import Options
+from rapidsmpf.config import Options, get_environment_variables
 from rapidsmpf.error import ReservationError
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.buffer_resource import (
     BufferResource,
+    MemoryEventBatch,
     OwningDeviceMemoryResource,
     ReservationEvent,
-    ReservationEventBatch,
+    SpillEvent,
+    SpillReason,
     allow_overbooking_by_default_from_options,
     max_reservation_events_from_options,
+    max_spill_events_from_options,
     memory_reserve_timeout_from_options,
     spill_dir_from_options,
 )
@@ -31,8 +35,13 @@ from rapidsmpf.memory.reservation_events import (
     ReservationContext,
     ReservationContextCreator,
 )
+from rapidsmpf.memory.spill import spill_partitions
 from rapidsmpf.statistics import Statistics
+from rapidsmpf.testing import generate_packed_data
 from rapidsmpf.utils.memory import _MAX_RESERVATION_BYTES
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def KiB(x: int) -> int:
@@ -97,22 +106,24 @@ def test_memory_reservation(mem_type: MemoryType) -> None:
         br.release(res1, KiB(10))
 
 
-def assert_empty_batch(batch: ReservationEventBatch) -> None:
-    assert isinstance(batch, ReservationEventBatch)
-    assert batch.events == []
-    assert batch.dropped_event_count == 0
+def assert_empty_batch(batch: MemoryEventBatch) -> None:
+    assert isinstance(batch, MemoryEventBatch)
+    assert batch.reservation_events == []
+    assert batch.dropped_reservation_event_count == 0
+    assert batch.spill_events == []
+    assert batch.dropped_spill_event_count == 0
 
 
-def test_reservation_event_recording_lifecycle() -> None:
+def test_memory_event_recording_lifecycle() -> None:
     br = BufferResource(rmm.mr.CudaMemoryResource())
     context = ReservationContextCreator().create()
     br.set_memory_limit(MemoryType.DEVICE, 10)
-    assert_empty_batch(br.drain_reservation_events())
-    assert_empty_batch(br.stop_reservation_event_recording())
+    assert_empty_batch(br.drain_memory_events())
+    assert_empty_batch(br.stop_memory_event_recording())
 
-    br.start_reservation_event_recording()
+    br.start_memory_event_recording()
     with pytest.raises(RuntimeError, match="already active"):
-        br.start_reservation_event_recording()
+        br.start_memory_event_recording()
     reservation, _ = br.reserve(
         MemoryType.DEVICE,
         4,
@@ -120,10 +131,10 @@ def test_reservation_event_recording_lifecycle() -> None:
         reservation_context=context,
     )
     assert reservation.reservation_context == context
-    first = br.drain_reservation_events()
-    assert first.dropped_event_count == 0
-    assert len(first.events) == 1
-    (event,) = first.events
+    first = br.drain_memory_events()
+    assert first.dropped_reservation_event_count == 0
+    assert len(first.reservation_events) == 1
+    (event,) = first.reservation_events
     assert event.timestamp_ns > 0
     assert event == ReservationEvent(
         timestamp_ns=event.timestamp_ns,
@@ -131,7 +142,7 @@ def test_reservation_event_recording_lifecycle() -> None:
         memory_type=MemoryType.DEVICE,
         byte_delta=4,
     )
-    assert_empty_batch(br.drain_reservation_events())
+    assert_empty_batch(br.drain_memory_events())
 
     assert br.release(reservation, 1) == 3
     reservation.clear()
@@ -142,16 +153,16 @@ def test_reservation_event_recording_lifecycle() -> None:
         allow_overbooking=False,
     )
     assert empty.size == 0
-    final = br.stop_reservation_event_recording()
-    assert final.dropped_event_count == 0
+    final = br.stop_memory_event_recording()
+    assert final.dropped_reservation_event_count == 0
     assert [
         (event.reservation_context, event.memory_type, event.byte_delta)
-        for event in final.events
+        for event in final.reservation_events
     ] == [
         (context, MemoryType.DEVICE, -1),
         (context, MemoryType.DEVICE, -3),
     ]
-    assert_empty_batch(br.stop_reservation_event_recording())
+    assert_empty_batch(br.stop_memory_event_recording())
 
 
 def test_reservation_contexts_are_opaque_copyable_and_unique() -> None:
@@ -492,25 +503,46 @@ def test_reservation_policy_from_options() -> None:
     assert br.allow_overbooking_by_default is False
 
 
-def test_max_reservation_events_defaults() -> None:
+def test_max_events_defaults() -> None:
     br = BufferResource(rmm.mr.CudaMemoryResource())
     assert br.max_reservation_events == 1_000_000
+    assert br.max_spill_events == 1_000_000
     options = Options()
     assert max_reservation_events_from_options(options) == 1_000_000
+    assert max_spill_events_from_options(options) == 1_000_000
     br = BufferResource.from_options(rmm.mr.CudaMemoryResource(), options)
     assert br.max_reservation_events == 1_000_000
+    assert br.max_spill_events == 1_000_000
 
 
-def test_max_reservation_events_from_options() -> None:
-    options = Options({"max_reservation_events": "5"})
+def test_max_events_from_options() -> None:
+    options = Options({"max_reservation_events": "5", "max_spill_events": "7"})
     assert max_reservation_events_from_options(options) == 5
+    assert max_spill_events_from_options(options) == 7
     br = BufferResource.from_options(rmm.mr.CudaMemoryResource(), options)
     assert br.max_reservation_events == 5
+    assert br.max_spill_events == 7
 
+
+@pytest.mark.parametrize(
+    "option,from_options",
+    [
+        ("max_reservation_events", max_reservation_events_from_options),
+        ("max_spill_events", max_spill_events_from_options),
+    ],
+)
+def test_max_events_must_not_be_negative(
+    option: str, from_options: Callable[[Options], int]
+) -> None:
     with pytest.raises(ValueError, match="must not be negative"):
-        max_reservation_events_from_options(Options({"max_reservation_events": "-1"}))
+        from_options(Options({option: "-1"}))
+    caps = {"max_reservation_events": 1, "max_spill_events": 1, option: -1}
     with pytest.raises(ValueError, match="must not be negative"):
-        BufferResource(rmm.mr.CudaMemoryResource(), max_reservation_events=-1)
+        BufferResource(
+            rmm.mr.CudaMemoryResource(),
+            max_reservation_events=caps["max_reservation_events"],
+            max_spill_events=caps["max_spill_events"],
+        )
 
 
 def test_max_reservation_events_drops_excess() -> None:
@@ -519,22 +551,76 @@ def test_max_reservation_events_drops_excess() -> None:
         memory_limits={MemoryType.DEVICE: KiB(1)},
         max_reservation_events=2,
     )
-    br.start_reservation_event_recording()
+    br.start_memory_event_recording()
     reservation, _ = br.reserve(MemoryType.DEVICE, 100, allow_overbooking=False)
     br.release(reservation, 25)
     br.release(reservation, 25)  # Dropped.
     reservation.clear()  # Dropped.
 
-    drained = br.drain_reservation_events()
-    assert [event.byte_delta for event in drained.events] == [100, -25]
-    assert drained.dropped_event_count == 2
+    drained = br.drain_memory_events()
+    assert [event.byte_delta for event in drained.reservation_events] == [100, -25]
+    assert drained.dropped_reservation_event_count == 2
 
     # Draining frees space and resets the dropped count.
     reservation, _ = br.reserve(MemoryType.DEVICE, 10, allow_overbooking=False)
-    final = br.stop_reservation_event_recording()
-    assert [event.byte_delta for event in final.events] == [10]
-    assert final.dropped_event_count == 0
+    final = br.stop_memory_event_recording()
+    assert [event.byte_delta for event in final.reservation_events] == [10]
+    assert final.dropped_reservation_event_count == 0
     del reservation
+
+
+def test_max_events_are_independent(stream: Stream) -> None:
+    br = BufferResource(
+        rmm.mr.CudaMemoryResource(), max_reservation_events=1, max_spill_events=2
+    )
+    partitions = [generate_packed_data(10, 0, stream, br) for _ in range(3)]
+    br.start_memory_event_recording()
+    spill_partitions(partitions, br=br)
+    drained = br.drain_memory_events()
+    # One reservation for all partitions, released by three moves.
+    assert len(drained.reservation_events) == 1
+    assert drained.dropped_reservation_event_count == 3
+    assert len(drained.spill_events) == 2
+    assert drained.dropped_spill_event_count == 1
+    assert_empty_batch(br.stop_memory_event_recording())
+
+
+def test_max_events_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "3")
+    monkeypatch.setenv("RAPIDSMPF_MAX_SPILL_EVENTS", "4")
+    options = Options(get_environment_variables())
+    assert max_reservation_events_from_options(options) == 3
+    assert max_spill_events_from_options(options) == 4
+
+
+def test_memory_event_types() -> None:
+    owner = ReservationContextCreator().create()
+
+    def make(trigger: ReservationContext) -> SpillEvent:
+        return SpillEvent(
+            start_ns=1,
+            end_ns=2,
+            reason=SpillReason.PERIODIC,
+            trigger=trigger,
+            owner=owner,
+            source_type=MemoryType.DEVICE,
+            destination_type=MemoryType.HOST,
+            bytes=8,
+        )
+
+    event = make(ReservationContext())
+    assert event.reason == SpillReason.PERIODIC
+    assert event.source_type == MemoryType.DEVICE
+    assert event.destination_type == MemoryType.HOST
+    assert event == make(ReservationContext())
+    assert event != make(owner)
+    assert "PERIODIC" in repr(event)
+
+    batch = MemoryEventBatch(reservation_events=[], spill_events=[event])
+    assert batch.spill_events == [event]
+    assert batch.dropped_spill_event_count == 0
+    assert "spill_events=<1 events>" in repr(batch)
+    assert MemoryEventBatch(reservation_events=[]).spill_events == []
 
 
 def test_spill_directory_from_options(tmp_path: pathlib.Path) -> None:

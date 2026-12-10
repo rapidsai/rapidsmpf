@@ -286,9 +286,13 @@ class Shuffler {
      *
      * @param amount The amount of memory to spill, in bytes.
      * @param mem_type The memory type to spill from.
+     * @param recorder Records each spill performed, stamped with the cause of the
+     * request.
      * @return The amount of memory actually spilled.
      */
-    std::size_t spill(std::size_t amount, MemoryType mem_type);
+    std::size_t spill(
+        std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+    );
 
     /**
      * @brief Returns a description of this instance.

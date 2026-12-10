@@ -6,6 +6,7 @@ from libcpp.memory cimport shared_ptr
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
 from rapidsmpf.memory.buffer cimport MemoryType
+from rapidsmpf.memory.buffer_resource cimport cpp_SpillCause
 
 
 cdef extern from "<rapidsmpf/memory/spill_manager.hpp>" nogil:
@@ -19,7 +20,9 @@ cdef extern from "<rapidsmpf/memory/spill_manager.hpp>" nogil:
         void remove_spill_function(
             size_t function_id
         ) except +ex_handler
-        size_t spill(size_t amount, MemoryType mem_type) except +ex_handler
+        size_t spill(
+            size_t amount, MemoryType mem_type, cpp_SpillCause cause
+        ) except +ex_handler
 
 
 cdef class SpillManager:
