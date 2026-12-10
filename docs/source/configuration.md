@@ -77,8 +77,8 @@ rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables(
     So when the timeout expires while a spill is executing, the request keeps
     waiting for as long as spilling keeps increasing the memory available, then
     takes one more admission attempt before forcing progress. This extra wait is
-    capped at ten times this timeout, which only matters if a spill never finishes.
-    Nothing is spilled on behalf of the request, so a workload that does not
+    capped at ten times this timeout. Unless `memory_reserve_spill_on_timeout` is
+    enabled, nothing is spilled on behalf of the request, so a workload that does not
     spill sees the timeout unchanged.
 
     The shuffler uses the same timeout for receive buffers. When no incoming
@@ -89,6 +89,33 @@ rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables(
     timeouts to get their buffers. Receive buffers only have to wait when host
     memory is limited too (see `spill_host_limit`), since otherwise they always fit
     in host memory.
+
+- **`memory_reserve_spill_on_timeout`**
+  - **Environment Variable**: `RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT`
+  - **Default**: `false`
+  - **Description**: Whether a memory reservation request that reaches
+    `memory_reserve_timeout` asks the spill manager for room before progress is
+    forced.
+
+    When enabled, a request that reaches the timeout doesn't give up and accept
+    overbooking right away. It asks the periodic spill thread to make room for the
+    smallest pending request and keeps waiting until the spill thread has handled
+    that request. Progress is then forced, possibly by overbooking, if the smallest
+    pending request still doesn't fit. As for any spill in flight, the wait is capped
+    at ten times `memory_reserve_timeout`, so raise the timeout if spills take longer
+    than that, for example spills to disk. When disabled, nothing is spilled at the
+    timeout. It only waits for a spill that is already running, as described under
+    `memory_reserve_timeout`.
+
+    This is useful when overbooking at the timeout would run out of memory, typically
+    when host memory is limited too, so that spills go to disk and can take longer
+    than the timeout. Waiting for the spill then avoids overbooking a memory type
+    that has no room left.
+
+    It is off by default because spilling at the timeout can evict queued data that
+    is needed again soon. When host memory is plentiful, the periodic spill thread
+    soon moves overbooked device memory to host memory anyway, so spilling first
+    rarely helps and only adds to the wait.
 
 - **`allow_overbooking_by_default`**
   - **Environment Variable**: `RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT`
@@ -112,12 +139,22 @@ rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables(
 - **`max_reservation_events`**
   - **Environment Variable**: `RAPIDSMPF_MAX_RESERVATION_EVENTS`
   - **Default**: `1000000`
-  - **Description**: Maximum number of reservation event records the buffer
-    resource retains while reservation event recording is active. Events are
-    held in memory until they are drained or recording is stopped. Once this many
-    are held, further events are dropped and counted in the batch's
-    `dropped_event_count`, until the next drain frees space. Must not be
-    negative; `0` drops every event.
+  - **Description**: Maximum number of reservation events the buffer resource
+    retains while memory event recording is active. Events are held in memory
+    until they are drained or recording is stopped. Once this many are held,
+    further reservation events are dropped and counted in the batch's
+    `dropped_reservation_event_count`, until the next drain frees space. Must not
+    be negative; `0` drops every reservation event.
+
+- **`max_spill_events`**
+  - **Environment Variable**: `RAPIDSMPF_MAX_SPILL_EVENTS`
+  - **Default**: `1000000`
+  - **Description**: Maximum combined number of spill and device unspill events
+    the buffer resource retains while memory event recording is active. Events
+    are held in memory until they are drained or recording is stopped. Once this
+    many are held, further events of either direction are dropped and counted in
+    the batch's `dropped_spill_event_count`, until the next drain frees space.
+    Must not be negative; `0` drops every spill and unspill event.
 
 - **`pinned_memory`**
   - **Environment Variable**: `RAPIDSMPF_PINNED_MEMORY`

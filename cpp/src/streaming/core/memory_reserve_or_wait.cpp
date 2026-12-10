@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -52,6 +53,9 @@ MemoryReserveOrWait::MemoryReserveOrWait(
       executor_{std::move(executor)},
       br_{std::move(br)},
       timeout_{options.get<Duration>("memory_reserve_timeout", parse_duration)},
+      spill_on_timeout_{
+          options.get<bool>("memory_reserve_spill_on_timeout", parse_string<bool>)
+      },
       stat_prefix_{"reserve-" + to_lower(to_string(mem_type)) + "-"} {
     RAPIDSMPF_EXPECTS(executor_ != nullptr, "executor cannot be NULL");
     RAPIDSMPF_EXPECTS(br_ != nullptr, "br cannot be NULL");
@@ -325,10 +329,17 @@ coro::task<void> MemoryReserveOrWait::periodic_memory_check() {
     // spill that frees more than it was asked for, since spilling works in whole
     // buffers. That is why the progress rule counts any gain, even below zero.
     //
-    // Nothing is spilled from here. This only declines to give up during a spill
-    // that someone else started.
+    // By default nothing is spilled from here, this only declines to give up during a
+    // spill that someone else started. With `spill_on_timeout_`, the first timeout of
+    // a wait window asks the spill manager for room for the smallest pending request,
+    // and the wait continues until the spill thread has handled that request, whatever
+    // other spills free meanwhile. Then the progress rule above decides as for any
+    // other spill.
+    SpillManager::HeadroomRequester headroom_requester;
+    std::array const headroom_mem_types{mem_type_};
     while (true) {
         auto last_reservation_success = Clock::now();
+        headroom_requester.reset();
         // When this wait window was first extended, for the statistics.
         std::optional<Clock::time_point> extended_at;
         // Take one more admission pass once the spill ends.
@@ -338,6 +349,8 @@ coro::task<void> MemoryReserveOrWait::periodic_memory_check() {
         // Spill count and available memory when progress was last judged.
         std::uint64_t extend_generation{0};
         std::int64_t extend_available{0};
+        // Headroom was requested at the timeout of this window (`spill_on_timeout_`).
+        bool headroom_requested{false};
         while (true) {
             // Exit if no more pending requests remain.
             {
@@ -365,11 +378,45 @@ coro::task<void> MemoryReserveOrWait::periodic_memory_check() {
                         extend_available = available;
                     }
                 }
-                bool const keep_waiting = contains(ADDRESSABLE_MEMORY_TYPES, mem_type_)
-                                          && !spill_stalled
-                                          && now - last_reservation_success
-                                                 <= (1 + SPILL_WAIT_CAP_FACTOR) * timeout_
-                                          && spill_manager.spilling_now(mem_type_);
+                bool const spillable = contains(ADDRESSABLE_MEMORY_TYPES, mem_type_);
+                if (spill_on_timeout_ && spillable && !headroom_requested) {
+                    headroom_requested = true;
+                    std::size_t smallest{0};
+                    ReservationContext trigger{};
+                    {
+                        std::lock_guard lock(mutex_);
+                        if (auto const request = reservation_requests_.begin();
+                            request != reservation_requests_.end())
+                        {
+                            smallest = request->size;
+                            trigger = request->reservation_context;
+                        }
+                    }
+                    if (headroom_requester.request(
+                            spill_manager,
+                            safe_cast<std::int64_t>(smallest),
+                            headroom_mem_types,
+                            trigger
+                        ))
+                    {
+                        // Take an admission pass even if the spill is already done
+                        // when the checks below run.
+                        recheck_after_spill = true;
+                    }
+                }
+                // Two reasons to keep waiting, and neither implies the other:
+                //  - A spill of `mem_type_` is running, whoever started it, and none
+                //    that completed has stalled.
+                //  - The round requested at this timeout has not been handled. That
+                //    includes the time before the spill thread takes it, when nothing
+                //    may be spilling yet, and a stall of another spill does not end it.
+                bool const headroom_pending = headroom_requester.is_pending();
+                bool const keep_waiting =
+                    spillable
+                    && now - last_reservation_success
+                           <= (1 + SPILL_WAIT_CAP_FACTOR) * timeout_
+                    && ((spill_manager.spilling_now(mem_type_) && !spill_stalled)
+                        || headroom_pending);
 
                 if (keep_waiting) {
                     if (!extended_at.has_value()) {
@@ -428,6 +475,8 @@ coro::task<void> MemoryReserveOrWait::periodic_memory_check() {
             last_reservation_success = Clock::now();
             spill_stalled = false;
             recheck_after_spill = false;
+            headroom_requested = false;
+            headroom_requester.reset();
 
             if (extended_at.has_value()) {
                 // Admitted during an extension, which is the case the extension exists

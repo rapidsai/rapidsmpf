@@ -13,6 +13,9 @@ from rapidsmpf._detail.exception_handling cimport ex_handler
 from rapidsmpf.communicator.communicator cimport Communicator, Rank
 from rapidsmpf.memory.packed_data cimport (PackedData, cpp_PackedData,
                                            packed_data_vector_to_list)
+from rapidsmpf.memory.reservation_events cimport (ReservationContext,
+                                                  cpp_ReservationContext,
+                                                  unwrap_reservation_context)
 from rapidsmpf.owning_wrapper cimport cpp_OwningWrapper
 from rapidsmpf.streaming._detail.libcoro_spawn_task cimport cpp_set_py_future
 from rapidsmpf.streaming.chunks.utils cimport py_deleter
@@ -77,6 +80,9 @@ cdef class SparseAlltoall(Collective):
         Source ranks this rank receives from.
     dsts
         Destination ranks this rank sends to.
+    reservation_context
+        Optional telemetry attribution token for internal memory reservations,
+        also reported as the owner of spills of the buffered data.
     """
     def __init__(
         self,
@@ -85,12 +91,17 @@ cdef class SparseAlltoall(Collective):
         int32_t op_id,
         srcs,
         dsts,
+        *,
+        ReservationContext reservation_context=None,
     ):
         self._ctx = ctx
         self._comm = comm
         self._br = ctx.br()
         cdef vector[Rank] c_srcs = list(srcs)
         cdef vector[Rank] c_dsts = list(dsts)
+        cdef cpp_ReservationContext c_reservation_context = (
+            unwrap_reservation_context(reservation_context)
+        )
         with nogil:
             self._handle = make_shared[cpp_SparseAlltoall](
                 ctx._handle,
@@ -98,6 +109,7 @@ cdef class SparseAlltoall(Collective):
                 op_id,
                 move(c_srcs),
                 move(c_dsts),
+                c_reservation_context,
             )
 
     def __dealloc__(self):

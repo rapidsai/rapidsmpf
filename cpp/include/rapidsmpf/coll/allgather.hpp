@@ -138,7 +138,8 @@ class AllGather {
      * the other ranks are not notified. Those that need data from this rank block in
      * `wait_and_extract` until its timeout, if one is given, and destroying their
      * unfinished allgather blocks forever, since it waits for its progress function to
-     * finish.
+     * finish. Calling `Communicator::abort()` on the failed rank makes the allgather fail
+     * on all ranks instead, which also lets them destroy it.
      *
      * @note The caller promises that inserted buffers are stream-ordered with respect
      * to their own stream, and extracted buffers are likewise guaranteed to be stream-
@@ -226,9 +227,13 @@ class AllGather {
      * @param mem_type The memory type to spill from.
      * @param amount The amount of memory to spill, in bytes.
      *
+     * @param recorder Records each spill performed, stamped with the cause of the
+     * request.
      * @return The amount of memory actually spilled.
      */
-    std::size_t spill(std::size_t amount, MemoryType mem_type);
+    std::size_t spill(
+        std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+    );
 
     std::shared_ptr<Communicator> comm_;  ///< Communicator
     BufferResource* br_;  ///< Buffer resource for memory allocation

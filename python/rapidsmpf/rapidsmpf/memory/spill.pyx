@@ -8,8 +8,9 @@ from libcpp.vector cimport vector
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
 from rapidsmpf.memory.buffer_resource cimport (AllowOverbooking,
-                                               BufferResource,
-                                               cpp_BufferResource)
+                                               BufferResource, SpillRecorder,
+                                               cpp_BufferResource,
+                                               cpp_SpillRecorder)
 from rapidsmpf.memory.packed_data cimport (PackedData, cpp_PackedData,
                                            packed_data_vector_to_list)
 from rapidsmpf.memory.reservation_events cimport (ReservationContext,
@@ -32,6 +33,7 @@ cdef extern from "<rapidsmpf/memory/spill.hpp>" nogil:
             vector[cpp_PackedData] partitions,
             cpp_BufferResource* br,
             cpp_ReservationContext reservation_context,
+            const cpp_SpillRecorder* recorder,
         ) except +ex_handler
 
     cdef vector[cpp_PackedData] cpp_unspill_partitions \
@@ -48,6 +50,7 @@ def spill_partitions(
     BufferResource br,
     *,
     ReservationContext reservation_context=None,
+    SpillRecorder recorder=None,
 ):
     """
     Spill partitions from device memory to host memory.
@@ -69,7 +72,13 @@ def spill_partitions(
     br
         Buffer resource used to reserve host memory and perform the move.
     reservation_context
-        Optional telemetry reservation context for the spill reservation.
+        Optional telemetry reservation context for the spill reservation, and the
+        owner of the recorded spills.
+    recorder
+        The recorder of the spill request this spill belongs to, as given to a
+        spill function. If ``None``, the spills are recorded in the session of
+        ``br`` with ``SpillReason.UNKNOWN`` and ``reservation_context`` as their
+        trigger.
 
     Returns
     -------
@@ -81,16 +90,17 @@ def spill_partitions(
         If host memory reservation fails.
     """
     cdef cpp_BufferResource* _br = br.ptr()
-    cdef vector[cpp_PackedData] _partitions = _partitions_py_to_cpp(partitions)
-    cdef vector[cpp_PackedData] _ret
     cdef cpp_ReservationContext c_reservation_context = (
         unwrap_reservation_context(reservation_context)
     )
+    cdef const cpp_SpillRecorder* c_recorder = NULL
+    if recorder is not None:
+        c_recorder = recorder.get_recorder()
+    cdef vector[cpp_PackedData] _partitions = _partitions_py_to_cpp(partitions)
+    cdef vector[cpp_PackedData] _ret
     with nogil:
         _ret = cpp_spill_partitions(
-            move(_partitions),
-            _br,
-            c_reservation_context,
+            move(_partitions), _br, c_reservation_context, c_recorder
         )
     return packed_data_vector_to_list(move(_ret), br)
 

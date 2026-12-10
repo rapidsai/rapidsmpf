@@ -10,6 +10,7 @@ from rapidsmpf.communicator.communicator cimport (Communicator, Rank,
                                                   cpp_Communicator)
 from rapidsmpf.memory.buffer_resource cimport BufferResource
 from rapidsmpf.memory.packed_data cimport cpp_PackedData
+from rapidsmpf.memory.reservation_events cimport cpp_ReservationContext
 from rapidsmpf.streaming.coll.collective cimport Collective
 from rapidsmpf.streaming.core.context cimport cpp_Context
 
@@ -22,6 +23,7 @@ cdef extern from "<rapidsmpf/streaming/coll/sparse_alltoall.hpp>" nogil:
             int32_t op_id,
             vector[Rank] srcs,
             vector[Rank] dsts,
+            cpp_ReservationContext reservation_context,
         ) except +ex_handler
         void insert(Rank dst, cpp_PackedData) except +ex_handler
         void insert_finished() except +ex_handler

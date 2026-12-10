@@ -119,12 +119,19 @@ void AllGather::wait(std::chrono::milliseconds timeout) {
     }
 }
 
-std::size_t AllGather::spill(std::size_t amount, MemoryType mem_type) {
+std::size_t AllGather::spill(
+    std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+) {
     // Spill from ready post box then inserted postbox.
     // NB: the inserted postbox holds chunks waiting to be sent, so it must only
     // spill to sendable (addressable) memory types.
     std::size_t spilled = for_extraction_.spill(
-        br_, amount, mem_type, preference_lt(mem_type, MEMORY_TYPES), reservation_context_
+        br_,
+        amount,
+        mem_type,
+        preference_lt(mem_type, MEMORY_TYPES),
+        recorder,
+        reservation_context_
     );
     if (spilled < amount) {
         spilled += inserted_.spill(
@@ -132,6 +139,7 @@ std::size_t AllGather::spill(std::size_t amount, MemoryType mem_type) {
             amount - spilled,
             mem_type,
             preference_lt(mem_type, exchange_->sendable_memory_types(next_rank())),
+            recorder,
             reservation_context_
         );
     }
@@ -177,16 +185,16 @@ AllGather::AllGather(
         comm_,
         op_id,
         std::vector<Rank>(peers.begin(), peers.end()),
-        communicator::HeadroomRequestingAllocator{reservation_context},
+        communicator::MetadataPayloadExchange::ReceiveBufferPolicy{
+            .allocate = communicator::HeadroomRequestingAllocator{reservation_context}
+        },
         br_->memory_reserve_timeout(),
-        br_,
-        communicator::TagMetadataPayloadExchange::ForcedReceive::KEEP_IN_MEMORY,
-        reservation_context
+        br_
     );
     spill_function_id_ = br_->spill_manager().add_spill_function(
-        [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
-            return spill(amount, mem_type);
-        },
+        [this](
+            std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+        ) -> std::size_t { return spill(amount, mem_type, recorder); },
         /* priority = */ 0
     );
     // Register the progress function last, so that nothing can fail after it is
@@ -216,6 +224,8 @@ AllGather::AllGather(
 
 ProgressThread::ProgressState AllGather::event_loop() {
     RAPIDSMPF_NVTX_SCOPED_RANGE_VERBOSE("AllGather::event_loop");
+    // Fail even without pending communication once the communicator is aborted.
+    comm_->throw_if_aborted();
     /*
      * Data flow:
      * User inserts into inserted_
