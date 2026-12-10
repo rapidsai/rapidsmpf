@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from rmm.librmm.memory_resource cimport any_device_resource
+
+
 cdef extern from * nogil:
     """
     #include <cuda/memory_resource>
@@ -20,20 +23,14 @@ cdef extern from * nogil:
         }
     };
 
-    template <typename T>
-    rapidsmpf_device_resource_ref rapidsmpf_to_device_resource_ref(
-        T const& r) noexcept {
-        return rapidsmpf_device_resource_ref(r);
+    inline cuda::mr::any_device_resource rapidsmpf_make_any_device_resource(
+        rapidsmpf_device_resource_ref const& r) {
+        return cuda::mr::any_device_resource(
+            static_cast<cuda::mr::device_resource_ref>(r));
     }
     """
     cdef cppclass device_resource_ref "rapidsmpf_device_resource_ref":
         device_resource_ref() noexcept
 
-    device_resource_ref to_device_resource_ref \
-        "rapidsmpf_to_device_resource_ref"[T](T) noexcept
-
-
-cdef extern from "<cuda/memory_resource>" namespace "cuda::mr" nogil:
-    cdef cppclass any_device_resource:
-        any_device_resource() except +
-        any_device_resource(device_resource_ref) except +
+    any_device_resource make_any_device_resource \
+        "rapidsmpf_make_any_device_resource"(device_resource_ref) except +

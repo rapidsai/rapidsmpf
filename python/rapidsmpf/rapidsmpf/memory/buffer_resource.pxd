@@ -11,12 +11,12 @@ from libcpp.unordered_map cimport unordered_map
 from libcpp.vector cimport vector
 from rmm.librmm.cuda_stream_pool cimport cuda_stream_pool
 from rmm.librmm.cuda_stream_ref cimport stream_ref
+from rmm.librmm.memory_resource cimport any_device_resource
 from rmm.pylibrmm.cuda_stream_pool cimport CudaStreamPool
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
-from rapidsmpf._detail.memory_resource cimport (any_device_resource,
-                                                device_resource_ref)
+from rapidsmpf._detail.memory_resource cimport device_resource_ref
 from rapidsmpf.config cimport Options, cpp_Options
 from rapidsmpf.memory.buffer cimport Buffer, MemoryType, cpp_Buffer
 from rapidsmpf.memory.host_memory_resource cimport (HostMemoryResource,

@@ -22,12 +22,12 @@ from rmm.pylibrmm.stream cimport Stream
 
 from rapidsmpf.utils.memory import check_reservation_size
 
-from rmm.librmm.memory_resource cimport device_async_resource_ref
+from rmm.librmm.memory_resource cimport (any_device_resource,
+                                         device_async_resource_ref)
 from rmm.pylibrmm.cuda_stream_pool cimport CudaStreamPool
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
-from rapidsmpf._detail.memory_resource cimport (any_device_resource,
-                                                to_device_resource_ref)
+from rapidsmpf._detail.memory_resource cimport make_any_device_resource
 from rapidsmpf.memory.buffer cimport Buffer, cpp_Buffer
 from rapidsmpf.memory.reservation_events cimport (ReservationContext,
                                                   cpp_ReservationContext,
@@ -632,7 +632,7 @@ cdef class BufferResource:
             # TODO: Replace this RMM pool with a cuda-python stream pool once a suitable
             # one is available with all the necessary CCCL interop.
             self._handle = cpp_BufferResource.create(
-                any_device_resource(to_device_resource_ref(device_mr.get_mr())),
+                any_device_resource(device_mr.get_mr()),
                 cpp_pinned_pool,
                 move(_mem_limits),
                 period,
@@ -752,7 +752,7 @@ cdef class BufferResource:
         """
         cdef optional[any_device_resource] mr
         with nogil:
-            mr = any_device_resource(deref(self._handle).device_mr())
+            mr = make_any_device_resource(deref(self._handle).device_mr())
         return OwningDeviceMemoryResource._create(mr.value())
 
     cpdef RmmResourceAdaptor device_mr_adaptor(self):
