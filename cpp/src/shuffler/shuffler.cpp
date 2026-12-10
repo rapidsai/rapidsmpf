@@ -91,6 +91,8 @@ class Shuffler::Progress {
      */
     ProgressThread::ProgressState operator()() {
         RAPIDSMPF_NVTX_SCOPED_RANGE_VERBOSE("Shuffler.Progress", p_iters++);
+        // Fail even without pending communication once the communicator is aborted.
+        shuffler_.comm_->throw_if_aborted();
         auto const& stats = shuffler_.comm_->progress_thread()->statistics();
 
         // Submit outgoing chunks to the metadata payload exchange
@@ -245,11 +247,13 @@ Shuffler::Shuffler(
           comm_,
           op_id,
           all_remote_ranks(*comm_),
-          communicator::HeadroomRequestingAllocator{reservation_context},
+          communicator::RoutedMetadataPayloadExchange::ReceiveBufferPolicy{
+              .allocate = communicator::HeadroomRequestingAllocator{reservation_context},
+              .on_forced_receive =
+                  communicator::MoveForcedReceiveToDisk{reservation_context}
+          },
           br->memory_reserve_timeout(),
-          br,
-          communicator::RoutedMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
-          reservation_context
+          br
       )},
       local_partitions_{local_partitions(comm_, total_num_partitions, partition_owner)},
       finish_counter_{comm_->nranks(), safe_cast<PartID>(local_partitions_.size())},

@@ -57,6 +57,46 @@ class MetadataPayloadExchange {
         std::unique_ptr<Buffer>(BufferResource*, std::size_t, AllocationMode)>;
 
     /**
+     * @brief Function called with the received payload of a message whose receive
+     * buffer was forced, before the message is delivered.
+     *
+     * The exchange calls it with its own buffer resource and the received payload, and
+     * delivers the returned payload, which must not be `nullptr`. It may return the
+     * payload unchanged or replace it, for example with the payload moved to another
+     * memory type. It consumes `buffer` only on success: if it throws, `buffer` must be
+     * left intact. This is reserved for a later fallback, the exchange doesn't use it
+     * yet: throwing is a fatal, unrecoverable error for the exchange, and the buffer is
+     * destroyed during unwinding.
+     */
+    using OnForcedReceiveFn = std::function<
+        std::unique_ptr<Buffer>(BufferResource* br, std::unique_ptr<Buffer>&& buffer)>;
+
+    /**
+     * @brief How an exchange allocates receive buffers and handles forced receives.
+     *
+     * A receive buffer is forced when it is allocated with
+     * `AllocationMode::MUST_SUCCEED`, which may overbook memory.
+     *
+     * A policy is meant for a single exchange. Its functions may keep state, for example
+     * `HeadroomRequestingAllocator`, so don't share a policy, or copies of it, between
+     * exchanges.
+     */
+    struct ReceiveBufferPolicy {
+        /**
+         * @brief Allocates receive buffers, see `AllocateBufferFn`. Must not be empty.
+         */
+        AllocateBufferFn allocate;
+
+        /**
+         * @brief Optional function called with the received payload of a message whose
+         * receive buffer was forced, see `OnForcedReceiveFn`.
+         *
+         * If empty, the payload is delivered in the forced receive buffer.
+         */
+        OnForcedReceiveFn on_forced_receive{};
+    };
+
+    /**
      * @brief What happens to an outgoing message once it has been sent.
      */
     enum class AfterSend : bool {
@@ -323,6 +363,44 @@ class HeadroomRequestingAllocator {
   private:
     ReservationContext reservation_context_;
     SpillManager::HeadroomRequester requester_;
+};
+
+/**
+ * @brief A forced-receive function of a `MetadataPayloadExchange` that moves the payload
+ * to disk.
+ *
+ * See `MetadataPayloadExchange::OnForcedReceiveFn`. Moves the
+ * payload of a message whose receive buffer was forced to disk, which frees the forced,
+ * possibly overbooked, memory. The move blocks until the payload is written. Records
+ * the moved bytes in the `metadata-payload-exchange-moved-to-disk` statistic of `br`.
+ *
+ * The payload is returned unchanged if `br` has no disk resource or if no disk space
+ * can be reserved. If the move throws, the payload is left intact.
+ */
+class MoveForcedReceiveToDisk {
+  public:
+    /**
+     * @brief Construct a forced-receive function.
+     *
+     * @param reservation_context Opaque telemetry attribution token attached to the disk
+     * reservations.
+     */
+    explicit MoveForcedReceiveToDisk(ReservationContext reservation_context = {});
+
+    /**
+     * @brief Move a forced payload to disk, if possible, see
+     * `MetadataPayloadExchange::OnForcedReceiveFn`.
+     *
+     * @param br The buffer resource of the exchange.
+     * @param buffer The received payload. Only consumed if it is moved to disk.
+     * @return The on-disk payload if it was moved, otherwise @p buffer unchanged.
+     */
+    [[nodiscard]] std::unique_ptr<Buffer> operator()(
+        BufferResource* br, std::unique_ptr<Buffer>&& buffer
+    ) const;
+
+  private:
+    ReservationContext reservation_context_;
 };
 
 }  // namespace rapidsmpf::communicator

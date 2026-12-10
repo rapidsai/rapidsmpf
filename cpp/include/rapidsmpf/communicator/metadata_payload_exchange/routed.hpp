@@ -49,8 +49,8 @@ namespace rapidsmpf::communicator {
  * Messages sent to a peer are received by that peer in the order they were sent. No
  * ordering is guaranteed between messages to or from different peers.
  *
- * Receive buffers are allocated with `allocate_buffer_fn`, which is called on the
- * thread calling `progress()` and must not block or spill:
+ * Receive buffers are allocated with `ReceiveBufferPolicy::allocate`, which is called
+ * on the thread calling `progress()` and must not block or spill:
  * - The order in which receive buffers are allocated is unspecified. Only the delivery
  *   order above is guaranteed.
  * - When called with `AllocationMode::MAY_FAIL`, the allocator may return `nullptr` to
@@ -65,12 +65,16 @@ namespace rapidsmpf::communicator {
  *   without any successful allocation, not how long a single message has waited, so
  *   a message can wait longer while other allocations keep succeeding.
  *
- * Payloads at rest may live on disk:
- * - With `ForcedReceive::MOVE_TO_DISK` and a disk resource in `br`, the payload of a
- *   message whose receive buffer was forced is moved to disk before the message is
- *   delivered, if disk space can be reserved. The move blocks `progress()` while the
- *   payload is written. Otherwise, the payload is delivered in the forced buffer.
- * - Only payloads in `sendable_memory_types()` of their destination can be sent.
+ * A forced receive buffer may overbook memory. If
+ * `ReceiveBufferPolicy::on_forced_receive` is set, it is called on the thread calling
+ * `progress()` with the received payload of each message whose receive buffer was forced,
+ * before the message is delivered, and returns the payload to deliver, for example the
+ * payload moved to a lower memory type (see `MoveForcedReceiveToDisk`). `progress()`
+ * blocks while it runs. Without it, the payload is delivered in the forced buffer. An
+ * exception thrown by it propagates out of `progress()` and is a fatal, unrecoverable
+ * error, like one thrown by the allocator.
+ *
+ * Only payloads in `sendable_memory_types()` of their destination can be sent.
  */
 class RoutedMetadataPayloadExchange {
   public:
@@ -80,8 +84,10 @@ class RoutedMetadataPayloadExchange {
     using AllocationMode =
         MetadataPayloadExchange::AllocationMode;  ///< A receive buffer allocation mode.
     using AfterSend = MetadataPayloadExchange::AfterSend;  ///< What happens after send.
-    using ForcedReceive =
-        TagMetadataPayloadExchange::ForcedReceive;  ///< What happens to forced receives.
+    using OnForcedReceiveFn =
+        MetadataPayloadExchange::OnForcedReceiveFn;  ///< A forced-receive function.
+    using ReceiveBufferPolicy =
+        MetadataPayloadExchange::ReceiveBufferPolicy;  ///< A receive buffer policy.
 
     /**
      * @brief Constructor.
@@ -89,28 +95,23 @@ class RoutedMetadataPayloadExchange {
      * @param comm The communicator to use for operations.
      * @param op_id The operation ID for tagging messages.
      * @param peers The ranks to communicate with.
-     * @param allocate_buffer_fn Function to allocate buffers for incoming data.
+     * @param receive_buffer_policy How receive buffers for incoming data are allocated
+     * and how forced receives are handled.
      * @param allocation_timeout Progress timeout for receive buffer allocations.
-     * @param br Buffer resource used to move payloads to disk and whose statistics track
-     * communication operations. Must not be `nullptr`.
-     * @param forced_receive What happens to the payload of a message whose receive
-     * buffer was forced.
-     * @param reservation_context Opaque telemetry attribution token for the reservations
-     * that move payloads to disk. Receive buffers are allocated by
-     * @p allocate_buffer_fn, which is responsible for their attribution.
+     * @param br Buffer resource passed to the functions of @p receive_buffer_policy, and
+     * whose statistics track communication operations. Must not be `nullptr`.
      *
      * @throws std::out_of_range If a peer is not a rank of @p comm.
-     * @throws std::invalid_argument If @p peers contains the calling rank or duplicates.
+     * @throws std::invalid_argument If @p peers contains the calling rank or duplicates,
+     * or if `allocate` of @p receive_buffer_policy is empty.
      */
     RoutedMetadataPayloadExchange(
         std::shared_ptr<Communicator> comm,
         OpID op_id,
         std::vector<Rank> peers,
-        AllocateBufferFn allocate_buffer_fn,
+        ReceiveBufferPolicy receive_buffer_policy,
         Duration allocation_timeout,
-        BufferResource* br,
-        ForcedReceive forced_receive = ForcedReceive::MOVE_TO_DISK,
-        ReservationContext reservation_context = {}
+        BufferResource* br
     );
 
     RoutedMetadataPayloadExchange(RoutedMetadataPayloadExchange const&) = delete;

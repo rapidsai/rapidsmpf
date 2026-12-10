@@ -177,11 +177,11 @@ AllGather::AllGather(
         comm_,
         op_id,
         std::vector<Rank>(peers.begin(), peers.end()),
-        communicator::HeadroomRequestingAllocator{reservation_context},
+        communicator::RoutedMetadataPayloadExchange::ReceiveBufferPolicy{
+            .allocate = communicator::HeadroomRequestingAllocator{reservation_context}
+        },
         br_->memory_reserve_timeout(),
-        br_,
-        communicator::RoutedMetadataPayloadExchange::ForcedReceive::KEEP_IN_MEMORY,
-        reservation_context
+        br_
     );
     spill_function_id_ = br_->spill_manager().add_spill_function(
         [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
@@ -216,6 +216,8 @@ AllGather::AllGather(
 
 ProgressThread::ProgressState AllGather::event_loop() {
     RAPIDSMPF_NVTX_SCOPED_RANGE_VERBOSE("AllGather::event_loop");
+    // Fail even without pending communication once the communicator is aborted.
+    comm_->throw_if_aborted();
     /*
      * Data flow:
      * User inserts into inserted_
