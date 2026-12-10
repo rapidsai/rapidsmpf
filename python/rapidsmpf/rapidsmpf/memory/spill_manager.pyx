@@ -8,13 +8,30 @@ from rapidsmpf._detail.exception_handling cimport (
     CppExcept, ex_handler, throw_py_as_cpp_exception,
     translate_py_to_cpp_exception)
 from rapidsmpf.memory.buffer cimport MemoryType
-from rapidsmpf.memory.buffer_resource cimport BufferResource
+from rapidsmpf.memory.buffer_resource cimport (BufferResource, SpillCause,
+                                               SpillRecorder, cpp_SpillCause,
+                                               cpp_SpillRecorder)
 
 import weakref
 
 
+cdef object _call_python_spill_function(
+    object func,
+    size_t amount,
+    const cpp_SpillRecorder& cpp_recorder,
+):
+    """Call ``func(amount, recorder)``, invalidating the recorder when it returns."""
+    cdef SpillRecorder recorder = SpillRecorder.from_cpp(cpp_recorder)
+    try:
+        return func(amount, recorder)
+    finally:
+        recorder._recorder = NULL
+
+
 cdef size_t cython_invoke_python_spill_function(
-    void* py_spill_function, size_t amount
+    void* py_spill_function,
+    size_t amount,
+    const cpp_SpillRecorder& recorder,
 ) noexcept nogil:
     """
     Invokes a Python spill function from C++ in a Cython-safe manner.
@@ -32,6 +49,8 @@ cdef size_t cython_invoke_python_spill_function(
         A pointer to a Python callable that implements a spill function.
     amount
         The amount of memory (in bytes) to be spilled.
+    recorder
+        The C++ spill recorder for this request.
 
     Returns
     -------
@@ -44,7 +63,9 @@ cdef size_t cython_invoke_python_spill_function(
     cdef CppExcept err
     with gil:
         try:
-            return (<object?>py_spill_function)(amount)
+            return _call_python_spill_function(
+                <object?>py_spill_function, amount, recorder
+            )
         except BaseException as e:
             err = translate_py_to_cpp_exception(e)
     throw_py_as_cpp_exception(err)
@@ -52,8 +73,8 @@ cdef size_t cython_invoke_python_spill_function(
 # To run a Python spill function in C++ with catchable exceptions, we use this function
 # to create a lambda function that uses `cython_invoke_python_spill_function` to run
 # the Python. The returned lambda function can then be given to the C++ SpillManager.
-# Python spill functions only take an amount, so they are only called for DEVICE memory
-# and spill nothing for other memory types.
+# Python spill functions only take an amount and a recorder, so they are only called
+# for DEVICE memory and spill nothing for other memory types.
 cdef extern from *:
     """
     template<typename T1, typename T2>
@@ -61,16 +82,22 @@ cdef extern from *:
         T1 wrapper, T2 py_spill_function
     ) {
         return [wrapper, py_spill_function](
-            std::size_t amount, rapidsmpf::MemoryType mem_type
+            std::size_t amount,
+            rapidsmpf::MemoryType mem_type,
+            rapidsmpf::SpillRecorder const& recorder
         ) -> std::size_t {
             return mem_type == rapidsmpf::MemoryType::DEVICE
-                       ? wrapper(py_spill_function, amount)
+                       ? wrapper(py_spill_function, amount, recorder)
                        : 0;
         };
     }
     """
     cpp_SpillFunction cython_to_cpp_closure_lambda(
-         size_t (*wrapper)(void *, size_t),
+         size_t (*wrapper)(
+             void *,
+             size_t,
+             const cpp_SpillRecorder&,
+         ),
          void *py_spill_function
     ) except +ex_handler nogil
 
@@ -131,9 +158,11 @@ cdef class SpillManager:
         Parameters
         ----------
         func
-            The spill function to be added. It is called as ``func(amount)`` with the
-            requested number of bytes, and only for ``MemoryType.DEVICE``. It returns the
-            number of bytes spilled.
+            The spill function to be added. It is called as ``func(amount, recorder)``
+            with the requested number of bytes and the ``SpillRecorder`` of the spill
+            request, and only for ``MemoryType.DEVICE``. It passes ``recorder`` to the
+            containers it spills from, so that their spills are attributed to the
+            request, and returns the number of bytes spilled.
         priority
             The priority level of the spill function (higher values indicate higher
             priority).
@@ -171,7 +200,13 @@ cdef class SpillManager:
             deref(self._handle).remove_spill_function(function_id)
         del self._spill_functions[function_id]
 
-    def spill(self, size_t amount, mem_type=None):
+    def spill(
+        self,
+        size_t amount,
+        mem_type=None,
+        *,
+        SpillCause cause=None,
+    ):
         """
         Initiates spilling to free up a specified amount of memory.
 
@@ -185,6 +220,9 @@ cdef class SpillManager:
             The amount of memory (in bytes) to spill.
         mem_type
             The memory type to spill from, ``MemoryType.DEVICE`` if not given.
+        cause
+            Attribution recorded with every move this request makes. If ``None``,
+            the reason is unknown and the trigger is unattributed.
 
         Raises
         ------
@@ -200,7 +238,10 @@ cdef class SpillManager:
         cdef MemoryType mt = (
             MemoryType.DEVICE if mem_type is None else <MemoryType?>mem_type
         )
+        cdef cpp_SpillCause cpp_cause
+        if cause is not None:
+            cpp_cause = cause._cause
         cdef size_t ret
         with nogil:
-            ret = deref(self._handle).spill(amount, mt)
+            ret = deref(self._handle).spill(amount, mt, cpp_cause)
         return ret

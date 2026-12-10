@@ -78,17 +78,19 @@ SparseAlltoall::SparseAlltoall(
         comm_,
         op_id,
         std::vector<Rank>(peers.begin(), peers.end()),
-        communicator::HeadroomRequestingAllocator{reservation_context},
+        communicator::MetadataPayloadExchange::ReceiveBufferPolicy{
+            .allocate = communicator::HeadroomRequestingAllocator{reservation_context},
+            .on_forced_receive =
+                communicator::MoveForcedReceiveToDisk{reservation_context}
+        },
         br_->memory_reserve_timeout(),
-        br_,
-        communicator::TagMetadataPayloadExchange::ForcedReceive::MOVE_TO_DISK,
-        reservation_context
+        br_
     );
     // SparseAlltoall isn't movable, so the spill function can capture `this`.
     spill_function_id_ = br_->spill_manager().add_spill_function(
-        [this](std::size_t amount, MemoryType mem_type) -> std::size_t {
-            return spill(amount, mem_type);
-        },
+        [this](
+            std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+        ) -> std::size_t { return spill(amount, mem_type, recorder); },
         /* priority = */ 0
     );
     // Register the progress function last, so that nothing can fail after it is
@@ -208,7 +210,9 @@ std::vector<PackedData> SparseAlltoall::extract(Rank src) {
     return result;
 }
 
-std::size_t SparseAlltoall::spill(std::size_t amount, MemoryType mem_type) {
+std::size_t SparseAlltoall::spill(
+    std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+) {
     std::size_t spilled{0};
     // Only spill from the ready (fully received) chunks.
     for (auto& chunks : std::views::values(received_)) {
@@ -221,6 +225,7 @@ std::size_t SparseAlltoall::spill(std::size_t amount, MemoryType mem_type) {
             amount - spilled,
             mem_type,
             preference_lt(mem_type, MEMORY_TYPES),
+            recorder,
             reservation_context_
         );
     }
@@ -270,6 +275,8 @@ void SparseAlltoall::receive_messages() {
 }
 
 ProgressThread::ProgressState SparseAlltoall::event_loop() {
+    // Fail even without pending communication once the communicator is aborted.
+    comm_->throw_if_aborted();
     send_ready_messages();
     // `insert_finished()` is called after all `insert()` calls, so once it has been
     // called and every inserted chunk has been sent, no more messages will be sent.

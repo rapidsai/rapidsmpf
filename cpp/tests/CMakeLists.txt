@@ -102,6 +102,7 @@ target_sources(
           test_shuffler.cpp
           test_shuffler_many_streams.cpp
           test_sparse_alltoall.cpp
+          test_spill_events.cpp
           test_spill_manager.cpp
           test_spilling.cpp
           test_statistics.cpp
@@ -132,6 +133,7 @@ endif()
 
 if(RAPIDSMPF_HAVE_MPI)
   add_executable(mpi_tests main/mpi.cpp)
+  target_sources(mpi_tests PRIVATE test_mpi.cpp)
   set_target_properties(
     mpi_tests
     PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${RAPIDSMPF_BINARY_DIR}/gtests"

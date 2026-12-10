@@ -94,7 +94,8 @@ Actor allgather(
     std::uint64_t sequence{0};
     for (auto&& chunk : data) {
         co_await ch_out->send(
-            to_message(sequence++, std::make_unique<PackedData>(std::move(chunk)))
+            to_message(sequence++, std::make_unique<PackedData>(std::move(chunk))),
+            reservation_context
         );
     }
     co_await ch_out->drain(ctx->executor());

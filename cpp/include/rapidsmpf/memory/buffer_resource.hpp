@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -28,10 +29,10 @@
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/host_memory_resource.hpp>
+#include <rapidsmpf/memory/memory_events.hpp>
 #include <rapidsmpf/memory/memory_reservation.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/memory/pinned_memory_resource.hpp>
-#include <rapidsmpf/memory/reservation_events.hpp>
 #include <rapidsmpf/memory/resource_types.hpp>
 #include <rapidsmpf/memory/spill_manager.hpp>
 #include <rapidsmpf/rmm_resource_adaptor.hpp>
@@ -179,10 +180,14 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * See `memory_reserve_timeout_from_options()`.
      * @param allow_overbooking_by_default Overbooking policy for reservation requests
      * that don't specify one. See `allow_overbooking_by_default_from_options()`.
-     * @param max_reservation_events Maximum number of reservation event records
-     * retained between drains while recording. Further events are dropped and counted
-     * in `ReservationEventBatch::dropped_event_count`. See
+     * @param max_reservation_events Maximum number of reservation events retained
+     * between drains while recording. Further events are dropped and counted in
+     * `MemoryEventBatch::dropped_reservation_event_count`. See
      * `max_reservation_events_from_options()`.
+     * @param max_spill_events Maximum number of spill events retained between drains
+     * while recording. Further events are dropped and counted in
+     * `MemoryEventBatch::dropped_spill_event_count`. See
+     * `max_spill_events_from_options()`.
      * @return A newly constructed `BufferResource` owned by `std::shared_ptr`.
      * @throws std::runtime_error if `pinned_pool_properties` has a value but pinned
      * host memory is not supported on this system.
@@ -197,7 +202,8 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
         std::optional<std::filesystem::path> spill_directory = std::nullopt,
         Duration memory_reserve_timeout = std::chrono::milliseconds{100},
         AllowOverbooking allow_overbooking_by_default = AllowOverbooking::YES,
-        std::size_t max_reservation_events = 1000000
+        std::size_t max_reservation_events = 1000000,
+        std::size_t max_spill_events = 1000000
     );
 
     /**
@@ -398,18 +404,19 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     void set_memory_limit(MemoryType mem_type, std::int64_t limit) noexcept;
 
     /**
-     * @brief Start a new reservation event recording session.
+     * @brief Start a new memory event recording session.
      *
-     * Recording is disabled by default.
+     * Records reservation events and spill events. Recording is disabled by default.
      * While enabled, recording serializes event appends with a per-resource mutex.
      * Events are retained until they are drained or recording is stopped, but at most
-     * `max_reservation_events()` are retained at a time. Once that many are held,
-     * further events are dropped and counted in
-     * `ReservationEventBatch::dropped_event_count` until the next drain frees space.
+     * `max_reservation_events()` reservation events and `max_spill_events()` spill
+     * events are retained at a time. Once that many of a kind are held, further events
+     * of that kind are dropped and counted in `MemoryEventBatch` until the next drain
+     * frees space.
      *
      * @throws std::logic_error if recording is already active.
      */
-    void start_reservation_event_recording();
+    void start_memory_event_recording();
 
     /**
      * @brief Atomically detach and return the events recorded so far.
@@ -419,7 +426,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      *
      * @returns The events recorded since the previous drain.
      */
-    [[nodiscard]] ReservationEventBatch drain_reservation_events();
+    [[nodiscard]] MemoryEventBatch drain_memory_events();
 
     /**
      * @brief Disable recording and atomically return the final event batch.
@@ -429,7 +436,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      *
      * @returns The final events recorded by the stopped session.
      */
-    [[nodiscard]] ReservationEventBatch stop_reservation_event_recording();
+    [[nodiscard]] MemoryEventBatch stop_memory_event_recording();
 
     /**
      * @brief Returns the memory available to a new reservation, in bytes.
@@ -694,6 +701,8 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      *
      * If the Buffer already resides in the target memory type, a cheap move is performed.
      * Otherwise, the Buffer is copied to the target memory using its own CUDA stream.
+     * This primitive does not record spill or unspill events; the caller records
+     * them when the enclosing operation commits.
      *
      * @param buffer Buffer to move. Only consumed on success: if the move throws, e.g.
      * because the allocation in the target memory type or the copy fails, @p buffer and
@@ -718,6 +727,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * If none of them fits, the last memory type is overbooked if
      * `allow_overbooking_by_default()` allows it. The move may block the calling
      * thread.
+     * Staging nonempty data into device memory records an unspill on success.
      *
      * @param buffer The buffer. Must not be `nullptr`. Only consumed on success, so a
      * caller-owned `unique_ptr` is unchanged if the move throws. A temporary still
@@ -835,14 +845,25 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     }
 
     /**
-     * @brief Maximum number of reservation event records retained between drains.
+     * @brief Maximum number of reservation events retained between drains.
      *
      * See the `max_reservation_events` option.
      *
-     * @return The maximum number of retained events.
+     * @return The maximum number of retained reservation events.
      */
     [[nodiscard]] std::size_t max_reservation_events() const noexcept {
         return max_reservation_events_;
+    }
+
+    /**
+     * @brief Maximum number of spill events retained between drains.
+     *
+     * See the `max_spill_events` option.
+     *
+     * @return The maximum number of retained spill events.
+     */
+    [[nodiscard]] std::size_t max_spill_events() const noexcept {
+        return max_spill_events_;
     }
 
   private:
@@ -867,6 +888,10 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
         std::int64_t byte_delta,
         std::uint64_t expected_session = 0
     ) noexcept;
+
+    friend class SpillRecorder;
+    void record_spill(SpillCause const& cause, SpillRecorder::Move const& move) noexcept;
+
     /** @brief Private constructor, use `create()` or `from_options()`. */
     BufferResource(
         cuda::mr::any_device_resource device_mr,
@@ -878,7 +903,8 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
         std::shared_ptr<DiskResource> disk_resource,
         Duration memory_reserve_timeout,
         AllowOverbooking allow_overbooking_by_default,
-        std::size_t max_reservation_events
+        std::size_t max_reservation_events,
+        std::size_t max_spill_events
     );
 
     mutable std::mutex mutex_;
@@ -895,6 +921,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     Duration memory_reserve_timeout_;
     AllowOverbooking allow_overbooking_by_default_;
     std::size_t max_reservation_events_;
+    std::size_t max_spill_events_;
 
     std::optional<detail::RecordingSession> recording_;
     std::mutex recording_mutex_;
@@ -969,11 +996,21 @@ AllowOverbooking allow_overbooking_by_default_from_options(config::Options optio
  * @brief Get the `max_reservation_events` parameter from configuration options.
  *
  * @param options Configuration options.
- * @return The maximum number of reservation event records retained between drains.
+ * @return The maximum number of reservation events retained between drains.
  *
  * @throws std::invalid_argument If the value is negative or cannot be parsed.
  */
 std::size_t max_reservation_events_from_options(config::Options options);
+
+/**
+ * @brief Get the `max_spill_events` parameter from configuration options.
+ *
+ * @param options Configuration options.
+ * @return The maximum number of spill events retained between drains.
+ *
+ * @throws std::invalid_argument If the value is negative or cannot be parsed.
+ */
+std::size_t max_spill_events_from_options(config::Options options);
 
 
 }  // namespace rapidsmpf

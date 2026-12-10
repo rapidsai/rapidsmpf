@@ -105,12 +105,15 @@ Actor shuffler(
 
     for (auto pid : shuffler_async.local_partitions()) {
         auto chunks = shuffler_async.extract(pid);
-        co_await ch_out->send(to_message(
-            pid,
-            std::make_unique<PartitionVectorChunk>(
-                PartitionVectorChunk{.data = std::move(chunks)}
-            )
-        ));
+        co_await ch_out->send(
+            to_message(
+                pid,
+                std::make_unique<PartitionVectorChunk>(
+                    PartitionVectorChunk{.data = std::move(chunks)}
+                )
+            ),
+            reservation_context
+        );
     }
     co_await ch_out->drain(ctx->executor());
 }
