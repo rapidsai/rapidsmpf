@@ -17,6 +17,7 @@
 #include <rapidsmpf/coll/utils.hpp>
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
+#include <rapidsmpf/detail/progress_error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
@@ -253,11 +254,8 @@ class AllGather {
     bool can_extract_{false};  ///< Whether data can be extracted
     mutable std::mutex mutex_;  ///< Mutex protecting can_extract_
     std::condition_variable cv_;  ///< Notification for waiting on can_extract_
-    std::exception_ptr error_{};  ///< Progress error, guarded by `mutex_`.
-    /// @brief Set once the progress error was reported and the finished callback
-    /// returned, so that `insert()` and `insert_finished()` can rethrow the error
-    /// without taking `mutex_`, see `detail::rethrow_if_failed()`.
-    std::atomic<bool> failed_{false};
+    /// @brief Progress error, guarded by `mutex_`.
+    rapidsmpf::detail::ProgressError progress_error_{};
     detail::PostBox inserted_{};  ///< Postbox for chunks inserted by user/event loop
     detail::PostBox for_extraction_{};  ///< Postbox for chunks ready for user extraction
     ProgressThread::FunctionID function_id_{};  ///< Function ID in progress thread

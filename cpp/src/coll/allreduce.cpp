@@ -82,7 +82,7 @@ AllReduce::AllReduce(
     function_id_ = comm_->progress_thread()->add_function(
         [this]() { return event_loop(); },
         [this](std::exception_ptr error) {
-            rapidsmpf::detail::report_progress_error(
+            progress_error_.report(
                 std::move(error),
                 mutex_,
                 cv_,
@@ -90,8 +90,6 @@ AllReduce::AllReduce(
                     return phase_.load(std::memory_order_acquire)
                            == Phase::ResultAvailable;
                 },
-                error_,
-                failed_,
                 finished_callback_,
                 *comm_->logger(),
                 "allreduce"
@@ -112,7 +110,7 @@ AllReduce::~AllReduce() noexcept {
             std::lock_guard lock(mutex_);
             RAPIDSMPF_EXPECTS_FATAL(
                 phase == Phase::ResultAvailable || phase == Phase::Done
-                    || error_ != nullptr,
+                    || progress_error_.has_error(lock),
                 "Destroying AllReduce before waiting for extraction"
             );
         }
@@ -130,9 +128,9 @@ std::pair<std::unique_ptr<Buffer>, std::unique_ptr<Buffer>> AllReduce::wait_and_
 ) {
     std::unique_lock lock(mutex_);
 
-    auto const ready = [this] {
+    auto const ready = [this, &lock] {
         return phase_.load(std::memory_order_acquire) == Phase::ResultAvailable
-               || error_ != nullptr;
+               || progress_error_.has_error(lock);
     };
     if (timeout.count() < 0) {
         cv_.wait(lock, ready);
@@ -147,9 +145,7 @@ std::pair<std::unique_ptr<Buffer>, std::unique_ptr<Buffer>> AllReduce::wait_and_
         }
     }
 
-    if (error_) {
-        std::rethrow_exception(error_);
-    }
+    progress_error_.rethrow_if_error(lock);
     RAPIDSMPF_EXPECTS(
         in_buffer_ != nullptr && out_buffer_ != nullptr,
         "AllReduce::wait_and_extract can only be called once",
@@ -159,13 +155,10 @@ std::pair<std::unique_ptr<Buffer>, std::unique_ptr<Buffer>> AllReduce::wait_and_
 }
 
 bool AllReduce::is_ready() const {
-    // `error_`, not `failed_`: `failed_` is only set after the finished callback, and
-    // polling right after `wait()` threw must fail too.
     {
         std::lock_guard lock(mutex_);
-        if (error_) {
-            std::rethrow_exception(error_);
-        }
+        // Not `rethrow_if_failed()`, which lags behind `wait()`.
+        progress_error_.rethrow_if_error(lock);
     }
     return phase_.load(std::memory_order_acquire) == Phase::ResultAvailable;
 }

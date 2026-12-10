@@ -18,6 +18,7 @@
 
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
+#include <rapidsmpf/detail/progress_error.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
@@ -385,11 +386,8 @@ class Shuffler {
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     FinishedCallback finished_callback_;  ///< Called once when data can be extracted.
-    std::exception_ptr error_{};  ///< Progress error, guarded by `mutex_`.
-    /// @brief Set once the progress error was reported and the finished callback
-    /// returned, so that `insert()` and `insert_finished()` can rethrow the error
-    /// without taking `mutex_`, see `detail::rethrow_if_failed()`.
-    std::atomic<bool> failed_{false};
+    /// @brief Progress error, guarded by `mutex_`.
+    rapidsmpf::detail::ProgressError progress_error_{};
 
     class Progress;
 };

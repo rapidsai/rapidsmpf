@@ -22,6 +22,7 @@
 #endif
 
 #include <rapidsmpf/communicator/communicator.hpp>
+#include <rapidsmpf/detail/progress_error.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/progress_thread.hpp>
@@ -230,11 +231,8 @@ class AllReduce {
 
     mutable std::mutex mutex_;  ///< Mutex for synchronization
     mutable std::condition_variable cv_;  ///< Condition variable for waiting
-    std::exception_ptr error_{};  ///< Progress error, guarded by `mutex_`.
-    /// @brief Set once the progress error was reported and the finished callback
-    /// returned, see `detail::report_progress_error()`. Nothing checks it, since an
-    /// `AllReduce` has no insertions after construction.
-    std::atomic<bool> failed_{false};
+    /// @brief Progress error, guarded by `mutex_`.
+    rapidsmpf::detail::ProgressError progress_error_{};
 
     Rank logical_rank_{-1};
     Rank nearest_pow2_{0};
