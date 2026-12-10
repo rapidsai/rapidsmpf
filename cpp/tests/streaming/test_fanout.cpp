@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <atomic>
 #include <iostream>
 #include <sstream>
 #include <unordered_set>
@@ -32,12 +33,20 @@ using rapidsmpf::streaming::actor::FanoutPolicy;
 
 /**
  * @brief Helper to make a sequence of Message<int> with values [0, n).
+ *
+ * @param n Number of messages.
+ * @param copy_counter If not null, incremented on every message copy.
  */
-std::vector<Message> make_int_inputs(int n) {
+std::vector<Message> make_int_inputs(int n, std::atomic<int>* copy_counter = nullptr) {
     std::vector<Message> inputs;
     inputs.reserve(n);
 
-    Message::Callbacks callbacks{.copy = [](Message const& msg, MemoryReservation&) {
+    Message::Callbacks callbacks{.copy = [copy_counter](
+                                             Message const& msg, MemoryReservation&
+                                         ) {
+        if (copy_counter != nullptr) {
+            copy_counter->fetch_add(1, std::memory_order_relaxed);
+        }
         return Message{
             msg.sequence_number(),
             std::make_unique<int>(msg.get<int>()),
@@ -662,13 +671,87 @@ TEST_P(StreamingFanoutWithMemType, OutputsInDestMemType) {
 
     for (int c = 0; c < num_out_chs; ++c) {
         SCOPED_TRACE("channel " + std::to_string(c));
-        // all messages should be in the destination memory type
+        ASSERT_EQ(outs[c].size(), 100);
         EXPECT_TRUE(std::ranges::all_of(outs[c], [&](const Message& m) {
-            auto const cd = m.content_description();
-            return cd.principal_memory_type() == dest_mem_type
-                   && cd.content_size() == 1024 * sizeof(int);
+            return m.content_description().content_size() == 1024 * sizeof(int);
         }));
     }
+    // Copies are allocated in the destination memory type. The original message may be
+    // moved to (at most) one channel instead of copied, so at least num_out_chs - 1
+    // instances of every message must be in the destination memory type.
+    for (std::size_t i = 0; i < 100; ++i) {
+        SCOPED_TRACE("message " + std::to_string(i));
+        int n_in_dest = 0;
+        for (int c = 0; c < num_out_chs; ++c) {
+            n_in_dest += outs[c][i].content_description().principal_memory_type()
+                         == dest_mem_type;
+        }
+        EXPECT_GE(n_in_dest, num_out_chs - 1);
+    }
+}
+
+class StreamingFanoutMoves : public BaseStreamingFixture,
+                             public ::testing::WithParamInterface<int> {
+  public:
+    void SetUp() override {
+        if (GlobalEnvironment->type() != TestEnvironmentType::SINGLE) {
+            GTEST_SKIP() << "Skipping test in non-single communicator mode";
+        }
+        SetUpWithThreads(GetParam());
+    }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    StreamingFanoutMoves,
+    StreamingFanoutMoves,
+    ::testing::Values(1, 4),
+    [](testing::TestParamInfo<int> const& info) {
+        return "nthreads_" + std::to_string(info.param);
+    }
+);
+
+// When channels are consumed one after another, the last channel reaches every message
+// after the others have finished with it, so the unbounded fanout moves the original to
+// it instead of copying.
+TEST_P(StreamingFanoutMoves, UnboundedMovesToLastConsumer) {
+    constexpr int num_msgs = 100;
+    constexpr int num_out_chs = 4;
+    std::atomic<int> copies{0};
+    auto inputs = make_int_inputs(num_msgs, &copies);
+
+    std::vector<std::vector<Message>> outs(num_out_chs);
+    {
+        std::vector<Actor> actors;
+
+        auto in = ctx->create_channel();
+        actors.push_back(actor::push_to_channel(ctx, in, std::move(inputs)));
+
+        std::vector<std::shared_ptr<Channel>> out_chs;
+        for (int i = 0; i < num_out_chs; ++i) {
+            out_chs.emplace_back(ctx->create_channel());
+        }
+
+        actors.push_back(actor::fanout(ctx, in, out_chs, FanoutPolicy::UNBOUNDED));
+        actors.push_back(
+            many_input_sink(ctx, out_chs, ConsumePolicy::CHANNEL_ORDER, outs)
+        );
+
+        run_actor_network(std::move(actors));
+    }
+
+    std::vector<int> expected(num_msgs);
+    std::iota(expected.begin(), expected.end(), 0);
+    for (int c = 0; c < num_out_chs; ++c) {
+        SCOPED_TRACE("channel " + std::to_string(c));
+        std::vector<int> actual;
+        std::ranges::transform(outs[c], std::back_inserter(actual), [](const Message& m) {
+            return m.get<int>();
+        });
+        EXPECT_EQ(expected, actual);
+    }
+
+    EXPECT_GE(copies.load(), (num_out_chs - 1) * num_msgs);
+    EXPECT_LT(copies.load(), num_out_chs * num_msgs);
 }
 
 // An unbounded fanout purges a staged message whose spill failed after every output

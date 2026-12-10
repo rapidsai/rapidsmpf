@@ -47,7 +47,8 @@ enum class FanoutPolicy : std::uint8_t {
  * them to all output channels according to the selected fanout policy, see
  * ::FanoutPolicy.
  *
- * Each output channel receives a deep copy of the same message.
+ * Each output channel receives its own instance of every message: a deep copy, except
+ * that the original message may be moved (instead of copied) to one of the channels.
  *
  * @param ctx The actor context to use.
  * @param ch_in Input channel from which messages are received.

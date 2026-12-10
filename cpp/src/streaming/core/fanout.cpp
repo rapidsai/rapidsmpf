@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <utility>
@@ -126,36 +127,57 @@ Actor bounded_fanout(
  * the recv task. There is one recv task that receives messages from the input channel,
  * and there are N send tasks that send messages to the output channels.
  *
- * Main task operation:
- * - There is a shared deque of cached messages, and a vector that indicates the next
- * index of the message to be sent to each output channel.
- * - All shared resources are protected by a mutex. There are two condition variables
- * where:
- *   - recv task notifies send tasks when new messages are cached
- *   - send tasks notify recv task when they have completed sending messages
- * - Recv task awaits until the number of cached messages at least one send task has
- * completed sending all the cached messages. It will then pull a message from the input
- * channel, cache it, and notify the send tasks about the new messages. recv task
- * continues this process until the input channel is fully consumed.
- * - Each send task awaits until there are more cached messages to send. When the new
- * messages available noitification is received, it will continue to copy and send cached
- * messages, starting from the index of the last sent message, to the end of the cached
- * messages (as it last observed). Then it updates the last completed message index and
- * notifies the recv task. This process continues until the recv task notifies that the
- * input channel is fully consumed.
+ * Shared state (protected by `mtx`):
+ * - `staged`: a deque of staged messages, ordered by message ID. Each entry holds the ID
+ *   of the message in `spillable_msgs`, and a `remaining` count of live output channels
+ *   that have not yet finished sending that message.
+ * - `n_active_channels`: the number of live output channels. New messages start with
+ *   `remaining = n_active_channels`.
  *
- * Additional considerations:
- * - In the recv task loop, it also identifies the lowest completed message index by all
- * send tasks. Message upto this index are no longer needed, and are released from the
- * cached messages deque.
- * - When a send task fails to send a message, this means the channel may have been
- * prematurely shut down. In this case, it sets a sential value to mark it as invalid.
- * Recv task will filter out channels with the invalid sentinel value.
- * - There are two RAII helpers to ensure that the notification mechanisms are properly
- * cleaned up when the unbounded fanout state goes out of scope/ encounters an error.
+ * Each send task keeps a local cursor, the ID of the last message it sent, and repeatedly:
+ * 1. Under the lock, takes all its unsent messages as a batch. Messages with
+ *    `remaining == 1` are marked to be moved: every other live channel has already
+ *    finished with them, so no one else will read them again. Nothing is decremented.
+ * 2. Without the lock, sends the batch. Messages marked to be moved are extracted from
+ *    `spillable_msgs` and sent without a copy; all others are deep-copied.
+ * 3. Under the lock, decrements `remaining` for every message in the batch. Because
+ *    copying channels decrement only after their copy has completed, `remaining == 1`
+ *    guarantees that extracting cannot race a concurrent copy. If two channels copy the
+ *    same message concurrently, neither moves it, and the one that brings `remaining` to
+ *    0 extracts and drops the original. Fully consumed entries are popped from the front
+ *    of `staged` (zeros only ever form a prefix).
  *
+ * Moving is best-effort: no send task ever waits on another channel's progress, because
+ * that would couple output channels to each other's consumers.
+ *
+ * The recv task waits until some live channel has finished the newest staged message
+ * (`staged.back().remaining < n_active_channels`), or nothing is staged, and then pulls
+ * the next message from the input channel.
+ *
+ * When a send task exits (normally, on a failed send, or on an exception), it decrements
+ * `remaining` for every message it has not finished and decrements `n_active_channels`.
+ * When no channels are live, the recv task stops.
  */
 struct UnboundedFanout {
+    using MessageId = SpillableMessages::MessageId;
+
+    /// @brief A message staged for the output channels.
+    struct StagedMessage {
+        /// @brief ID of the message in `spillable_msgs`.
+        MessageId id;
+        /// @brief Number of live channels that have not yet finished this message.
+        std::size_t remaining;
+    };
+
+    /// @brief A message in a send task's in-flight batch.
+    struct BatchItem {
+        MessageId id;
+        /// @brief Whether this channel is the last consumer and moves the message.
+        bool move;
+        /// @brief Whether this channel has extracted the message from `spillable_msgs`.
+        bool extracted{false};
+    };
+
     /**
      * @brief Constructor.
      *
@@ -163,11 +185,11 @@ struct UnboundedFanout {
      * received messages first (LIFO), and registers a spill function for it with the
      * buffer resource's spill manager.
      *
-     * @param buffer_resource The buffer resource to register the spill function with.
+     * @param buf_res The buffer resource to register the spill function with.
      * @param num_channels The number of output channels.
      */
     UnboundedFanout(std::shared_ptr<BufferResource> buf_res, std::size_t num_channels)
-        : per_ch_processed(num_channels, 0),
+        : n_active_channels{num_channels},
           br{std::move(buf_res)},
           spillable_msgs{SpillableMessages::SpillOrder::LATEST_FIRST} {
         spill_function_id = br->spill_manager().add_spill_function(
@@ -196,120 +218,202 @@ struct UnboundedFanout {
     UnboundedFanout& operator=(UnboundedFanout&&) = delete;
 
     /**
-     * @brief Sentinel value indicating that the index is invalid. This is set when a
-     * failure occurs during send tasks. process input task will filter out messages with
-     * this index.
+     * @brief Whether a channel has sent every staged message. Requires `mtx`.
+     *
+     * @param last_sent ID of the last message the channel sent, if any.
      */
-    static constexpr std::size_t InvalidIdx = std::numeric_limits<std::size_t>::max();
+    [[nodiscard]] bool caught_up(std::optional<MessageId> last_sent) const {
+        return staged.empty() || (last_sent.has_value() && staged.back().id <= *last_sent);
+    }
 
     /**
-     * @brief RAII helper class to set a channel index to invalid and notify the process
-     * input task to check if it should break.
+     * @brief Iterator to the first staged message a channel has not sent. Requires `mtx`.
+     *
+     * @param last_sent ID of the last message the channel sent, if any.
      */
-    struct SetChannelIdxInvalidAtExit {
-        UnboundedFanout* fanout;
-        std::size_t& self_next_idx;
+    [[nodiscard]] auto first_unsent(std::optional<MessageId> last_sent) {
+        if (!last_sent.has_value()) {
+            return staged.begin();
+        }
+        return std::ranges::upper_bound(staged, *last_sent, {}, &StagedMessage::id);
+    }
 
-        ~SetChannelIdxInvalidAtExit() {
-            coro::sync_wait(set_channel_idx_invalid());
+    /**
+     * @brief Mark a staged message as finished by one channel. Requires `mtx`.
+     *
+     * If this was the last channel needing the message and it did not extract the
+     * message itself, the message is extracted and dropped.
+     *
+     * @param entry The staged message.
+     * @param extracted_by_caller Whether the calling channel already extracted it.
+     */
+    void finish_message(StagedMessage& entry, bool extracted_by_caller) {
+        RAPIDSMPF_EXPECTS(
+            entry.remaining > 0, "staged message finished too often", std::logic_error
+        );
+        if (--entry.remaining == 0 && !extracted_by_caller) {
+            spillable_msgs.discard(entry.id);
+        }
+    }
+
+    /**
+     * @brief Pop fully consumed messages from the front of `staged`. Requires `mtx`.
+     */
+    void pop_finished() {
+        while (!staged.empty() && staged.front().remaining == 0) {
+            staged.pop_front();
+        }
+    }
+
+    /**
+     * @brief Mark every message of a fully sent batch as finished. Requires `mtx`.
+     *
+     * The batch is a contiguous range of `staged`: entries are only appended at the back,
+     * and none of these can be popped while this channel has not finished them.
+     *
+     * @param batch The batch.
+     */
+    void commit_batch(std::span<BatchItem const> batch) {
+        if (batch.empty()) {
+            return;
+        }
+        auto it = std::ranges::lower_bound(staged, batch.front().id, {}, &StagedMessage::id);
+        for (auto const& item : batch) {
+            RAPIDSMPF_EXPECTS(
+                it != staged.end() && it->id == item.id,
+                "staged message not found",
+                std::logic_error
+            );
+            finish_message(*it, item.extracted);
+            ++it;
+        }
+        pop_finished();
+    }
+
+    /**
+     * @brief Remove a channel: finish every message it has not finished. Requires `mtx`.
+     *
+     * @param last_sent ID of the last message the channel committed, if any.
+     * @param batch The channel's in-flight batch (possibly partially sent), used to skip
+     * extracting messages the channel already extracted.
+     */
+    void release_channel(
+        std::optional<MessageId> last_sent, std::span<BatchItem const> batch
+    ) {
+        auto b = batch.begin();
+        for (auto it = first_unsent(last_sent); it != staged.end(); ++it) {
+            while (b != batch.end() && b->id < it->id) {
+                ++b;
+            }
+            bool const extracted = b != batch.end() && b->id == it->id && b->extracted;
+            finish_message(*it, extracted);
+        }
+        pop_finished();
+        --n_active_channels;
+    }
+
+    /**
+     * @brief RAII helper that removes a send task's channel exactly once, and notifies
+     * the recv task to re-check whether it should pull more data or stop.
+     */
+    struct ReleaseChannelAtExit {
+        UnboundedFanout* fanout;
+        std::optional<MessageId> const& last_sent;
+        std::vector<BatchItem> const& batch;
+        bool released{false};
+
+        ~ReleaseChannelAtExit() {
+            coro::sync_wait(release());
         }
 
-        Actor set_channel_idx_invalid() {
-            if (self_next_idx != InvalidIdx) {
-                {
-                    auto lock = co_await fanout->mtx.scoped_lock();
-                    self_next_idx = InvalidIdx;
-                }
-                co_await fanout->request_data.notify_one();
+        Actor release() {
+            if (released) {
+                co_return;
             }
+            released = true;
+            {
+                auto lock = co_await fanout->mtx.scoped_lock();
+                fanout->release_channel(last_sent, batch);
+            }
+            co_await fanout->request_data.notify_one();
         }
     };
 
     /**
-     * @brief Send messages to multiple output channels.
+     * @brief Send staged messages to an output channel.
      *
      * @param ctx The context to use.
-     * @param self_next_idx Next index to send for the current channel (passed by ref
-     * because it needs to be updated)
      * @param ch_out The output channel to send messages to.
      * @param reservation_context Opaque telemetry attribution token for message copies
      * and the messages sent to the output channels.
      * @return A coroutine representing the task.
      */
     Actor send_task(
-        Context& ctx,
-        std::size_t& self_next_idx,
-        std::shared_ptr<Channel> ch_out,
-        ReservationContext reservation_context
+        Context& ctx, std::shared_ptr<Channel> ch_out, ReservationContext reservation_context
     ) {
         ShutdownAtExit ch_shutdown{ch_out};
-        SetChannelIdxInvalidAtExit set_ch_idx_invalid{
-            .fanout = this, .self_next_idx = self_next_idx
-        };
+        // ID of the last message this channel committed. Empty until the first commit.
+        std::optional<MessageId> last_sent;
+        std::vector<BatchItem> batch;
+        ReleaseChannelAtExit release{.fanout = this, .last_sent = last_sent, .batch = batch};
         co_await ctx.executor()->schedule();
 
-        std::size_t n_available_messages = 0;
-        std::vector<SpillableMessages::MessageId> msg_ids_to_send;
         while (true) {
             {
                 auto lock = co_await mtx.scoped_lock();
                 co_await data_ready.wait(lock, [&] {
-                    // irrespective of no_more_input, update the end_idx to the total
-                    // number of messages
-                    n_available_messages = recv_msg_ids.size();
-                    return no_more_input || self_next_idx < n_available_messages;
+                    return no_more_input || !caught_up(last_sent);
                 });
-                if (no_more_input && self_next_idx == n_available_messages) {
+                if (caught_up(last_sent)) {
                     // no more messages will be received, and all messages have been sent
                     break;
                 }
-                // copy msg ids to send under the lock
-                msg_ids_to_send.reserve(n_available_messages - self_next_idx);
-                std::ranges::copy(
-                    std::ranges::drop_view(
-                        recv_msg_ids, safe_cast<std::ptrdiff_t>(self_next_idx)
-                    ),
-                    std::back_inserter(msg_ids_to_send)
-                );
+                // Take all unsent messages. A message with remaining == 1 is needed only
+                // by this channel: every other live channel has already finished with it
+                // (copying channels decrement only after their copy completed), so it is
+                // safe to extract and move it. Nothing is decremented here.
+                for (auto it = first_unsent(last_sent); it != staged.end(); ++it) {
+                    batch.push_back({.id = it->id, .move = it->remaining == 1});
+                }
             }
 
-            for (auto const msg_id : msg_ids_to_send) {
-                auto const cd = spillable_msgs.get_content_description(msg_id);
-                // Reserve memory for the output using the input message's memory type, or
-                // a lower-priority type if needed.
-                auto const mem_types =
-                    preference_leq(cd.principal_memory_type(), MEMORY_TYPES);
-                auto res = ctx.br()->reserve_or_fail(
-                    cd.content_size(), mem_types, reservation_context
-                );
-                if (!co_await ch_out->send(
-                        spillable_msgs.copy(msg_id, res), reservation_context
-                    ))
-                {
+            for (auto& item : batch) {
+                Message msg;
+                if (item.move) {
+                    msg = spillable_msgs.extract(item.id);
+                    item.extracted = true;
+                } else {
+                    auto const cd = spillable_msgs.get_content_description(item.id);
+                    // Reserve memory for the output using the input message's memory
+                    // type, or a lower-priority type if needed.
+                    auto const mem_types =
+                        preference_leq(cd.principal_memory_type(), MEMORY_TYPES);
+                    auto res = ctx.br()->reserve_or_fail(
+                        cd.content_size(), mem_types, reservation_context
+                    );
+                    msg = spillable_msgs.copy(item.id, res);
+                }
+                if (!co_await ch_out->send(std::move(msg), reservation_context)) {
                     // Failed to send message. Could be that the channel is shut down.
-                    // So we need to abort the send task, and notify the process input
-                    // task
-                    co_await set_ch_idx_invalid.set_channel_idx_invalid();
+                    // Release this channel so the remaining messages are not held for it.
+                    co_await release.release();
                     co_return;
                 }
             }
-            msg_ids_to_send.clear();
 
-            // now next_idx can be updated to end_idx, and if !no_more_input, we need to
-            // request the recv task for more data
-            auto lock = co_await mtx.scoped_lock();
-            self_next_idx = n_available_messages;
-            if (self_next_idx == recv_msg_ids.size()) {
-                if (no_more_input) {
-                    // no more messages will be received, and all messages have been sent
-                    break;
-                } else {
-                    // request more data from the input channel
-                    lock.unlock();
-                    co_await request_data.notify_one();
-                }
+            bool request_more = false;
+            {
+                auto lock = co_await mtx.scoped_lock();
+                commit_batch(batch);
+                last_sent = batch.back().id;
+                batch.clear();
+                request_more = !no_more_input && caught_up(last_sent);
+            }
+            if (request_more) {
+                co_await request_data.notify_one();
             }
         }
+        co_await release.release();
         co_await ch_out->drain(ctx.executor());
     }
 
@@ -335,42 +439,23 @@ struct UnboundedFanout {
     };
 
     /**
-     * @brief Wait for a data request from the send tasks.
+     * @brief Wait until a send task needs more data, or all send tasks have exited.
      *
-     * @return A minmax pair of `per_ch_processed` values. min is index of the last
-     * completed message index + 1 and max is the index of the latest processed message
-     * index + 1. If both are InvalidIdx, it means that all send tasks are in an invalid
-     * state.
+     * @return Whether any output channel is still live.
      */
-    auto wait_for_data_request() -> coro::task<std::pair<std::size_t, std::size_t>> {
-        std::size_t per_ch_processed_min = InvalidIdx;
-        std::size_t per_ch_processed_max = InvalidIdx;
-
+    auto wait_for_data_request() -> coro::task<bool> {
         auto lock = co_await mtx.scoped_lock();
         co_await request_data.wait(lock, [&] {
-            auto filtered_view = std::ranges::filter_view(
-                per_ch_processed, [](std::size_t idx) { return idx != InvalidIdx; }
-            );
-
-            auto it = std::ranges::begin(filtered_view);  // advance to first valid idx
-            auto end = std::ranges::end(filtered_view);
-            if (it == end) {
-                // no valid indices, so all send tasks are in an invalid state
-                return true;
-            }
-
-            auto [min_it, max_it] = std::minmax_element(it, end);
-            per_ch_processed_min = *min_it;
-            per_ch_processed_max = *max_it;
-
-            return per_ch_processed_max == recv_msg_ids.size();
+            // Some live channel has finished the newest staged message when its
+            // remaining count is below the number of live channels.
+            return n_active_channels == 0 || staged.empty()
+                   || staged.back().remaining < n_active_channels;
         });
-
-        co_return std::make_pair(per_ch_processed_min, per_ch_processed_max);
+        co_return n_active_channels > 0;
     }
 
     /**
-     * @brief Process input messages and notify send tasks to copy & send messages.
+     * @brief Receive input messages, stage them, and notify send tasks.
      *
      * @param ctx The context to use.
      * @param ch_in The input channel to receive messages from.
@@ -386,45 +471,36 @@ struct UnboundedFanout {
         SetInputDoneAtExit set_input_done{.fanout = this};
         co_await ctx.executor()->schedule();
 
-        // index of the first message to purge
-        std::size_t purge_idx = 0;
-
         // no_more_input is only set by this task, so reading without lock is safe here
         while (!no_more_input) {
-            auto [per_ch_processed_min, per_ch_processed_max] =
-                co_await wait_for_data_request();
-            if (per_ch_processed_min == InvalidIdx && per_ch_processed_max == InvalidIdx)
-            {
+            if (!co_await wait_for_data_request()) {
+                // all output channels are gone
                 break;
             }
 
-            // receive a message from the input channel
             auto msg = co_await ch_in->receive();
 
             {
                 auto lock = co_await mtx.scoped_lock();
                 if (msg.empty()) {
                     no_more_input = true;
-                } else {
+                } else if (n_active_channels > 0) {
                     // To make staged input messages spillable, we insert them into this
                     // fanout's LIFO spillable_messages_ container while they are in
                     // transit.
-                    recv_msg_ids.emplace_back(
-                        spillable_msgs.insert(std::move(msg), reservation_context)
+                    auto const id = spillable_msgs.insert(std::move(msg), reservation_context);
+                    RAPIDSMPF_EXPECTS(
+                        staged.empty() || id > staged.back().id,
+                        "staged message IDs must be increasing",
+                        std::logic_error
                     );
+                    staged.push_back({.id = id, .remaining = n_active_channels});
                 }
+                // else: all output channels are gone; drop the message.
             }
 
             // notify send_tasks to copy & send messages
             co_await data_ready.notify_all();
-
-            // Reset messages that are no longer needed, so that they release the memory.
-            // However the deque is not resized. This guarantees that the indices are not
-            // invalidated.
-            while (purge_idx < per_ch_processed_min) {
-                spillable_msgs.discard(recv_msg_ids[purge_idx]);
-                purge_idx++;
-            }
         }
 
         co_await ch_in->drain(ctx.executor());
@@ -441,13 +517,12 @@ struct UnboundedFanout {
     /// @brief set to true when the input channel is fully consumed
     bool no_more_input{false};
 
-    /// @brief messages received from the input channel. Using a deque to avoid
-    /// invalidating references by reallocations.
-    std::deque<SpillableMessages::MessageId> recv_msg_ids;
+    /// @brief Staged messages, ordered by ID. Fully consumed entries are popped from the
+    /// front.
+    std::deque<StagedMessage> staged;
 
-    /// @brief number of messages processed for each channel (ie. next index to send for
-    /// each channel)
-    std::vector<std::size_t> per_ch_processed;
+    /// @brief Number of output channels whose send task has not exited.
+    std::size_t n_active_channels;
 
     std::shared_ptr<BufferResource> br;
     /// @brief Staged messages, spilled latest-first.
@@ -485,9 +560,9 @@ Actor unbounded_fanout(
     tasks.reserve(chs_out.size() + 1);
 
     for (std::size_t i = 0; i < chs_out.size(); i++) {
-        tasks.emplace_back(executor.schedule(fanout.send_task(
-            *ctx, fanout.per_ch_processed[i], std::move(chs_out[i]), reservation_context
-        )));
+        tasks.emplace_back(executor.schedule(
+            fanout.send_task(*ctx, std::move(chs_out[i]), reservation_context)
+        ));
     }
     tasks.emplace_back(
         executor.schedule(fanout.recv_task(*ctx, std::move(ch_in), reservation_context))
