@@ -3,9 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <ucp/api/ucp.h>
@@ -14,6 +21,7 @@
 #include <rapidsmpf/communicator/ucxx.hpp>
 
 #include "communicator/ucxx_internal.hpp"
+#include "environment.hpp"
 
 namespace {
 
@@ -73,6 +81,52 @@ TEST(UCXXLifetimeTest, ReleasesWorkerAndContextWhenCommunicatorIsDestroyed) {
     EXPECT_TRUE(weak_resources.expired());
     EXPECT_TRUE(weak_worker.expired());
     EXPECT_TRUE(weak_context.expired());
+}
+
+TEST(UCXXTeardownTest, DoesNotWaitForPeerWithIncompleteSend) {
+    auto comm = GlobalEnvironment->new_comm();
+    if (comm == nullptr || comm->nranks() < 2) {
+        GTEST_SKIP() << "Requires a dedicated communicator with at least 2 ranks";
+    }
+    auto const rank = comm->rank();
+    if (rank != 0) {
+        // Too large to be sent eagerly, so the send cannot complete before rank 0
+        // receives it, which it never does.
+        auto future = comm->send(
+            std::make_unique<std::vector<std::uint8_t>>(64 << 20), 0, rapidsmpf::Tag{0, 0}
+        );
+        // Give the send time to reach rank 0.
+        std::this_thread::sleep_for(std::chrono::milliseconds{200});
+        // Dropping the future in flight aborts the communicator locally.
+        future.reset();
+        comm.reset();
+    }
+    GlobalEnvironment->barrier();
+    if (rank == 0) {
+        // Destroying the communicator closes the endpoint to a peer that is gone, which
+        // must not wait for it. Abort instead of hanging if it does.
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool destroyed = false;
+        std::thread watchdog([&] {
+            std::unique_lock lock(mutex);
+            if (!cv.wait_for(lock, std::chrono::seconds{60}, [&] { return destroyed; })) {
+                std::fprintf(
+                    stderr, "destroying the communicator did not return within 60 s\n"
+                );
+                std::fflush(nullptr);
+                std::_Exit(EXIT_FAILURE);
+            }
+        });
+        comm.reset();
+        {
+            std::lock_guard lock(mutex);
+            destroyed = true;
+        }
+        cv.notify_one();
+        watchdog.join();
+    }
+    GlobalEnvironment->barrier();
 }
 
 }  // namespace

@@ -199,6 +199,12 @@ class UCXX final : public Communicator {
         std::shared_ptr<Logger> logger
     );
 
+    /**
+     * @brief Destroy the communicator.
+     *
+     * Closes the endpoints to all ranks, waiting at most 5 seconds for them. An endpoint
+     * whose close does not complete in time, e.g., because its peer is gone, is leaked.
+     */
     ~UCXX() noexcept override;
 
     /**

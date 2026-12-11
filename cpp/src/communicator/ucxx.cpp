@@ -458,6 +458,54 @@ class SharedResources {
     }
 
     /**
+     * @brief Close all endpoints, waiting at most `timeout` for them.
+     *
+     * Submits the close of every endpoint at once and progresses the worker until all
+     * closes completed or `timeout` expired. Destroying an endpoint whose close was
+     * submitted doesn't wait for the close again.
+     *
+     * Without UCX endpoint error handling, a close may never complete, e.g., when the
+     * peer destroyed its endpoint while one of its sends to this rank was incomplete.
+     * Such an endpoint is leaked.
+     *
+     * @param timeout The maximum time to wait for all closes.
+     * @return The number of endpoints whose close did not complete in time.
+     */
+    std::size_t close_endpoints(std::chrono::nanoseconds timeout) {
+        std::vector<std::shared_ptr<::ucxx::Endpoint>> endpoints;
+        {
+            std::lock_guard<std::mutex> lock(endpoints_mutex_);
+            for (auto const& [handle, endpoint] : endpoints_) {
+                endpoints.push_back(endpoint);
+            }
+            for (auto const& [rank, endpoint] : rank_to_endpoint_) {
+                if (!contains(endpoints, endpoint)) {
+                    endpoints.push_back(endpoint);
+                }
+            }
+        }
+        std::vector<std::shared_ptr<::ucxx::Request>> closes;
+        for (auto const& endpoint : endpoints) {
+            // `nullptr` if the endpoint is already closed or closing.
+            std::shared_ptr<::ucxx::Request> close = endpoint->closeBuilder().build();
+            if (close != nullptr) {
+                closes.push_back(std::move(close));
+            }
+        }
+        auto const deadline = std::chrono::steady_clock::now() + timeout;
+        auto pending = [&closes] {
+            return std::ranges::count_if(closes, [](auto const& c) {
+                return !c->isCompleted();
+            });
+        };
+        while (pending() > 0 && std::chrono::steady_clock::now() < deadline) {
+            progress_worker();
+            std::this_thread::yield();
+        }
+        return safe_cast<std::size_t>(pending());
+    }
+
+    /**
      * @brief Gets the listener address for a specific rank.
      *
      * Returns the listener address associated with the specified rank.
@@ -1902,6 +1950,9 @@ namespace {
 /// @brief How long `~UCXX()` waits for the cancellation of each endpoint's requests.
 constexpr auto cancel_inflight_period = std::chrono::milliseconds{100};
 
+/// @brief How long `~UCXX()` waits for the close of all endpoints.
+constexpr auto close_endpoints_timeout = std::chrono::seconds{5};
+
 /**
  * @brief The in-flight communication of a destroyed UCXX future.
  *
@@ -1967,6 +2018,22 @@ UCXX::~UCXX() noexcept {
         [this] { shared_resources_->cancel_inflight_requests(cancel_inflight_period); },
         [this] { shared_resources_->progress_worker(); }
     );
+    // Also before stopping the progress thread: without it, destroying an endpoint
+    // waits for its close without a bound.
+    try {
+        auto const not_closed =
+            shared_resources_->close_endpoints(close_endpoints_timeout);
+        if (not_closed > 0) {
+            log->warn(
+                not_closed,
+                " endpoint(s) did not close within ",
+                close_endpoints_timeout.count(),
+                " s, leaking them"
+            );
+        }
+    } catch (...) {
+        // Best effort, the endpoints close when destroyed instead.
+    }
     shared_resources_->get_worker()->stopProgressThread();
 }
 
