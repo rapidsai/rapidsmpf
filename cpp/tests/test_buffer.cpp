@@ -33,11 +33,35 @@ using namespace rapidsmpf;
 
 namespace {
 
-// unlike MemcpyAsync, MemsetAsync does not transparently handle host ptrs on all
-// architectures.
+struct HostMemsetArgs {
+    void* ptr;
+    std::size_t size;
+    std::uint8_t value;
+};
+
+void CUDART_CB host_memset(void* data) {
+    std::unique_ptr<HostMemsetArgs> args{static_cast<HostMemsetArgs*>(data)};
+    std::memset(args->ptr, args->value, args->size);
+}
+
 void checked_memset(
-    void* ptr, std::size_t size, std::uint8_t value, cuda::stream_ref stream
+    void* ptr,
+    std::size_t size,
+    std::uint8_t value,
+    cuda::stream_ref stream,
+    MemoryType mem_type
 ) {
+    if (mem_type == MemoryType::HOST) {
+        // Pageable host pointers need not be registered with CUDA. Enqueue the
+        // host write in stream order without probing the pointer with CUDA.
+        auto* args = new HostMemsetArgs{ptr, size, value};
+        auto const status = cudaLaunchHostFunc(stream.get(), host_memset, args);
+        if (status != cudaSuccess) {
+            delete args;
+            RAPIDSMPF_CUDA_TRY(status);
+        }
+        return;
+    }
     if (cuda::is_device_accessible(ptr, rmm::get_current_cuda_device().value())) {
         RAPIDSMPF_CUDA_TRY(cudaMemsetAsync(ptr, value, size, stream.get()));
     } else {
@@ -156,16 +180,19 @@ TEST_P(BufferRebindStreamTest, RebindStreamSynchronizesCorrectly) {
     EXPECT_EQ(buffer1->mem_type(), mem_type);
 
     buffer1->write_access([&](std::byte* ptr, cuda::stream_ref stream) {
-        checked_memset(ptr, test_size, 0xAB, stream);
+        checked_memset(ptr, test_size, 0xAB, stream, mem_type);
     });
 
     buffer1->rebind_stream(stream2);
     EXPECT_EQ(buffer1->stream().get(), stream2.get());
 
     buffer1->write_access([&](std::byte* ptr, cuda::stream_ref stream) {
-        checked_memset(ptr, test_size / 2, 0xCD, stream);
+        checked_memset(ptr, test_size / 2, 0xCD, stream, mem_type);
     });
 
+    if (mem_type == MemoryType::HOST) {
+        stream2.sync();  // CUDA may copy between pageable host buffers synchronously.
+    }
     std::vector<std::uint8_t> result(test_size);
     RAPIDSMPF_CUDA_TRY(
         cuda_memcpy_async(result.data(), buffer1->data(), test_size, stream2)
@@ -192,21 +219,24 @@ TEST_P(BufferRebindStreamTest, MultipleRebinds) {
     EXPECT_EQ(buffer->mem_type(), mem_type);
 
     buffer->write_access([&](std::byte* ptr, cuda::stream_ref stream) {
-        checked_memset(ptr, test_size, 0x11, stream);
+        checked_memset(ptr, test_size, 0x11, stream, mem_type);
     });
 
     buffer->rebind_stream(stream2);
     EXPECT_EQ(buffer->stream().get(), stream2.get());
     buffer->write_access([&](std::byte* ptr, cuda::stream_ref stream) {
-        checked_memset(ptr, test_size / 2, 0x22, stream);
+        checked_memset(ptr, test_size / 2, 0x22, stream, mem_type);
     });
 
     buffer->rebind_stream(stream1);
     EXPECT_EQ(buffer->stream().get(), stream1.get());
     buffer->write_access([&](std::byte* ptr, cuda::stream_ref stream) {
-        checked_memset(ptr + test_size / 2, test_size / 2, 0x33, stream);
+        checked_memset(ptr + test_size / 2, test_size / 2, 0x33, stream, mem_type);
     });
 
+    if (mem_type == MemoryType::HOST) {
+        stream1.sync();  // CUDA may copy between pageable host buffers synchronously.
+    }
     std::vector<std::uint8_t> result(test_size);
     RAPIDSMPF_CUDA_TRY(
         cuda_memcpy_async(result.data(), buffer->data(), test_size, stream1)
