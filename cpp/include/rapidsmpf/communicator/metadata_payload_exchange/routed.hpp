@@ -158,7 +158,7 @@ class RoutedMetadataPayloadExchange {
      *
      * @throw std::invalid_argument if the destination is not a peer or the message's
      * payload is not in `sendable_memory_types()` of its destination.
-     * @throw std::overflow_error if the exchange has sent 2^32 messages.
+     * @throw std::overflow_error if the exchange would exceed 2^32 sent messages.
      */
     void send(std::unique_ptr<Message> message);
 
@@ -171,7 +171,7 @@ class RoutedMetadataPayloadExchange {
      *
      * @throw std::invalid_argument if a destination is not a peer or a message's
      * payload is not in `sendable_memory_types()` of its destination.
-     * @throw std::overflow_error if the exchange has sent 2^32 messages.
+     * @throw std::overflow_error if the exchange would exceed 2^32 sent messages.
      */
     void send(std::vector<std::unique_ptr<Message>>&& messages);
 
@@ -189,7 +189,8 @@ class RoutedMetadataPayloadExchange {
      * memory type the route cannot write into.
      * @throws std::runtime_error If the receive buffer allocator returns `nullptr` with
      * `AllocationMode::MUST_SUCCEED`.
-     * @throws std::logic_error If `on_forced_receive` returns `nullptr`.
+     * @throws std::logic_error If `on_forced_receive` returns `nullptr`, or if received
+     * metadata is truncated or has a corrupt trailer.
      */
     void progress();
 

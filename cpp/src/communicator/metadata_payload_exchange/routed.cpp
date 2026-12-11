@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <limits>
 #include <ranges>
 #include <stdexcept>
 #include <tuple>
@@ -215,6 +214,13 @@ void RoutedMetadataPayloadExchange::send(
     auto const t0 = Clock::now();
 
     RAPIDSMPF_EXPECTS(!finished_, "send() called after finish()");
+    // The sequence of a transfer ID is 32 bits, see `TransferID`.
+    constexpr std::uint64_t max_messages = std::uint64_t{1} << 32;
+    RAPIDSMPF_EXPECTS(
+        messages.size() <= max_messages - next_message_id_,
+        "the exchange has sent too many messages",
+        std::overflow_error
+    );
 
     for (auto const& message : messages) {
         auto const dst = message->peer_rank();
@@ -249,11 +255,6 @@ void RoutedMetadataPayloadExchange::send(
         state.messages_sent++;
 
         // Format: [rank (32 bits)][sequence (32 bits)]
-        RAPIDSMPF_EXPECTS(
-            next_message_id_ <= std::numeric_limits<std::uint32_t>::max(),
-            "the exchange has sent too many messages",
-            std::overflow_error
-        );
         TransferID const id =
             (safe_cast<std::uint64_t>(comm_->rank()) << 32) | next_message_id_++;
 
@@ -473,6 +474,7 @@ void RoutedMetadataPayloadExchange::start_payload_receives() {
 }
 
 void RoutedMetadataPayloadExchange::progress_routes() {
+    auto const t0 = Clock::now();
     for (auto& route : routes_) {
         auto completed = route->progress();
         for (auto& [id, buffer] : completed.received) {
@@ -491,6 +493,9 @@ void RoutedMetadataPayloadExchange::progress_routes() {
             }
         }
     }
+    statistics_->add_duration_stat(
+        "metadata-payload-exchange-complete-data-transfers", Clock::now() - t0
+    );
 }
 
 void RoutedMetadataPayloadExchange::deliver_received() {
@@ -536,6 +541,9 @@ void RoutedMetadataPayloadExchange::release_retained() {
             auto& r = retained.front();
             if (r.has_payload) {
                 auto it = retained_payloads_.find(r.id);
+                RAPIDSMPF_EXPECTS(
+                    it != retained_payloads_.end(), "retained payload not found"
+                );
                 if (it->second == nullptr) {
                     break;
                 }

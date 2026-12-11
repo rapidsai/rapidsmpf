@@ -1526,6 +1526,9 @@ TEST_F(MetadataPayloadExchangeTest, TagRouteMovesPayloads) {
     }
     // A transfer ID already in flight is rejected without starting a transfer.
     EXPECT_THROW(
+        route.send(next_rank, id_of(comm->rank(), 0), make_payload(0)), std::logic_error
+    );
+    EXPECT_THROW(
         route.recv(prev_rank, id_of(prev_rank, 0), allocate_receive_buffer(data_size)),
         std::logic_error
     );
