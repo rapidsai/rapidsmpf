@@ -4,6 +4,8 @@
 
 set -xeuo pipefail
 
+SCRIPT_DIR="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
+
 . /opt/conda/etc/profile.d/conda.sh
 
 rapids-logger "Configuring conda strict channel priority"
@@ -49,7 +51,9 @@ set +e
 cd "${INSTALL_PREFIX:-${CONDA_PREFIX:-/usr}}/bin/tests/librapidsmpf/"
 
 rapids-logger "Run librapidsmpf gtests with compute-sanitizer (Single Node)"
-compute-sanitizer --error-exitcode=1 --tool memcheck --track-stream-ordered-races=all ./single_tests --gtest_filter=-CuptiMonitorTest.*
+compute-sanitizer --error-exitcode=1 --tool memcheck --track-stream-ordered-races=all \
+    --suppressions "${SCRIPT_DIR}/memcheck-suppressions.xml" \
+    ./single_tests '--gtest_filter=-CuptiMonitorTest.*'
 
 rapids-logger "Test script exiting with exit code: $EXITCODE"
 exit ${EXITCODE}

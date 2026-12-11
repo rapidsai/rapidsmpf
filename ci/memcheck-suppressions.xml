@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+SPDX-License-Identifier: Apache-2.0
+-->
+<ComputeSanitizerOutput>
+  <!-- Allocation-failure tests deliberately exhaust a capped CUDA memory pool.
+       GoogleTest still checks that RAPIDSMPF handles these failures correctly. -->
+  <record>
+    <kind>Api</kind>
+    <what>
+      <api>cuMemAllocFromPoolAsync</api>
+      <error>CUDA_ERROR_OUT_OF_MEMORY</error>
+      <result>2</result>
+    </what>
+  </record>
+</ComputeSanitizerOutput>
