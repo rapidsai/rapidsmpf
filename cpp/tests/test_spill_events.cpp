@@ -28,7 +28,8 @@ namespace {
 
 std::shared_ptr<BufferResource> make_resource(
     std::size_t max_spill_events = 1000000,
-    std::optional<Duration> periodic_spill_check = std::nullopt
+    std::optional<Duration> periodic_spill_check = std::nullopt,
+    std::size_t max_reservation_events = 1000000
 ) {
     return BufferResource::create(
         rmm::mr::get_current_device_resource_ref(),
@@ -40,7 +41,7 @@ std::shared_ptr<BufferResource> make_resource(
         std::nullopt,
         std::chrono::milliseconds{100},
         AllowOverbooking::YES,
-        1000000,
+        max_reservation_events,
         max_spill_events
     );
 }
@@ -257,6 +258,72 @@ TEST(SpillEvents, SpillEventCapIsIndependent) {
     EXPECT_EQ(final.spill_events.size(), 1);
     EXPECT_EQ(final.dropped_spill_event_count, 0);
     EXPECT_TRUE(final.reservation_events.empty());
+}
+
+TEST(SpillEvents, DrainSpillEventsPreservesReservationEvents) {
+    auto br = make_resource(1, std::nullopt, 1);
+    auto const idle = br->drain_spill_events();
+    EXPECT_TRUE(idle.spill_events.empty());
+    EXPECT_EQ(idle.dropped_spill_event_count, 0);
+
+    br->start_memory_event_recording();
+    auto reservation = br->reserve_or_fail(10, MemoryType::DEVICE);
+    // The release is dropped because its reservation filled the cap.
+    reservation.clear();
+    record(*br, {}, 8);
+    record(*br, {}, 16);
+
+    auto const first = br->drain_spill_events();
+    ASSERT_EQ(first.spill_events.size(), 1);
+    EXPECT_EQ(first.spill_events.front().bytes, 8);
+    EXPECT_EQ(first.dropped_spill_event_count, 1);
+
+    auto const empty = br->drain_spill_events();
+    EXPECT_TRUE(empty.spill_events.empty());
+    EXPECT_EQ(empty.dropped_spill_event_count, 0);
+
+    record(*br, {}, 32);
+    auto const final = br->stop_memory_event_recording();
+    ASSERT_EQ(final.spill_events.size(), 1);
+    EXPECT_EQ(final.spill_events.front().bytes, 32);
+    EXPECT_EQ(final.dropped_spill_event_count, 0);
+    ASSERT_EQ(final.reservation_events.size(), 1);
+    EXPECT_EQ(final.reservation_events.front().byte_delta, 10);
+    EXPECT_EQ(final.dropped_reservation_event_count, 1);
+}
+
+TEST(SpillEvents, DrainReservationEventsPreservesSpillEvents) {
+    auto br = make_resource(1, std::nullopt, 1);
+    auto const idle = br->drain_reservation_events();
+    EXPECT_TRUE(idle.reservation_events.empty());
+    EXPECT_EQ(idle.dropped_reservation_event_count, 0);
+
+    auto const owner = ReservationContextCreator{}.create();
+    br->start_memory_event_recording();
+    auto reservation = br->reserve_or_fail(10, MemoryType::DEVICE, owner);
+    br->release(reservation, 2);  // Dropped because the reservation filled the cap.
+    record(*br, {}, 8);
+    record(*br, {}, 16);
+
+    auto const first = br->drain_reservation_events();
+    ASSERT_EQ(first.reservation_events.size(), 1);
+    EXPECT_EQ(first.reservation_events.front().reservation_context, owner);
+    EXPECT_EQ(first.reservation_events.front().byte_delta, 10);
+    EXPECT_EQ(first.dropped_reservation_event_count, 1);
+
+    auto const empty = br->drain_reservation_events();
+    EXPECT_TRUE(empty.reservation_events.empty());
+    EXPECT_EQ(empty.dropped_reservation_event_count, 0);
+
+    reservation.clear();
+    auto const final = br->stop_memory_event_recording();
+    ASSERT_EQ(final.reservation_events.size(), 1);
+    EXPECT_EQ(final.reservation_events.front().reservation_context, owner);
+    EXPECT_EQ(final.reservation_events.front().byte_delta, -8);
+    EXPECT_EQ(final.dropped_reservation_event_count, 0);
+    ASSERT_EQ(final.spill_events.size(), 1);
+    EXPECT_EQ(final.spill_events.front().bytes, 8);
+    EXPECT_EQ(final.dropped_spill_event_count, 1);
 }
 
 TEST(SpillEvents, DeviceReservationAttributesTrigger) {

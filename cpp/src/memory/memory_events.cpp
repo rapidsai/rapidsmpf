@@ -136,6 +136,28 @@ MemoryEventBatch BufferResource::drain_memory_events() {
     return result;
 }
 
+ReservationEventBatch BufferResource::drain_reservation_events() {
+    ReservationEventBatch result;
+    std::lock_guard lock(recording_mutex_);
+    if (recording_) {
+        result.reservation_events.swap(recording_->reservation_events);
+        result.dropped_reservation_event_count =
+            std::exchange(recording_->dropped_reservation_event_count, 0);
+    }
+    return result;
+}
+
+SpillEventBatch BufferResource::drain_spill_events() {
+    SpillEventBatch result;
+    std::lock_guard lock(recording_mutex_);
+    if (recording_) {
+        result.spill_events.swap(recording_->spill_events);
+        result.dropped_spill_event_count =
+            std::exchange(recording_->dropped_spill_event_count, 0);
+    }
+    return result;
+}
+
 MemoryEventBatch BufferResource::stop_memory_event_recording() {
     MemoryEventBatch result;
     std::lock_guard lock(recording_mutex_);

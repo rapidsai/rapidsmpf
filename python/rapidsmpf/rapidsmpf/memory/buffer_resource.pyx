@@ -435,38 +435,78 @@ cdef class MemoryEventBatch:
         )
 
 
+cdef class ReservationEventBatch:
+    """Recorded reservation deltas, with their dropped-event count."""
+
+    def __init__(
+        self, *, list reservation_events, uint64_t dropped_reservation_event_count=0
+    ):
+        self.reservation_events = reservation_events
+        self.dropped_reservation_event_count = dropped_reservation_event_count
+
+    def __repr__(self):
+        return (
+            f"ReservationEventBatch(reservation_events=<{len(self.reservation_events)}"
+            f" events>, dropped_reservation_event_count="
+            f"{self.dropped_reservation_event_count})"
+        )
+
+
+cdef class SpillEventBatch:
+    """Recorded spills and device unspills, with their dropped-event count."""
+
+    def __init__(self, *, list spill_events, uint64_t dropped_spill_event_count=0):
+        self.spill_events = spill_events
+        self.dropped_spill_event_count = dropped_spill_event_count
+
+    def __repr__(self):
+        return (
+            f"SpillEventBatch(spill_events=<{len(self.spill_events)} events>, "
+            f"dropped_spill_event_count={self.dropped_spill_event_count})"
+        )
+
+
+cdef list _reservation_events_from_cpp(const vector[cpp_ReservationEvent]& events):
+    cdef list result = []
+    cdef ReservationEvent event
+    cdef size_t index
+    for index in range(events.size()):
+        event = ReservationEvent.__new__(ReservationEvent)
+        event.timestamp_ns = events[index].timestamp_ns
+        event.reservation_context = ReservationContext.from_cpp(
+            events[index].reservation_context
+        )
+        event._memory_type = events[index].memory_type
+        event.byte_delta = events[index].byte_delta
+        result.append(event)
+    return result
+
+
+cdef list _spill_events_from_cpp(const vector[cpp_SpillEvent]& events):
+    cdef list result = []
+    cdef SpillEvent spill
+    cdef size_t index
+    for index in range(events.size()):
+        spill = SpillEvent.__new__(SpillEvent)
+        spill.start_ns = events[index].start_ns
+        spill.end_ns = events[index].end_ns
+        spill._reason = events[index].reason
+        spill.trigger = ReservationContext.from_cpp(events[index].trigger)
+        spill.owner = ReservationContext.from_cpp(events[index].owner)
+        spill._source_type = events[index].source_type
+        spill._destination_type = events[index].destination_type
+        spill.bytes = events[index].bytes
+        result.append(spill)
+    return result
+
+
 cdef MemoryEventBatch _memory_event_batch_from_cpp(
     const cpp_MemoryEventBatch& batch
 ):
-    cdef list reservation_events = []
-    cdef ReservationEvent event
-    cdef size_t index
-    for index in range(batch.reservation_events.size()):
-        event = ReservationEvent.__new__(ReservationEvent)
-        event.timestamp_ns = batch.reservation_events[index].timestamp_ns
-        event.reservation_context = ReservationContext.from_cpp(
-            batch.reservation_events[index].reservation_context
-        )
-        event._memory_type = batch.reservation_events[index].memory_type
-        event.byte_delta = batch.reservation_events[index].byte_delta
-        reservation_events.append(event)
-    cdef list spill_events = []
-    cdef SpillEvent spill
-    for index in range(batch.spill_events.size()):
-        spill = SpillEvent.__new__(SpillEvent)
-        spill.start_ns = batch.spill_events[index].start_ns
-        spill.end_ns = batch.spill_events[index].end_ns
-        spill._reason = batch.spill_events[index].reason
-        spill.trigger = ReservationContext.from_cpp(batch.spill_events[index].trigger)
-        spill.owner = ReservationContext.from_cpp(batch.spill_events[index].owner)
-        spill._source_type = batch.spill_events[index].source_type
-        spill._destination_type = batch.spill_events[index].destination_type
-        spill.bytes = batch.spill_events[index].bytes
-        spill_events.append(spill)
     cdef MemoryEventBatch result = MemoryEventBatch.__new__(MemoryEventBatch)
-    result.reservation_events = reservation_events
+    result.reservation_events = _reservation_events_from_cpp(batch.reservation_events)
     result.dropped_reservation_event_count = batch.dropped_reservation_event_count
-    result.spill_events = spill_events
+    result.spill_events = _spill_events_from_cpp(batch.spill_events)
     result.dropped_spill_event_count = batch.dropped_spill_event_count
     return result
 
@@ -967,7 +1007,7 @@ cdef class BufferResource:
 
     def drain_memory_events(self):
         """
-        Atomically return events recorded so far while keeping recording active.
+        Atomically return buffered events while keeping recording active.
 
         Returns
         -------
@@ -977,6 +1017,40 @@ cdef class BufferResource:
         with nogil:
             batch = deref(self._handle).drain_memory_events()
         return _memory_event_batch_from_cpp(batch)
+
+    def drain_reservation_events(self):
+        """
+        Atomically drain buffered reservation events as a ``ReservationEventBatch``.
+
+        Resets the reservation drop count. Recording stays active, and buffered
+        spill events and their dropped-event count are unchanged. Releases may
+        refer to reservations returned by an earlier drain in the same session.
+        Returns an empty batch if recording is disabled.
+        """
+        cdef cpp_ReservationEventBatch batch
+        with nogil:
+            batch = deref(self._handle).drain_reservation_events()
+        return ReservationEventBatch(
+            reservation_events=_reservation_events_from_cpp(batch.reservation_events),
+            dropped_reservation_event_count=batch.dropped_reservation_event_count,
+        )
+
+    def drain_spill_events(self):
+        """
+        Atomically drain buffered spill and device unspill events.
+
+        Returns a ``SpillEventBatch`` and resets the spill drop count.
+        Recording stays active, and buffered reservation events and their
+        dropped-event count are unchanged.
+        Returns an empty batch if recording is disabled.
+        """
+        cdef cpp_SpillEventBatch batch
+        with nogil:
+            batch = deref(self._handle).drain_spill_events()
+        return SpillEventBatch(
+            spill_events=_spill_events_from_cpp(batch.spill_events),
+            dropped_spill_event_count=batch.dropped_spill_event_count,
+        )
 
     def stop_memory_event_recording(self):
         """Disable recording and return the final ``MemoryEventBatch``."""

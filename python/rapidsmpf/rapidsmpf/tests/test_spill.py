@@ -10,6 +10,7 @@ from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.buffer_resource import (
     BufferResource,
     SpillCause,
+    SpillEventBatch,
     SpillReason,
     SpillRecorder,
 )
@@ -81,6 +82,40 @@ def test_unspill_reservation_context_is_recorded(
     final = br.stop_memory_event_recording()
     assert final.reservation_events == []
     assert final.dropped_reservation_event_count == 0
+
+
+def test_drain_spill_events_preserves_reservation_events(
+    device_mr: rmm.mr.CudaMemoryResource,
+    stream: Stream,
+) -> None:
+    br = BufferResource(device_mr, periodic_spill_check=None, max_spill_events=1)
+    partitions = [generate_packed_data(n, 0, stream, br) for n in (10, 20, 30)]
+    owner = ReservationContextCreator().create()
+
+    br.start_memory_event_recording()
+    for partition in partitions[:2]:
+        spill_partitions([partition], br=br, reservation_context=owner)
+
+    batch = br.drain_spill_events()
+    assert isinstance(batch, SpillEventBatch)
+    (event,) = batch.spill_events
+    assert event.owner == owner
+    assert event.source_type == MemoryType.DEVICE
+    assert event.destination_type == MemoryType.HOST
+    assert batch.dropped_spill_event_count == 1
+
+    empty = br.drain_spill_events()
+    assert empty.spill_events == []
+    assert empty.dropped_spill_event_count == 0
+
+    later_owner = ReservationContextCreator().create()
+    spill_partitions(partitions[2:], br=br, reservation_context=later_owner)
+    final = br.drain_memory_events()
+    (later_event,) = final.spill_events
+    assert later_event.owner == later_owner
+    assert final.dropped_spill_event_count == 0
+    assert any(r.reservation_context == owner for r in final.reservation_events)
+    br.stop_memory_event_recording()
 
 
 def test_spill_and_unspill_partitions_record_both_directions(

@@ -22,6 +22,7 @@ from rapidsmpf.memory.buffer_resource import (
     MemoryEventBatch,
     OwningDeviceMemoryResource,
     ReservationEvent,
+    ReservationEventBatch,
     SpillEvent,
     SpillReason,
     allow_overbooking_by_default_from_options,
@@ -582,6 +583,44 @@ def test_max_events_are_independent(stream: Stream) -> None:
     assert drained.dropped_reservation_event_count == 3
     assert len(drained.spill_events) == 2
     assert drained.dropped_spill_event_count == 1
+    assert_empty_batch(br.stop_memory_event_recording())
+
+
+def test_drain_reservation_events_preserves_spill_events(stream: Stream) -> None:
+    br = BufferResource(
+        rmm.mr.CudaMemoryResource(),
+        periodic_spill_check=None,
+        max_reservation_events=1,
+        max_spill_events=1,
+    )
+    partitions = [generate_packed_data(10, 0, stream, br) for _ in range(2)]
+    owner = ReservationContextCreator().create()
+
+    idle = br.drain_reservation_events()
+    assert idle.reservation_events == []
+    assert idle.dropped_reservation_event_count == 0
+
+    br.start_memory_event_recording()
+    spill_partitions(partitions, br=br, reservation_context=owner)
+
+    batch = br.drain_reservation_events()
+    assert isinstance(batch, ReservationEventBatch)
+    (event,) = batch.reservation_events
+    assert event.reservation_context == owner
+    assert event.memory_type == MemoryType.HOST
+    assert event.byte_delta > 0
+    assert batch.dropped_reservation_event_count == 2
+
+    empty = br.drain_reservation_events()
+    assert empty.reservation_events == []
+    assert empty.dropped_reservation_event_count == 0
+
+    final = br.drain_memory_events()
+    assert final.reservation_events == []
+    assert final.dropped_reservation_event_count == 0
+    (spill,) = final.spill_events
+    assert spill.owner == owner
+    assert final.dropped_spill_event_count == 1
     assert_empty_batch(br.stop_memory_event_recording())
 
 
