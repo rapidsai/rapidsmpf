@@ -18,7 +18,6 @@
 #include <cuda/stream>
 
 #include <rmm/mr/cuda_memory_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <rapidsmpf/coll/allgather.hpp>
 #include <rapidsmpf/coll/sparse_alltoall.hpp>

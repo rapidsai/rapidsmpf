@@ -8,12 +8,13 @@
 #include <memory>
 #include <thread>
 
+#include <cuda/memory_resource>
+
 #include <coro/coro.hpp>
 
 #include <rapidsmpf/communicator/logger.hpp>
 #include <rapidsmpf/config.hpp>
 #include <rapidsmpf/error.hpp>
-#include <rapidsmpf/memory/resource_types.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/streaming/core/channel.hpp>
 #include <rapidsmpf/streaming/core/coro_executor.hpp>
@@ -104,7 +105,7 @@ class Context {
      * thread.
      */
     static std::shared_ptr<Context> from_options(
-        any_device_resource mr,
+        cuda::mr::any_device_resource mr,
         std::shared_ptr<Logger> logger,
         config::Options options,
         std::shared_ptr<Statistics> statistics = Statistics::disabled()

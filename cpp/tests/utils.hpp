@@ -28,7 +28,6 @@
 #include <cuda/stream>
 
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
@@ -330,7 +329,7 @@ inline void validate_packed_data(
 class DelayedMemoryResource {
   public:
     DelayedMemoryResource(
-        rmm::device_async_resource_ref upstream, std::chrono::milliseconds delay
+        cuda::mr::device_resource_ref upstream, std::chrono::milliseconds delay
     )
         : upstream_{upstream}, delay_{delay} {}
 
@@ -384,7 +383,7 @@ class DelayedMemoryResource {
         delete delay;
     }
 
-    cuda::mr::any_resource<cuda::mr::device_accessible> upstream_;
+    cuda::mr::any_device_resource upstream_;
     std::chrono::milliseconds delay_;
 };
 
