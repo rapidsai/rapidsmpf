@@ -24,7 +24,7 @@
 #include <rmm/resource_ref.hpp>
 
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
-#include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/routed.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
@@ -72,7 +72,7 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
         OnForcedReceiveFn on_forced_receive = MoveForcedReceiveToDisk{}
     ) {
         finish_and_wait();
-        comm_interface = std::make_unique<TagMetadataPayloadExchange>(
+        comm_interface = std::make_unique<RoutedMetadataPayloadExchange>(
             exchange_comm,
             op_id,
             peers.value_or(all_remote_ranks(*exchange_comm)),
@@ -353,7 +353,7 @@ class MetadataPayloadExchangeTest : public ::testing::Test {
     std::shared_ptr<BufferResource> br;
     /// @brief The communicator of the exchange under test.
     std::shared_ptr<Communicator> exchange_comm;
-    std::unique_ptr<TagMetadataPayloadExchange> comm_interface;
+    std::unique_ptr<RoutedMetadataPayloadExchange> comm_interface;
 };
 
 TEST_F(MetadataPayloadExchangeTest, InitialState) {
@@ -1489,7 +1489,7 @@ TEST_F(MetadataPayloadExchangeTest, RejectsInvalidPeers) {
             return allocate_receive_buffer(size);
         };
     auto const make = [&](std::vector<Rank> peers) {
-        return TagMetadataPayloadExchange(
+        return RoutedMetadataPayloadExchange(
             GlobalEnvironment->comm_,
             OpID{44},
             std::move(peers),
@@ -1937,7 +1937,7 @@ TEST_F(MetadataPayloadExchangeTest, OnForcedReceiveReturningNullptrThrows) {
 
 TEST_F(MetadataPayloadExchangeTest, RejectsEmptyAllocator) {
     EXPECT_THROW(
-        TagMetadataPayloadExchange(
+        RoutedMetadataPayloadExchange(
             GlobalEnvironment->comm_,
             OpID{44},
             all_remote_ranks(*comm),
