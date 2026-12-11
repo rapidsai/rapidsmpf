@@ -15,13 +15,14 @@
 
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
-#include <rapidsmpf/communicator/metadata_payload_exchange/route.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
 namespace rapidsmpf::communicator {
+
+class Route;
 
 /**
  * @brief Exchange of messages with serialized metadata and a payload between ranks.
@@ -31,7 +32,8 @@ namespace rapidsmpf::communicator {
  * collectives.
  *
  * The exchange sends the metadata of each message itself, and moves its payload with
- * a route (see `Route`). Currently, the only route is `TagRoute`.
+ * a route. Currently, the only route moves payloads with the tag API of the
+ * communicator.
  *
  * @note This class is not thread-safe. All methods except `sendable_memory_types()` must
  * be called from the same thread.
@@ -241,7 +243,8 @@ class RoutedMetadataPayloadExchange {
     [[nodiscard]] bool is_idle() const;
 
   private:
-    using TransferID = Route::TransferID;
+    /// The identifier of a payload transfer, see `Route::TransferID`.
+    using TransferID = std::uint64_t;
 
     /// @brief A received message, waiting for its payload.
     struct Incoming {

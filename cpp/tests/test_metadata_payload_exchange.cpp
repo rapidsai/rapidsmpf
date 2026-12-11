@@ -26,7 +26,6 @@
 
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/routed.hpp>
-#include <rapidsmpf/communicator/metadata_payload_exchange/tag_route.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
@@ -34,6 +33,7 @@
 #include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/statistics.hpp>
 
+#include "communicator/metadata_payload_exchange/routes/tag_route.hpp"
 #include "environment.hpp"
 #include "utils.hpp"
 

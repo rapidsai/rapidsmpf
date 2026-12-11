@@ -9,12 +9,14 @@
 #include <ranges>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include <rapidsmpf/communicator/metadata_payload_exchange/routed.hpp>
-#include <rapidsmpf/communicator/metadata_payload_exchange/tag_route.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/utils/misc.hpp>
+
+#include "routes/tag_route.hpp"
 
 namespace rapidsmpf::communicator {
 
@@ -121,6 +123,7 @@ RoutedMetadataPayloadExchange::RoutedMetadataPayloadExchange(
       receive_buffer_policy_{std::move(receive_buffer_policy)},
       allocation_timeout_{allocation_timeout},
       br_{br} {
+    static_assert(std::is_same_v<TransferID, Route::TransferID>);
     RAPIDSMPF_EXPECTS(br_ != nullptr, "the buffer resource pointer cannot be NULL");
     RAPIDSMPF_EXPECTS(
         receive_buffer_policy_.allocate != nullptr,

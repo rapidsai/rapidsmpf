@@ -12,7 +12,8 @@
 #include <vector>
 
 #include <rapidsmpf/communicator/communicator.hpp>
-#include <rapidsmpf/communicator/metadata_payload_exchange/route.hpp>
+
+#include "route.hpp"
 
 namespace rapidsmpf::communicator {
 

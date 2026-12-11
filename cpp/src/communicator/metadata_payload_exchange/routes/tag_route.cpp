@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "tag_route.hpp"
+
 #include <utility>
 
-#include <rapidsmpf/communicator/metadata_payload_exchange/tag_route.hpp>
 #include <rapidsmpf/error.hpp>
 
 namespace rapidsmpf::communicator {
