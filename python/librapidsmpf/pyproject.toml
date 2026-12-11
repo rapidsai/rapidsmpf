@@ -78,4 +78,4 @@ select = [
 output_file_size_precision = 4
 
 # PyPI hard limit is 1GiB, but try to keep this as small as possible
-max_allowed_size_compressed = '30Mi'
+max_allowed_size_compressed = '10Mi'
