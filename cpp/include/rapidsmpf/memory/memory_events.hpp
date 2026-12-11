@@ -13,7 +13,7 @@
 
 namespace rapidsmpf {
 
-/** @brief Memory events and dropped-event counts since the last drain. */
+/** @brief Buffered reservation and spill events and their dropped-event counts. */
 struct MemoryEventBatch {
     std::vector<ReservationEvent> reservation_events;  ///< Recorded reservation deltas.
     /// Reservation events dropped (cap reached or append failed); nonzero means
@@ -24,6 +24,21 @@ struct MemoryEventBatch {
     std::vector<SpillEvent> spill_events;  ///< Recorded spills and device unspills.
     /// Spill events dropped (cap reached or append failed); nonzero means
     /// `spill_events` is incomplete. Dropping an event never affects the move.
+    std::uint64_t dropped_spill_event_count{0};
+};
+
+/** @brief Buffered reservation events and their dropped-event count. */
+struct ReservationEventBatch {
+    std::vector<ReservationEvent> reservation_events;  ///< Recorded reservation deltas.
+    /// Reservation events dropped (cap reached or append failed). Does not count
+    /// releases skipped because their reservation's creation event was dropped.
+    std::uint64_t dropped_reservation_event_count{0};
+};
+
+/** @brief Buffered spill and device unspill events and their dropped-event count. */
+struct SpillEventBatch {
+    std::vector<SpillEvent> spill_events;  ///< Recorded spills and device unspills.
+    /// Spill events dropped (cap reached or append failed).
     std::uint64_t dropped_spill_event_count{0};
 };
 
@@ -52,28 +67,26 @@ namespace detail {
  * - Producers append one `SpillEvent` per source memory type of a committed spill
  *   or device unspill. Both count toward the same cap.
  * - `drain_memory_events()` swaps both event vectors out and zeroes both dropped
- *   counts, keeping the session (and its `id`) active. Draining is how callers free
- *   space under the `max_reservation_events` and `max_spill_events` caps.
+ *   counts. `drain_reservation_events()` and `drain_spill_events()` operate on just
+ *   one event kind. All drains keep the session (and its `id`) active.
  * - `stop_memory_event_recording()` takes the remaining events and destroys the
  *   session. After it returns, nothing can append to it.
  *
  * @par Memory bound
  * `reservation_events` holds at most `BufferResource::max_reservation_events()` entries
  * and `spill_events` at most `BufferResource::max_spill_events()`. Further events are
- * dropped and counted
- * in the matching dropped count until the next drain, so callers that need a complete
+ * dropped and counted until the next drain of that kind, so callers that need a complete
  * record should drain more often than the cap fills. `dropped_reservation_event_count`
  * counts dropped events, not the release events skipped as a result (see Lifecycle),
  * so it is a lower bound on the reservation events missing from the record.
  */
 struct RecordingSession {
-    /// Reservation events recorded since the last drain.
+    /// Buffered reservation events.
     std::vector<ReservationEvent> reservation_events;
-    /// Reservation events dropped (cap reached or append failed) since the last drain.
+    /// Reservation events dropped since the last combined or reservation-only drain.
     std::uint64_t dropped_reservation_event_count{0};
-    std::vector<SpillEvent>
-        spill_events;  ///< Spill events recorded since the last drain.
-    /// Spill events dropped (cap reached or append failed) since the last drain.
+    std::vector<SpillEvent> spill_events;  ///< Buffered spill events.
+    /// Spill events dropped since the last combined or spill-only drain.
     std::uint64_t dropped_spill_event_count{0};
     std::uint64_t id{0};  ///< Session identifier, never zero for an active session.
     std::int64_t unix_time_anchor_ns{0};  ///< `system_clock` time at session start.
