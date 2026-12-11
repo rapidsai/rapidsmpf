@@ -102,6 +102,7 @@ target_sources(
           test_shuffler.cpp
           test_shuffler_many_streams.cpp
           test_sparse_alltoall.cpp
+          test_spill_events.cpp
           test_spill_manager.cpp
           test_spilling.cpp
           test_statistics.cpp

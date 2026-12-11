@@ -28,6 +28,8 @@
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/pinned_memory_resource.hpp>
+#include <rapidsmpf/memory/reservation_events.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/shuffler/shuffler.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -84,7 +86,9 @@ TEST(SpillManager, SpillFunction) {
 
     // Spill function that increases the available memory perfectly.
     SpillManager::SpillFunction func1 =
-        [&br, &mem_available](std::size_t amount, MemoryType) -> std::size_t {
+        [&br, &mem_available](
+            std::size_t amount, MemoryType, SpillRecorder const&
+        ) -> std::size_t {
         mem_available += safe_cast<std::int64_t>(amount);
         br->set_memory_limit(MemoryType::DEVICE, mem_available);
         return amount;
@@ -96,7 +100,7 @@ TEST(SpillManager, SpillFunction) {
     // Spill function that never spill any memory but has a higher priority.
     bool func2_called = false;
     SpillManager::SpillFunction func2 =
-        [&func2_called](std::size_t, MemoryType) -> std::size_t {
+        [&func2_called](std::size_t, MemoryType, SpillRecorder const&) -> std::size_t {
         func2_called = true;
         return 0;
     };
@@ -135,14 +139,14 @@ TEST(SpillManager, ThrowingFunctionDoesNotBlockLowerPriorityFunctions) {
     bool high_priority_called{false};
     bool low_priority_called{false};
     br->spill_manager().add_spill_function(
-        [&](std::size_t, MemoryType) -> std::size_t {
+        [&](std::size_t, MemoryType, SpillRecorder const&) -> std::size_t {
             high_priority_called = true;
             throw std::runtime_error("injected high-priority failure");
         },
         /* priority = */ 1
     );
     br->spill_manager().add_spill_function(
-        [&](std::size_t amount, MemoryType) -> std::size_t {
+        [&](std::size_t amount, MemoryType, SpillRecorder const&) -> std::size_t {
             low_priority_called = true;
             return amount;
         },
@@ -161,13 +165,15 @@ TEST(SpillManager, ThrowingFunctionRethrowsIfLowerPrioritiesFallShort) {
         rmm::mr::get_current_device_resource_ref(), PinnedMemoryDisabled, {}, std::nullopt
     );
     br->spill_manager().add_spill_function(
-        [](std::size_t, MemoryType) -> std::size_t {
+        [](std::size_t, MemoryType, SpillRecorder const&) -> std::size_t {
             throw std::runtime_error("injected high-priority failure");
         },
         /* priority = */ 1
     );
     br->spill_manager().add_spill_function(
-        [](std::size_t amount, MemoryType) -> std::size_t { return amount - 1; },
+        [](std::size_t amount, MemoryType, SpillRecorder const&) -> std::size_t {
+            return amount - 1;
+        },
         /* priority = */ 0
     );
 
@@ -187,7 +193,9 @@ TEST(SpillManager, HeadroomAccountsForReservations) {
         {{MemoryType::DEVICE, mem_available}}
     );
     SpillManager::SpillFunction func =
-        [&br, &mem_available](std::size_t amount, MemoryType) -> std::size_t {
+        [&br, &mem_available](
+            std::size_t amount, MemoryType, SpillRecorder const&
+        ) -> std::size_t {
         mem_available += safe_cast<std::int64_t>(amount);
         br->set_memory_limit(MemoryType::DEVICE, mem_available);
         return amount;
@@ -215,7 +223,7 @@ TEST(SpillManager, HeadroomReportsTheShortfallNotWhatWasSpilled) {
 
     // Frees 1 KiB however much it is asked for.
     auto const fid = br->spill_manager().add_spill_function(
-        [&](std::size_t, MemoryType) -> std::size_t {
+        [&](std::size_t, MemoryType, SpillRecorder const&) -> std::size_t {
             limit += 1_KiB;
             br->set_memory_limit(MemoryType::DEVICE, limit);
             return 1_KiB;
@@ -241,7 +249,7 @@ TEST(SpillManager, ReserveAndSpillCreditsAConcurrentSpill) {
     // whole buffers looks like. The first call blocks so the test can overlap it.
     std::vector<std::size_t> asks;
     auto const fid = br->spill_manager().add_spill_function(
-        [&](std::size_t amount, MemoryType) -> std::size_t {
+        [&](std::size_t amount, MemoryType, SpillRecorder const&) -> std::size_t {
             {
                 std::unique_lock lock(mutex);
                 asks.push_back(amount);
@@ -298,7 +306,7 @@ TEST(SpillManager, ReserveAndSpillIgnoresAConcurrentCallersOverbooking) {
     // lands, after this call's spill and before it judges whether the spill was enough.
     std::optional<MemoryReservation> other;
     auto const fid = br->spill_manager().add_spill_function(
-        [&](std::size_t amount, MemoryType) -> std::size_t {
+        [&](std::size_t amount, MemoryType, SpillRecorder const&) -> std::size_t {
             limit += safe_cast<std::int64_t>(amount);
             br->set_memory_limit(MemoryType::DEVICE, limit);
             if (!other.has_value()) {
@@ -326,7 +334,7 @@ TEST(SpillManager, ReserveAndSpillIgnoresAnEarlierCallersOverbooking) {
     // Only 4 KiB is spillable, enough for one caller's overbooking and not two.
     std::size_t spillable{4_KiB};
     auto const fid = br->spill_manager().add_spill_function(
-        [&](std::size_t amount, MemoryType) -> std::size_t {
+        [&](std::size_t amount, MemoryType, SpillRecorder const&) -> std::size_t {
             auto const freed = std::min(amount, spillable);
             spillable -= freed;
             limit += safe_cast<std::int64_t>(freed);
@@ -371,7 +379,7 @@ TEST_P(SpillManagerProgressCounters, TrackSpillExecution) {
     bool other_in_flight{false};
     std::uint64_t seen_generation{0};
     auto const fid = manager.add_spill_function(
-        [&](std::size_t, MemoryType) -> std::size_t {
+        [&](std::size_t, MemoryType, SpillRecorder const&) -> std::size_t {
             seen_in_flight = manager.spilling_now(mem_type);
             seen_generation = manager.spill_generation(mem_type);
             // Spills of other memory types must not be visible.
@@ -414,7 +422,9 @@ TEST(SpillManager, ProgressCountersSurviveAThrowingSpillFunction) {
     auto& manager = br->spill_manager();
 
     auto const fid = manager.add_spill_function(
-        [](std::size_t, MemoryType) -> std::size_t { throw std::runtime_error("boom"); },
+        [](std::size_t, MemoryType, SpillRecorder const&) -> std::size_t {
+            throw std::runtime_error("boom");
+        },
         /* priority = */ 0
     );
 
@@ -436,7 +446,9 @@ TEST(SpillManager, SpillFunctionReceivesRequestedMemoryType) {
 
     std::vector<std::pair<std::size_t, MemoryType>> calls;
     auto const fid = manager.add_spill_function(
-        [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
+        [&](std::size_t amount,
+            MemoryType mem_type,
+            SpillRecorder const&) -> std::size_t {
             calls.emplace_back(amount, mem_type);
             return amount;
         },
@@ -461,7 +473,7 @@ TEST(SpillManager, SpillRejectsDisk) {
 
     bool called = false;
     auto const fid = manager.add_spill_function(
-        [&](std::size_t amount, MemoryType) -> std::size_t {
+        [&](std::size_t amount, MemoryType, SpillRecorder const&) -> std::size_t {
             called = true;
             return amount;
         },
@@ -482,7 +494,9 @@ TEST(SpillManager, HeadroomForAnotherMemoryType) {
 
     std::vector<std::pair<std::size_t, MemoryType>> calls;
     auto const fid = manager.add_spill_function(
-        [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
+        [&](std::size_t amount,
+            MemoryType mem_type,
+            SpillRecorder const&) -> std::size_t {
             calls.emplace_back(amount, mem_type);
             br->set_memory_limit(
                 mem_type, br->memory_available(mem_type) + safe_cast<std::int64_t>(amount)
@@ -534,7 +548,9 @@ TEST(SpillManager, PeriodicSpillMakesHeadroomInHost) {
     std::size_t host_spilled{0};
     bool spilled_other_type{false};
     auto const fid = manager.add_spill_function(
-        [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
+        [&](std::size_t amount,
+            MemoryType mem_type,
+            SpillRecorder const&) -> std::size_t {
             if (mem_type != MemoryType::HOST) {
                 std::lock_guard lock(mutex);
                 spilled_other_type = true;
@@ -590,7 +606,9 @@ TEST(SpillManager, PeriodicSpillSurvivesAThrowingSpillFunction) {
         int calls{0};
         bool spilled{false};
         auto const fid = manager.add_spill_function(
-            [&](std::size_t amount, MemoryType mem_type) -> std::size_t {
+            [&](std::size_t amount,
+                MemoryType mem_type,
+                SpillRecorder const&) -> std::size_t {
                 if (mem_type != MemoryType::HOST) {
                     return 0;
                 }
@@ -672,7 +690,7 @@ TEST(SpillManager, HeadroomRequesterSpillsOnTheSpillThread) {
     std::vector<std::size_t> amounts;
     std::thread::id spilled_on;
     auto const fid = manager.add_spill_function(
-        [&](std::size_t amount, MemoryType) -> std::size_t {
+        [&](std::size_t amount, MemoryType, SpillRecorder const&) -> std::size_t {
             std::lock_guard lock(mutex);
             amounts.push_back(amount);
             spilled_on = std::this_thread::get_id();
@@ -707,7 +725,7 @@ TEST(SpillManager, HeadroomRequestsDuringASpillShareTheNextRound) {
     // The first two spills block until released, so that the test can make requests
     // while they run.
     auto const fid = manager.add_spill_function(
-        [&](std::size_t amount, MemoryType) -> std::size_t {
+        [&](std::size_t amount, MemoryType, SpillRecorder const&) -> std::size_t {
             std::unique_lock lock(mutex);
             amounts.push_back(amount);
             int const call = ++entered;
@@ -773,7 +791,7 @@ TEST(SpillManager, HeadroomRequestIsHandledWithoutADeficit) {
     bool released{false};
     // The first spill blocks until released and frees nothing.
     auto const fid = manager.add_spill_function(
-        [&](std::size_t, MemoryType) -> std::size_t {
+        [&](std::size_t, MemoryType, SpillRecorder const&) -> std::size_t {
             std::unique_lock lock(mutex);
             ++calls;
             cv.notify_all();
@@ -807,6 +825,98 @@ TEST(SpillManager, HeadroomRequestIsHandledWithoutADeficit) {
     manager.remove_spill_function(fid);
 }
 
+TEST(SpillManager, HeadroomRequestSpillIsAttributedToTheRequester) {
+    auto [br, limit] = br_at_device_limit(std::chrono::hours{1});
+    auto& manager = br->spill_manager();
+    auto const trigger = ReservationContextCreator{}.create();
+    std::mutex mutex;
+    std::vector<std::pair<SpillReason, ReservationContext>> causes;
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t amount,
+            MemoryType,
+            SpillRecorder const& recorder) -> std::size_t {
+            std::lock_guard lock(mutex);
+            causes.emplace_back(recorder.reason(), recorder.trigger());
+            limit += safe_cast<std::int64_t>(amount);
+            br->set_memory_limit(MemoryType::DEVICE, limit);
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    SpillManager::HeadroomRequester requester;
+    EXPECT_EQ(
+        requester.request(manager, 10_KiB, device_only, trigger), MemoryType::DEVICE
+    );
+    ASSERT_TRUE(wait_until_handled(requester));
+    {
+        std::lock_guard lock(mutex);
+        ASSERT_EQ(causes.size(), 1);
+        EXPECT_EQ(causes[0].first, SpillReason::HEADROOM_REQUEST);
+        EXPECT_EQ(causes[0].second, trigger);
+    }
+    manager.remove_spill_function(fid);
+}
+
+TEST(SpillManager, HeadroomRoundIsAttributedToItsLargestRequest) {
+    auto [br, limit] = br_at_device_limit(std::chrono::hours{1});
+    auto& manager = br->spill_manager();
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool released{false};
+    std::vector<ReservationContext> triggers;
+    // The first spill blocks until released, so that the test can make requests
+    // while it runs.
+    auto const fid = manager.add_spill_function(
+        [&](std::size_t amount,
+            MemoryType,
+            SpillRecorder const& recorder) -> std::size_t {
+            std::unique_lock lock(mutex);
+            triggers.push_back(recorder.trigger());
+            cv.notify_all();
+            cv.wait(lock, [&] { return released; });
+            limit += safe_cast<std::int64_t>(amount);
+            br->set_memory_limit(MemoryType::DEVICE, limit);
+            return amount;
+        },
+        /* priority = */ 0
+    );
+
+    SpillManager::HeadroomRequester first;
+    EXPECT_EQ(first.request(manager, 4_KiB, device_only), MemoryType::DEVICE);
+    {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return !triggers.empty(); });
+    }
+    // These share the next round, which is attributed to the first of the largest.
+    ReservationContextCreator creator;
+    std::array const contexts{creator.create(), creator.create(), creator.create()};
+    std::array<SpillManager::HeadroomRequester, 3> later;
+    EXPECT_EQ(
+        later[0].request(manager, 5_KiB, device_only, contexts[0]), MemoryType::DEVICE
+    );
+    EXPECT_EQ(
+        later[1].request(manager, 20_KiB, device_only, contexts[1]), MemoryType::DEVICE
+    );
+    EXPECT_EQ(
+        later[2].request(manager, 20_KiB, device_only, contexts[2]), MemoryType::DEVICE
+    );
+    {
+        std::lock_guard lock(mutex);
+        released = true;
+    }
+    cv.notify_all();
+    for (auto const& requester : later) {
+        ASSERT_TRUE(wait_until_handled(requester));
+    }
+    {
+        std::lock_guard lock(mutex);
+        ASSERT_EQ(triggers.size(), 2);
+        EXPECT_EQ(triggers[1], contexts[1]);
+    }
+    manager.remove_spill_function(fid);
+}
+
 TEST(SpillManager, HeadroomRequestWithoutASpillFunctionIsHandled) {
     // Nothing to spill: the round finds the deficit, spills nothing, and is handled.
     auto br = br_at_device_limit(std::chrono::hours{1}).first;
@@ -829,7 +939,7 @@ TEST(SpillManager, HeadroomRequesterArguments) {
     // also not on this thread.
     bool spilled{false};
     auto const fid = manager.add_spill_function(
-        [&](std::size_t amount, MemoryType) -> std::size_t {
+        [&](std::size_t amount, MemoryType, SpillRecorder const&) -> std::size_t {
             spilled = true;
             return amount;
         },
@@ -889,7 +999,7 @@ TEST(SpillManager, HeadroomRequesterAsksInSweeps) {
     bool host_entered{false};
     bool host_released{false};
     auto const fid = manager.add_spill_function(
-        [&](std::size_t, MemoryType mem_type) -> std::size_t {
+        [&](std::size_t, MemoryType mem_type, SpillRecorder const&) -> std::size_t {
             if (mem_type == MemoryType::DEVICE) {
                 ++device_spills;
             } else if (mem_type == MemoryType::PINNED_HOST) {

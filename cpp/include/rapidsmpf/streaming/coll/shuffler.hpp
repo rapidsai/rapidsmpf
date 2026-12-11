@@ -180,7 +180,7 @@ namespace actor {
  * @param total_num_partitions Total number of partitions to shuffle the data into.
  * @param partition_owner Function that maps a partition ID to its owning rank/node.
  * @param reservation_context Opaque telemetry attribution token for internal
- * reservations.
+ * reservations and the messages sent to @p ch_out.
  *
  * @return A streaming actor that completes when the shuffling has finished and the
  * output channel is drained.

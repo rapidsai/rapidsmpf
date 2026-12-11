@@ -14,9 +14,11 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <utility>
 
 #include <rapidsmpf/memory/memory_type.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/pausable_thread_loop.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -36,9 +38,12 @@ class SpillManager {
     /**
      * @brief Spill function type.
      *
-     * A spill function receives the memory type to free and a requested spill size in
-     * bytes, and returns the actual number of bytes spilled from that memory type. A
-     * spill function that holds no data in the requested memory type returns zero.
+     * A spill function receives a requested spill size in bytes, the memory type to
+     * free, and the recorder of the spill request, and returns the actual number of
+     * bytes spilled from that memory type. A spill function that holds no data in the
+     * requested memory type returns zero. It records every move it completes with
+     * `SpillRecorder::record()`, which attributes it to the cause given to `spill()` or
+     * `spill_to_make_headroom()`.
      *
      * Spill functions must not capture owning references to the `BufferResource` that
      * owns this `SpillManager`, either directly or indirectly through objects that
@@ -50,8 +55,9 @@ class SpillManager {
      * registering spill functions should additionally call `remove_spill_function()`
      * during destruction before releasing any buffer-owning members.
      */
-    using SpillFunction =
-        std::function<std::size_t(std::size_t amount, MemoryType mem_type)>;
+    using SpillFunction = std::function<std::size_t(
+        std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+    )>;
 
     /**
      * @brief Represents a unique identifier for a registered spill function.
@@ -131,13 +137,14 @@ class SpillManager {
      *
      * @param amount The amount of memory (in bytes) to spill.
      * @param mem_type The memory type to spill from.
+     * @param cause Attribution recorded with every move this request makes.
      * @return The actual amount of memory spilled (in bytes), which may be more, less
      * or equal to the requested.
      *
      * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
      * into, i.e. `MemoryType::DISK`.
      */
-    std::size_t spill(std::size_t amount, MemoryType mem_type);
+    std::size_t spill(std::size_t amount, MemoryType mem_type, SpillCause cause = {});
 
     /**
      * @brief Attempts to free up memory by spilling data until the requested headroom is
@@ -156,6 +163,7 @@ class SpillManager {
      * `headroom`.
      * @param mem_type The memory type to make headroom in, `MemoryType::DEVICE` by
      * default.
+     * @param cause Attribution recorded with every move this request makes.
      * @return The deficit found under the spill lock and what was spilled towards it.
      *
      * @throws std::invalid_argument if @p mem_type has no lower memory type to spill
@@ -164,7 +172,9 @@ class SpillManager {
      * @see BufferResource::memory_available_for_reservation()
      */
     HeadroomResult spill_to_make_headroom(
-        std::int64_t headroom = 0, MemoryType mem_type = MemoryType::DEVICE
+        std::int64_t headroom = 0,
+        MemoryType mem_type = MemoryType::DEVICE,
+        SpillCause cause = {}
     );
 
     /**
@@ -208,6 +218,8 @@ class SpillManager {
          * @param headroom The headroom (in bytes).
          * @param mem_types The memory types to make room in, in order of preference.
          * Types that the buffer resource cannot reserve are skipped.
+         * @param trigger Who asks for the headroom, recorded as the trigger of the
+         * spills made for it, see `SpillReason::HEADROOM_REQUEST`.
          * @return The memory type asked, or `std::nullopt` if none was asked.
          *
          * @throws std::invalid_argument if @p mem_types contains a memory type with no
@@ -217,7 +229,8 @@ class SpillManager {
         std::optional<MemoryType> request(
             SpillManager& spill_manager,
             std::int64_t headroom,
-            std::span<MemoryType const> mem_types
+            std::span<MemoryType const> mem_types,
+            ReservationContext trigger = {}
         );
 
         /**
@@ -303,6 +316,9 @@ class SpillManager {
      *
      * @param headroom The target amount of headroom (in bytes).
      * @param mem_type The memory type to make headroom in.
+     * @param trigger Who asks for the headroom. The round's spill is recorded with
+     * `SpillReason::HEADROOM_REQUEST` and the trigger of the round's largest request,
+     * the first of equal ones.
      * @return The round that handles this request, or `std::nullopt` if nothing was
      * recorded because there is no periodic spill thread, the thread has failed, or
      * @p headroom is not positive. The request has been handled once `rounds_handled` of
@@ -312,7 +328,7 @@ class SpillManager {
      * into, i.e. `MemoryType::DISK`.
      */
     std::optional<std::uint64_t> request_headroom(
-        std::int64_t headroom, MemoryType mem_type
+        std::int64_t headroom, MemoryType mem_type, ReservationContext trigger
     );
 
     /**
@@ -327,6 +343,8 @@ class SpillManager {
         /// Largest headroom requested since the spill thread last took the target,
         /// zero if none.
         std::int64_t target{0};
+        /// Who asked for `target`, the first if several asked for the same amount.
+        ReservationContext trigger{};
         /// Rounds started.
         std::uint64_t rounds_taken{0};
         /// Rounds handled, at most one less than `rounds_taken`.
@@ -352,9 +370,13 @@ class SpillManager {
      *
      * @param amount The amount of memory (in bytes) to spill.
      * @param mem_type The memory type to spill from.
+     * @param recorder Records each spill performed, stamped with the cause of the
+     * request.
      * @return The actual amount of memory spilled (in bytes).
      */
-    std::size_t spill_unsafe(std::size_t amount, MemoryType mem_type);
+    std::size_t spill_unsafe(
+        std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+    );
 
     /**
      * @brief Pause the periodic spill thread unless a headroom request is pending. The
@@ -387,24 +409,28 @@ class SpillManager {
      *
      * @param mem_type The memory type to make headroom in.
      * @param headroom The headroom to make, see `request_headroom()`.
+     * @param cause Attribution of the check's spills, see `spill_to_make_headroom()`.
      * @param failures Consecutive failed checks of @p mem_type. Only the first failure
      * of a streak, and its end, are reported.
      * @return The result of `spill_to_make_headroom()`, or `{headroom, 0}` if a spill
      * function threw.
      */
     HeadroomResult periodic_spill(
-        MemoryType mem_type, std::int64_t headroom, std::size_t& failures
+        MemoryType mem_type,
+        std::int64_t headroom,
+        SpillCause cause,
+        std::size_t& failures
     ) noexcept;
 
     /**
      * @brief Take the headroom target of @p mem_type for one periodic check.
      *
      * @param mem_type The memory type.
-     * @return The target and, if it is positive, the round it starts.
+     * @return The target, the round it starts if it is positive, and who asked for
+     * it (see `HeadroomRequests::trigger`).
      */
-    std::pair<std::int64_t, std::optional<std::uint64_t>> take_headroom_request(
-        MemoryType mem_type
-    );
+    std::tuple<std::int64_t, std::optional<std::uint64_t>, ReservationContext>
+    take_headroom_request(MemoryType mem_type);
 
     std::optional<Duration> periodic_spill_check_;
     std::optional<detail::PausableThreadLoop> periodic_spill_thread_;

@@ -139,10 +139,13 @@ class StreamingMemoryReserveOrWait
     // then, so the test can skip itself. A wait that ends early still fails, since
     // elapsed time is only ever a lower bound.
     static Actor admitted_unless_stalled(
-        MemoryReserveOrWait& mrow, std::size_t size, bool& stalled
+        MemoryReserveOrWait& mrow,
+        std::size_t size,
+        bool& stalled,
+        ReservationContext reservation_context = {}
     ) {
         auto const start = Clock::now();
-        auto res = co_await mrow.reserve_or_wait(size, 0);
+        auto res = co_await mrow.reserve_or_wait(size, 0, reservation_context);
         if (res.size() == 0) {
             // 10 rather than the exact cap factor, to not depend on its value.
             EXPECT_GT(Clock::now() - start, 10 * mrow.timeout());
@@ -375,9 +378,9 @@ TEST_P(StreamingMemoryReserveOrWait, NoDeadlockWhenSpawningWithStaleHandle) {
 //
 // Pinning keeps the buffer resource's periodic spill thread out of the way, it only
 // acts once the available memory goes negative.
-class SpillRecorder {
+class SpillTracker {
   public:
-    SpillRecorder(
+    SpillTracker(
         BufferResource* br,
         std::int64_t available,
         std::size_t spillable,
@@ -387,9 +390,14 @@ class SpillRecorder {
         limit_ = allocated(*br_, mem_type_) + available;
         br_->set_memory_limit(mem_type_, limit_);
         fid_ = br_->spill_manager().add_spill_function(
-            [this](std::size_t amount, MemoryType) -> std::size_t {
+            [this](
+                std::size_t amount, MemoryType, SpillRecorder const& recorder
+            ) -> std::size_t {
                 std::lock_guard lock(mutex_);
                 amounts_.push_back(amount);
+                causes_.push_back(
+                    {.reason = recorder.reason(), .trigger = recorder.trigger()}
+                );
                 auto const spilled = std::min(amount, spillable_);
                 spillable_ -= spilled;
                 limit_ += safe_cast<std::int64_t>(spilled);
@@ -400,13 +408,18 @@ class SpillRecorder {
         );
     }
 
-    ~SpillRecorder() {
+    ~SpillTracker() {
         br_->spill_manager().remove_spill_function(fid_);
     }
 
     [[nodiscard]] std::vector<std::size_t> amounts() const {
         std::lock_guard lock(mutex_);
         return amounts_;
+    }
+
+    [[nodiscard]] std::vector<SpillCause> causes() const {
+        std::lock_guard lock(mutex_);
+        return causes_;
     }
 
   private:
@@ -417,6 +430,7 @@ class SpillRecorder {
     std::size_t fid_{};
     mutable std::mutex mutex_;
     std::vector<std::size_t> amounts_;
+    std::vector<SpillCause> causes_;
 };
 
 TEST_P(StreamingMemoryReserveOrWait, DoesNotSpillBeforeProgressTimeout) {
@@ -430,9 +444,7 @@ TEST_P(StreamingMemoryReserveOrWait, DoesNotSpillBeforeProgressTimeout) {
 
     // An outstanding reservation consumes all available memory. Before the fix, the
     // ordinary admission loop calls this spill function to unblock the waiter.
-    SpillRecorder spills{
-        br.get(), /* available = */ 10, /* spillable = */ 10, mem_type()
-    };
+    SpillTracker spills{br.get(), /* available = */ 10, /* spillable = */ 10, mem_type()};
     auto [outstanding, _] = br->reserve(mem_type(), 10, AllowOverbooking::NO);
     ASSERT_EQ(outstanding.size(), 10);
 
@@ -445,7 +457,7 @@ TEST_P(StreamingMemoryReserveOrWait, DoesNotSpillBeforeProgressTimeout) {
         }
     }(mrow));
     actors.push_back(
-        [](MemoryReserveOrWait& waiter, SpillRecorder const& spills) -> Actor {
+        [](MemoryReserveOrWait& waiter, SpillTracker const& spills) -> Actor {
             // The counter increments before each yield. Reaching two iterations proves
             // the first no-fit admission pass completed without relying on wall-clock
             // sleeps or a scheduling deadline.
@@ -471,7 +483,7 @@ TEST_P(StreamingMemoryReserveOrWait, ProgressTimeoutReturnsWithoutSpilling) {
     // A timeout must preserve its bounded-progress contract by handing back a
     // zero-size reservation. It must not evict queued device data merely to turn
     // that timeout into an immediate full reservation.
-    SpillRecorder spills{br.get(), /* available = */ 0, /* spillable = */ 10, mem_type()};
+    SpillTracker spills{br.get(), /* available = */ 0, /* spillable = */ 10, mem_type()};
     ASSERT_EQ(get_mem_avail(), 0);
 
     // The waiter completes via the timeout instead of hanging on its queue.
@@ -490,7 +502,7 @@ TEST_P(StreamingMemoryReserveOrWait, NoSpillWhenMemoryIsAvailable) {
         ctx->br()
     };
 
-    SpillRecorder spills{
+    SpillTracker spills{
         br.get(), /* available = */ 1024, /* spillable = */ 0, mem_type()
     };
 
@@ -818,18 +830,20 @@ class BlockingSpill {
         limit_ = allocated(*br_, mem_type_);
         br_->set_memory_limit(mem_type_, limit_);
         fid_ = br_->spill_manager().add_spill_function(
-            [this](std::size_t, MemoryType) -> std::size_t {
-                std::size_t frees{0};
+            [this](
+                std::size_t, MemoryType, rapidsmpf::SpillRecorder const&
+            ) -> std::size_t {
+                std::size_t bytes_freed{0};
                 {
                     std::unique_lock lock(mutex_);
                     int const me = ++entered_;
                     cv_.notify_all();
                     cv_.wait(lock, [&] { return released_ >= me; });
-                    frees = frees_;
+                    bytes_freed = frees_;
                 }
-                limit_ += safe_cast<std::int64_t>(frees);
+                limit_ += safe_cast<std::int64_t>(bytes_freed);
                 br_->set_memory_limit(mem_type_, limit_);
-                return frees;
+                return bytes_freed;
             },
             /* priority = */ 1
         );
@@ -1034,14 +1048,15 @@ TEST_P(StreamingMemoryReserveOrWait, SpillOnTimeoutAdmitsTheRequest) {
     MemoryReserveOrWait mrow{
         spill_on_timeout_options("100ms"), mem_type(), ctx->executor(), br_stats
     };
-    SpillRecorder spills{
+    SpillTracker spills{
         br_stats.get(), /* available = */ 0, /* spillable = */ 10, mem_type()
     };
 
+    auto const trigger = ReservationContextCreator{}.create();
     bool stalled{false};
     std::vector<Actor> actors;
     // Admitted with a full reservation rather than the zero-size timeout result.
-    actors.push_back(admitted_unless_stalled(mrow, 10, stalled));
+    actors.push_back(admitted_unless_stalled(mrow, 10, stalled, trigger));
     run_actor_network(std::move(actors));
     if (stalled) {
         GTEST_SKIP() << "The run stalled until the spill wait cap, nothing to check";
@@ -1049,6 +1064,10 @@ TEST_P(StreamingMemoryReserveOrWait, SpillOnTimeoutAdmitsTheRequest) {
 
     // The timeout asked for room for the request, once.
     EXPECT_EQ(spills.amounts(), std::vector<std::size_t>{10});
+    auto const causes = spills.causes();
+    ASSERT_EQ(causes.size(), 1u);
+    EXPECT_EQ(causes.front().reason, SpillReason::HEADROOM_REQUEST);
+    EXPECT_EQ(causes.front().trigger, trigger);
     EXPECT_EQ(stats->get_stat(stat_name("wait-spill-rescued")).value(), 1.0);
     EXPECT_EQ(stats->get_stat(stat_name("wait-timeout")).value(), 0.0);
 }
@@ -1063,7 +1082,7 @@ TEST_P(
         spill_on_timeout_options("10ms"), mem_type(), ctx->executor(), br_stats
     };
     // Nothing to spill.
-    SpillRecorder spills{
+    SpillTracker spills{
         br_stats.get(), /* available = */ 0, /* spillable = */ 0, mem_type()
     };
 

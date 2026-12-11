@@ -340,7 +340,7 @@ class HeadroomRequestingAllocator {
      * @brief Construct an allocator.
      *
      * @param reservation_context Opaque telemetry attribution token attached to the
-     * memory reservations.
+     * memory reservations, and the trigger of spills made for its headroom requests.
      */
     explicit HeadroomRequestingAllocator(ReservationContext reservation_context = {});
 

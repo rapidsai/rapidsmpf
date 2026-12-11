@@ -38,6 +38,7 @@ inline const std::unordered_map<std::string, std::string> DEFAULTS{
     {"memory_reserve_spill_on_timeout", "false"},
     {"allow_overbooking_by_default", "true"},
     {"max_reservation_events", "1000000"},
+    {"max_spill_events", "1000000"},
     {"log", "WARN"},
     {"ucxx_progress_mode", "thread-blocking"},
     {"disk_spill_dir", "false"},
