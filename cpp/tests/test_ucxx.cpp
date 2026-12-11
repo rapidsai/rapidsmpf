@@ -83,13 +83,48 @@ TEST(UCXXLifetimeTest, ReleasesWorkerAndContextWhenCommunicatorIsDestroyed) {
     EXPECT_TRUE(weak_context.expired());
 }
 
+/// @brief Exits the process if not destroyed within `timeout`, instead of hanging.
+class Watchdog {
+  public:
+    explicit Watchdog(std::chrono::seconds timeout)
+        : thread_{[this, timeout] {
+              std::unique_lock lock(mutex_);
+              if (!cv_.wait_for(lock, timeout, [this] { return done_; })) {
+                  std::fprintf(stderr, "watchdog: the test did not finish in time\n");
+                  std::fflush(nullptr);
+                  std::_Exit(EXIT_FAILURE);
+              }
+          }} {}
+
+    Watchdog(Watchdog const&) = delete;
+    Watchdog& operator=(Watchdog const&) = delete;
+
+    ~Watchdog() {
+        {
+            std::lock_guard lock(mutex_);
+            done_ = true;
+        }
+        cv_.notify_one();
+        thread_.join();
+    }
+
+  private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool done_{false};
+    std::thread thread_;
+};
+
 TEST(UCXXTeardownTest, DoesNotWaitForPeerWithIncompleteSend) {
     auto comm = GlobalEnvironment->new_comm();
-    if (comm == nullptr || comm->nranks() < 2) {
-        GTEST_SKIP() << "Requires a dedicated communicator with at least 2 ranks";
+    // Two ranks are enough, and destroying the communicator on rank 0 takes the whole
+    // close timeout.
+    if (comm == nullptr || comm->nranks() != 2) {
+        GTEST_SKIP() << "Requires a dedicated communicator with 2 ranks";
     }
+    Watchdog watchdog{std::chrono::seconds{60}};
     auto const rank = comm->rank();
-    if (rank != 0) {
+    if (rank == 1) {
         // Too large to be sent eagerly, so the send cannot complete before rank 0
         // receives it, which it never does.
         auto future = comm->send(
@@ -102,30 +137,8 @@ TEST(UCXXTeardownTest, DoesNotWaitForPeerWithIncompleteSend) {
         comm.reset();
     }
     GlobalEnvironment->barrier();
-    if (rank == 0) {
-        // Destroying the communicator closes the endpoint to a peer that is gone, which
-        // must not wait for it. Abort instead of hanging if it does.
-        std::mutex mutex;
-        std::condition_variable cv;
-        bool destroyed = false;
-        std::thread watchdog([&] {
-            std::unique_lock lock(mutex);
-            if (!cv.wait_for(lock, std::chrono::seconds{60}, [&] { return destroyed; })) {
-                std::fprintf(
-                    stderr, "destroying the communicator did not return within 60 s\n"
-                );
-                std::fflush(nullptr);
-                std::_Exit(EXIT_FAILURE);
-            }
-        });
-        comm.reset();
-        {
-            std::lock_guard lock(mutex);
-            destroyed = true;
-        }
-        cv.notify_one();
-        watchdog.join();
-    }
+    // Rank 0 closes its endpoint to rank 1, which is gone. That must not wait for it.
+    comm.reset();
     GlobalEnvironment->barrier();
 }
 
