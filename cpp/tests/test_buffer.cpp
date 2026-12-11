@@ -52,7 +52,7 @@ void checked_memset(
     if (mem_type == MemoryType::HOST) {
         // Pageable host memory may not be device-accessible. Use a host callback
         // to keep the write ordered on the stream.
-        auto* args = new HostMemsetArgs{ptr, size, value};
+        auto* args = new HostMemsetArgs{.ptr = ptr, .size = size, .value = value};
         auto const status = cudaLaunchHostFunc(stream.get(), host_memset, args);
         if (status != cudaSuccess) {
             delete args;
