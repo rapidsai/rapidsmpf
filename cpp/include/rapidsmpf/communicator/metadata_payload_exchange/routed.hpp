@@ -4,15 +4,21 @@
  */
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <memory>
+#include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
-#include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/transport.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
+#include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
 namespace rapidsmpf::communicator {
@@ -22,7 +28,21 @@ namespace rapidsmpf::communicator {
  *
  * A message is a `Message`: serialized metadata, an optional payload `Buffer`, and the
  * peer rank it is sent to or received from. This is the exchange used by the
- * collectives. Currently, all messages are exchanged by a `TagMetadataPayloadExchange`.
+ * collectives.
+ *
+ * The exchange sends the metadata of each message itself, and moves its payload with
+ * a transport (see `Transport`). Currently, the only transport is `TagTransport`.
+ *
+ * A payload of any memory type can be sent, and the receive buffer allocator may return
+ * any memory type. If no transport can move the payload between those memory types, the
+ * exchange stages it: on the sender, it copies the payload into a memory type a
+ * transport takes, and on the receiver, it receives the payload into a memory type the
+ * transport can write and copies it into the allocated receive buffer. Staging buffers
+ * are reserved like `BufferResource::ensure_memory_type()` does. On the sender, they
+ * may overbook memory. On the receiver, the staging buffer is part of the receive
+ * buffer allocation: with `AllocationMode::MAY_FAIL`, the allocation fails if the
+ * staging buffer doesn't fit, and only a forced allocation may overbook it. `send()`
+ * and `progress()` block while staging copies run.
  *
  * @note This class is not thread-safe. All methods except `sendable_memory_types()` must
  * be called from the same thread.
@@ -73,8 +93,6 @@ namespace rapidsmpf::communicator {
  * blocks while it runs. Without it, the payload is delivered in the forced buffer. An
  * exception thrown by it propagates out of `progress()` and is a fatal, unrecoverable
  * error, like one thrown by the allocator.
- *
- * Only payloads in `sendable_memory_types()` of their destination can be sent.
  */
 class RoutedMetadataPayloadExchange {
   public:
@@ -121,11 +139,18 @@ class RoutedMetadataPayloadExchange {
     RoutedMetadataPayloadExchange& operator=(RoutedMetadataPayloadExchange&&) = delete;
 
     /**
+     * @brief Destructor.
+     *
+     * Logs a warning if the exchange is not finished and idle.
+     */
+    ~RoutedMetadataPayloadExchange() noexcept;
+
+    /**
      * @brief Get the memory types of payloads that can be sent to a remote rank.
      *
-     * Callers must only send payloads in one of these memory types. The result
-     * includes at least `ADDRESSABLE_MEMORY_TYPES`, is fixed at construction, and this
-     * method may be called from any thread.
+     * Callers must only send payloads in one of these memory types. Currently, these
+     * are all memory types (`MEMORY_TYPES`), since payloads are staged when needed. The
+     * result is fixed at construction, and this method may be called from any thread.
      *
      * @param dst The destination rank.
      * @return The sendable memory types in decreasing order of preference.
@@ -216,7 +241,112 @@ class RoutedMetadataPayloadExchange {
     [[nodiscard]] bool is_idle() const;
 
   private:
-    std::unique_ptr<TagMetadataPayloadExchange> tag_;
+    using TransferID = Transport::TransferID;
+
+    /// @brief A received message, waiting for its payload.
+    struct Incoming {
+        std::unique_ptr<Message> message;
+        TransferID id{0};
+        std::size_t payload_size{0};
+        std::uint8_t transport{0};  ///< Index into `transports_`.
+        MemoryType input{MemoryType::HOST};  ///< The memory type the payload was sent in.
+        /// The allocated receive buffer, if the payload is received into a staging buffer
+        /// and copied into it afterwards.
+        std::unique_ptr<Buffer> staged_into;
+        std::uint64_t arrival{0};  ///< Local arrival order, used to pick the oldest.
+        /// Whether the receive buffer was allocated by forcing progress.
+        bool forced_allocation{false};
+
+        [[nodiscard]] bool is_awaiting_buffer() const {
+            return payload_size > 0 && message->data() == nullptr;
+        }
+    };
+
+    /// @brief A message sent with `AfterSend::RETAIN`, waiting for its send to complete.
+    struct Retained {
+        /// The message, without its payload unless the payload was staged.
+        std::unique_ptr<Message> message;
+        TransferID id{0};
+        bool has_payload{false};
+    };
+
+    /// @brief The communication state of a single peer.
+    struct PeerState {
+        // Received messages waiting for their payload receive to start, in order.
+        std::deque<Incoming> incoming;
+        // Messages whose payload receive has started, in order.
+        std::deque<Incoming> in_transit;
+        // Retained messages, in send order.
+        std::deque<Retained> retained;
+        // Messages in `incoming` waiting for a receive buffer.
+        std::size_t num_awaiting_buffer{0};
+        // Messages sent to the peer.
+        std::size_t messages_sent{0};
+        // Messages received from the peer.
+        std::size_t messages_received{0};
+        // Messages sent by the peer, known once `terminated` is set.
+        std::size_t messages_expected{0};
+        // Whether the termination marker of the peer has been received.
+        bool terminated{false};
+
+        [[nodiscard]] bool received_all() const noexcept {
+            return terminated && messages_received >= messages_expected;
+        }
+
+        [[nodiscard]] bool io_idle() const noexcept {
+            return incoming.empty() && in_transit.empty() && retained.empty();
+        }
+    };
+
+    [[nodiscard]] std::uint8_t select_transport(MemoryType input) const;
+    void receive_metadata();
+    void start_payload_receives();
+    [[nodiscard]] bool try_attach_receive_buffer(Incoming& incoming, AllocationMode mode);
+    void force_allocation_progress_if_stalled();
+    void progress_transports();
+    void deliver_received();
+    void release_retained();
+
+    std::shared_ptr<Communicator> comm_;
+    Tag const metadata_tag_;
+    ReceiveBufferPolicy receive_buffer_policy_;
+    Duration const allocation_timeout_;
+    BufferResource* br_;
+    std::shared_ptr<Statistics> statistics_;
+
+    // The transports, in order of preference. The trailer of a message holds the index
+    // of the transport of its payload.
+    std::vector<std::unique_ptr<Transport>> transports_;
+    // The memory types payloads can be sent in, in decreasing order of preference.
+    std::vector<MemoryType> sendable_memory_types_;
+
+    std::unordered_map<Rank, PeerState> peers_;
+
+    // Receive buffer allocation state:
+    // - `total_awaiting_buffer_`: messages waiting for a buffer, over all peers.
+    // - `allocation_stall_start_`: start of the current period without a successful
+    //   receive buffer allocation, set while at least one message is waiting.
+    // - `next_arrival_`: arrival counter for incoming messages.
+    std::size_t total_awaiting_buffer_{0};
+    std::optional<Clock::time_point> allocation_stall_start_{};
+    std::uint64_t next_arrival_{0};
+
+    // Whether `finish()` has been called.
+    bool finished_{false};
+
+    // Metadata sends in flight.
+    std::vector<std::unique_ptr<Communicator::Future>> metadata_sends_;
+    // Completed payload receives, waiting for an earlier message from the same peer.
+    std::unordered_map<TransferID, std::unique_ptr<Buffer>> received_payloads_;
+    // Payloads of retained messages. `nullptr` while the send is in flight.
+    std::unordered_map<TransferID, std::unique_ptr<Buffer>> retained_payloads_;
+    // Messages ready to be returned by `recv()`.
+    std::vector<std::unique_ptr<Message>> received_messages_;
+    // Sent messages ready to be returned by `release_sent()`.
+    std::vector<std::unique_ptr<Message>> sent_messages_;
+
+    // Sequence number of the next message, combined with the rank into a TransferID.
+    std::uint64_t next_message_id_{0};
 };
 
 }  // namespace rapidsmpf::communicator

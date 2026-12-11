@@ -901,10 +901,9 @@ TEST(Shuffler, RejectsNullBufferResource) {
     );
 }
 
-// Chunks for another rank wait to be sent, so insert() must not spill them to disk.
-// With no host room, insert() spills the local chunk to disk and leaves the remote
-// chunks on the device.
-TEST(Shuffler, InsertSpillsOnlyLocalChunksToDisk) {
+// With no host room, insert() spills every chunk to disk, also the chunks for another
+// rank, which are sent from disk.
+TEST(Shuffler, InsertSpillsAllChunksToDisk) {
     auto const& comm = GlobalEnvironment->comm_;
     if (comm->nranks() < 2) {
         GTEST_SKIP() << "Test requires multiple ranks";
@@ -936,10 +935,7 @@ TEST(Shuffler, InsertSpillsOnlyLocalChunksToDisk) {
     progress_thread->pause();
     br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, -(1LL << 40));
     shuffler.insert(std::move(chunks));
-    EXPECT_EQ(
-        mr.get_main_record().num_current_allocs(),
-        rapidsmpf::safe_cast<std::int64_t>(comm->nranks() - 1)
-    );
+    EXPECT_EQ(mr.get_main_record().num_current_allocs(), 0);
     // No rank sends before all ranks have checked, so no received chunk is counted.
     GlobalEnvironment->barrier();
     br->set_memory_limit(rapidsmpf::MemoryType::DEVICE, 1LL << 40);
