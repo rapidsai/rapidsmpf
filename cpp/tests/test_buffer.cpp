@@ -184,9 +184,6 @@ TEST_P(BufferRebindStreamTest, RebindStreamSynchronizesCorrectly) {
         checked_memset(ptr, test_size / 2, 0xCD, stream, mem_type);
     });
 
-    if (mem_type == MemoryType::HOST) {
-        stream2.sync();  // CUDA may copy between pageable host buffers synchronously.
-    }
     std::vector<std::uint8_t> result(test_size);
     RAPIDSMPF_CUDA_TRY(
         cuda_memcpy_async(result.data(), buffer1->data(), test_size, stream2)
@@ -228,9 +225,6 @@ TEST_P(BufferRebindStreamTest, MultipleRebinds) {
         checked_memset(ptr + test_size / 2, test_size / 2, 0x33, stream, mem_type);
     });
 
-    if (mem_type == MemoryType::HOST) {
-        stream1.sync();  // CUDA may copy between pageable host buffers synchronously.
-    }
     std::vector<std::uint8_t> result(test_size);
     RAPIDSMPF_CUDA_TRY(
         cuda_memcpy_async(result.data(), buffer->data(), test_size, stream1)
