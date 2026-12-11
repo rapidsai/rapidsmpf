@@ -291,9 +291,12 @@ TEST_P(BufferHostWriteEventTest, NotReadyUntilStreamReachesAllocation) {
         GTEST_SKIP() << "Pinned memory resources are not supported on this system";
     }
     auto stream_pool = std::make_shared<StreamPool>(1);
+    auto const pinned_pool_properties = mem_type == MemoryType::PINNED_HOST
+                                            ? PinnedPoolProperties{}
+                                            : PinnedMemoryDisabled;
     auto br = BufferResource::create(
         rmm::mr::get_current_device_resource_ref(),
-        PinnedPoolProperties{},
+        pinned_pool_properties,
         std::unordered_map<MemoryType, std::int64_t>{},
         std::nullopt,
         stream_pool
