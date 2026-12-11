@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -32,6 +33,7 @@
 #include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/statistics.hpp>
 
+#include "communicator/metadata_payload_exchange/routes/tag_route.hpp"
 #include "environment.hpp"
 #include "utils.hpp"
 
@@ -1474,6 +1476,94 @@ TEST_F(MetadataPayloadExchangeTest, RejectsDiskBackedSend) {
         std::invalid_argument
     );
     EXPECT_TRUE(comm_interface->is_idle());
+}
+
+// Each rank sends payloads to the next rank and receives them from the previous rank
+// with a `TagRoute` directly, without an exchange. Payload `i` starts with byte `i`, so a
+// payload received under the wrong transfer ID is detected.
+TEST_F(MetadataPayloadExchangeTest, TagRouteMovesPayloads) {
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Test requires at least 2 ranks";
+    }
+    Rank const next_rank = (comm->rank() + 1) % comm->nranks();
+    Rank const prev_rank = (comm->rank() + comm->nranks() - 1) % comm->nranks();
+    constexpr std::size_t num_payloads = 3;
+    constexpr std::size_t data_size = 256;
+    auto const id_of = [](Rank sender, std::size_t i) -> Route::TransferID {
+        return (safe_cast<std::uint64_t>(sender) << 32) | i;
+    };
+    auto const content_of = [](std::size_t i) {
+        std::vector<std::uint8_t> ret(data_size);
+        std::iota(ret.begin(), ret.end(), static_cast<std::uint8_t>(i));
+        return ret;
+    };
+    auto const make_payload = [&](std::size_t i) {
+        auto ret = allocate_receive_buffer(data_size);
+        auto const content = content_of(i);
+        ret->write_access([&](std::byte* ptr, cuda::stream_ref stream) {
+            RAPIDSMPF_CUDA_TRY(
+                cuda_memcpy_async(ptr, content.data(), content.size(), stream)
+            );
+        });
+        ret->stream().sync();
+        return ret;
+    };
+
+    TagRoute route(exchange_comm, Tag{OpID{47}, 1});
+    EXPECT_EQ(
+        route.transfer_memory_types().size(),
+        ADDRESSABLE_MEMORY_TYPES.size() * ADDRESSABLE_MEMORY_TYPES.size()
+    );
+    EXPECT_TRUE(route.is_idle());
+    EXPECT_THROW(
+        route.send(next_rank, id_of(comm->rank(), 0), nullptr), std::logic_error
+    );
+    EXPECT_THROW(route.recv(prev_rank, id_of(prev_rank, 0), nullptr), std::logic_error);
+
+    for (std::size_t i = 0; i < num_payloads; ++i) {
+        route.send(next_rank, id_of(comm->rank(), i), make_payload(i));
+        route.recv(prev_rank, id_of(prev_rank, i), allocate_receive_buffer(data_size));
+    }
+    // A transfer ID already in flight is rejected without starting a transfer.
+    EXPECT_THROW(
+        route.send(next_rank, id_of(comm->rank(), 0), make_payload(0)), std::logic_error
+    );
+    EXPECT_THROW(
+        route.recv(prev_rank, id_of(prev_rank, 0), allocate_receive_buffer(data_size)),
+        std::logic_error
+    );
+    EXPECT_FALSE(route.is_idle());
+
+    std::vector<Route::Transfer> sent;
+    std::vector<Route::Transfer> received;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (!route.is_idle() && std::chrono::steady_clock::now() < deadline) {
+        auto completed = route.progress();
+        std::ranges::move(completed.sent, std::back_inserter(sent));
+        std::ranges::move(completed.received, std::back_inserter(received));
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(route.is_idle());
+    ASSERT_EQ(sent.size(), num_payloads);
+    ASSERT_EQ(received.size(), num_payloads);
+    std::ranges::sort(sent, {}, &Route::Transfer::id);
+    std::ranges::sort(received, {}, &Route::Transfer::id);
+    for (std::size_t i = 0; i < num_payloads; ++i) {
+        EXPECT_EQ(sent[i].id, id_of(comm->rank(), i));
+        EXPECT_NE(sent[i].buffer, nullptr);
+        EXPECT_EQ(received[i].id, id_of(prev_rank, i));
+        ASSERT_NE(received[i].buffer, nullptr);
+        ASSERT_EQ(received[i].buffer->size, data_size);
+        std::vector<std::uint8_t> content(data_size);
+        RAPIDSMPF_CUDA_TRY(cuda_memcpy_async(
+            content.data(),
+            received[i].buffer->data(),
+            data_size,
+            received[i].buffer->stream()
+        ));
+        received[i].buffer->stream().sync();
+        EXPECT_EQ(content, content_of(i)) << "payload " << i;
+    }
 }
 
 TEST_F(MetadataPayloadExchangeTest, AllRemoteRanks) {
