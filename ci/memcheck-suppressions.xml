@@ -4,8 +4,10 @@ SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 SPDX-License-Identifier: Apache-2.0
 -->
 <ComputeSanitizerOutput>
-  <!-- Allocation-failure tests deliberately exhaust a capped CUDA memory pool.
-       GoogleTest still checks that RAPIDSMPF handles these failures correctly. -->
+  <!-- Our tests deliberately trigger (and handle) an OOM.
+       These raise a CUDA_ERROR_OUT_OF_MEMORY, which compute-sanitizer
+       records as an error, which would fail our CI job unless it's
+       suppressed here. -->
   <record>
     <kind>Api</kind>
     <what>
@@ -13,5 +15,14 @@ SPDX-License-Identifier: Apache-2.0
       <error>CUDA_ERROR_OUT_OF_MEMORY</error>
       <result>2</result>
     </what>
+    <hostStack>
+      <saveLocation>error</saveLocation>
+      <frame>
+        <module>.*/libcuda.so.*</module>
+      </frame>
+      <frame>
+        <func>rapidsmpf::detail::RmmResourceAdaptorImpl&lt;cuda::.*pinned_memory_pool&gt;::allocate.*</func>
+      </frame>
+    </hostStack>
   </record>
 </ComputeSanitizerOutput>
