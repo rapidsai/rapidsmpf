@@ -15,10 +15,8 @@
 
 #include <gtest/gtest.h>
 
-#include <cuda/memory>
 #include <cuda/stream>
 
-#include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
@@ -52,8 +50,8 @@ void checked_memset(
     MemoryType mem_type
 ) {
     if (mem_type == MemoryType::HOST) {
-        // Pageable host pointers need not be registered with CUDA. Enqueue the
-        // host write in stream order without probing the pointer with CUDA.
+        // Pageable host memory may not be device-accessible. Use a host callback
+        // to keep the write ordered on the stream.
         auto* args = new HostMemsetArgs{ptr, size, value};
         auto const status = cudaLaunchHostFunc(stream.get(), host_memset, args);
         if (status != cudaSuccess) {
@@ -62,11 +60,7 @@ void checked_memset(
         }
         return;
     }
-    if (cuda::is_device_accessible(ptr, rmm::get_current_cuda_device().value())) {
-        RAPIDSMPF_CUDA_TRY(cudaMemsetAsync(ptr, value, size, stream.get()));
-    } else {
-        std::memset(ptr, value, size);
-    }
+    RAPIDSMPF_CUDA_TRY(cudaMemsetAsync(ptr, value, size, stream.get()));
 }
 
 }  // namespace
