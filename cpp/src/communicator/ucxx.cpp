@@ -435,6 +435,25 @@ class SharedResources {
     }
 
     /**
+     * @brief Get all registered endpoints, each once.
+     *
+     * @return The endpoints registered by rank or by handle.
+     */
+    [[nodiscard]] std::vector<std::shared_ptr<::ucxx::Endpoint>> all_endpoints() {
+        std::vector<std::shared_ptr<::ucxx::Endpoint>> endpoints;
+        std::lock_guard<std::mutex> lock(endpoints_mutex_);
+        for (auto const& [rank, endpoint] : rank_to_endpoint_) {
+            endpoints.push_back(endpoint);
+        }
+        for (auto const& [handle, endpoint] : endpoints_) {
+            if (!contains(endpoints, endpoint)) {
+                endpoints.push_back(endpoint);
+            }
+        }
+        return endpoints;
+    }
+
+    /**
      * @brief Cancel the in-flight requests of all endpoints.
      *
      * The cancellation runs on the UCX progress thread if it is running, waiting at
@@ -443,18 +462,58 @@ class SharedResources {
      * @param period The maximum time to wait for each endpoint.
      */
     void cancel_inflight_requests(std::chrono::nanoseconds period) {
-        std::vector<std::shared_ptr<::ucxx::Endpoint>> endpoints;
-        {
-            std::lock_guard<std::mutex> lock(endpoints_mutex_);
-            for (auto const& [rank, endpoint] : rank_to_endpoint_) {
-                endpoints.push_back(endpoint);
+        for (auto& endpoint : all_endpoints()) {
+            // Cancel the requests of the other endpoints even if one fails.
+            try {
+                std::ignore = endpoint->cancelInflightRequestsBlocking(
+                    safe_cast<std::uint64_t>(period.count())
+                );
+            } catch (std::exception const& e) {
+                logger->warn("failed to cancel the requests of an endpoint: ", e.what());
             }
         }
-        for (auto& endpoint : endpoints) {
-            std::ignore = endpoint->cancelInflightRequestsBlocking(
-                safe_cast<std::uint64_t>(period.count())
-            );
+    }
+
+    /**
+     * @brief Close all endpoints, waiting at most `timeout` for them.
+     *
+     * Submits the close of every endpoint at once and progresses the worker until all
+     * closes completed or `timeout` expired. Destroying an endpoint whose close was
+     * submitted doesn't wait for the close again.
+     *
+     * Without UCX endpoint error handling, a close may never complete, e.g., when the
+     * peer destroyed its endpoint while one of its sends to this rank was incomplete.
+     * Such an endpoint is leaked, and with it the worker and the UCX context. Endpoints
+     * registered after this call are not closed by it.
+     *
+     * @param timeout The maximum time to wait for all closes.
+     * @return The number of endpoints whose close did not complete in time.
+     */
+    std::size_t close_endpoints(std::chrono::nanoseconds timeout) {
+        std::vector<std::shared_ptr<::ucxx::Request>> closes;
+        for (auto const& endpoint : all_endpoints()) {
+            // Submit the other closes even if one fails.
+            try {
+                // `nullptr` if the endpoint is already closed or closing.
+                std::shared_ptr<::ucxx::Request> close = endpoint->closeBuilder().build();
+                if (close != nullptr) {
+                    closes.push_back(std::move(close));
+                }
+            } catch (std::exception const& e) {
+                logger->warn("failed to close an endpoint: ", e.what());
+            }
         }
+        auto const deadline = std::chrono::steady_clock::now() + timeout;
+        auto pending = [&closes] {
+            return std::ranges::count_if(closes, [](auto const& c) {
+                return !c->isCompleted();
+            });
+        };
+        while (pending() > 0 && std::chrono::steady_clock::now() < deadline) {
+            progress_worker();
+            std::this_thread::yield();
+        }
+        return safe_cast<std::size_t>(pending());
     }
 
     /**
@@ -1902,6 +1961,9 @@ namespace {
 /// @brief How long `~UCXX()` waits for the cancellation of each endpoint's requests.
 constexpr auto cancel_inflight_period = std::chrono::milliseconds{100};
 
+/// @brief How long `~UCXX()` waits for the close of all endpoints.
+constexpr auto close_endpoints_timeout = std::chrono::seconds{5};
+
 /**
  * @brief The in-flight communication of a destroyed UCXX future.
  *
@@ -1967,6 +2029,29 @@ UCXX::~UCXX() noexcept {
         [this] { shared_resources_->cancel_inflight_requests(cancel_inflight_period); },
         [this] { shared_resources_->progress_worker(); }
     );
+    // Cancel what UCX can cancel of the requests still in flight on the endpoints, also
+    // those not owned by a future, before closing the endpoints.
+    try {
+        shared_resources_->cancel_inflight_requests(cancel_inflight_period);
+    } catch (...) {
+        // Best effort.
+    }
+    // Also before stopping the progress thread: without it, destroying an endpoint
+    // waits for its close without a bound.
+    try {
+        auto const not_closed =
+            shared_resources_->close_endpoints(close_endpoints_timeout);
+        if (not_closed > 0) {
+            log->warn(
+                not_closed,
+                " endpoint(s) did not close within ",
+                close_endpoints_timeout.count(),
+                " s, leaking them"
+            );
+        }
+    } catch (...) {
+        // Best effort, endpoints whose close was not submitted close when destroyed.
+    }
     shared_resources_->get_worker()->stopProgressThread();
 }
 
