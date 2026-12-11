@@ -308,6 +308,22 @@ class Shuffler {
     [[nodiscard]] std::span<PartID const> local_partitions() const;
 
     /**
+     * @brief Gets the metadata payload exchange used by this Shuffler.
+     *
+     * Data inserted for a partition owned by another rank must be in one of the
+     * exchange's `sendable_memory_types()` of that rank, or `insert()` moves it into one
+     * first.
+     *
+     * @note The exchange is driven by the progress thread. Only its thread-safe
+     * `sendable_memory_types()` may be called from another thread.
+     *
+     * @return The metadata payload exchange.
+     */
+    [[nodiscard]] communicator::MetadataPayloadExchange const& exchange() const noexcept {
+        return *mpe_;
+    }
+
+    /**
      * @brief The number of bits used to store the counter in a chunk ID.
      */
     static constexpr int chunk_id_counter_bits = 38;
