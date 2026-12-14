@@ -88,13 +88,25 @@ def test_drain_spill_events_preserves_reservation_events(
     device_mr: rmm.mr.CudaMemoryResource,
     stream: Stream,
 ) -> None:
-    br = BufferResource(device_mr, periodic_spill_check=None, max_spill_events=1)
-    partitions = [generate_packed_data(n, 0, stream, br) for n in (10, 20, 30)]
+    br = BufferResource(
+        device_mr,
+        periodic_spill_check=None,
+        max_reservation_events=1,
+        max_spill_events=1,
+    )
+    partitions = [generate_packed_data(n, 0, stream, br) for n in (10, 20)]
     owner = ReservationContextCreator().create()
 
     br.start_memory_event_recording()
-    for partition in partitions[:2]:
+    for partition in partitions:
         spill_partitions([partition], br=br, reservation_context=owner)
+    # Discard incidental spill reservations before recording a known event.
+    br.drain_reservation_events()
+    reservation, _ = br.reserve(
+        MemoryType.DEVICE, 100, allow_overbooking=False, reservation_context=owner
+    )
+    # The reservation event filled the cap, so the release is dropped.
+    br.release(reservation, 100)
 
     batch = br.drain_spill_events()
     assert isinstance(batch, SpillEventBatch)
@@ -108,13 +120,12 @@ def test_drain_spill_events_preserves_reservation_events(
     assert empty.spill_events == []
     assert empty.dropped_spill_event_count == 0
 
-    later_owner = ReservationContextCreator().create()
-    spill_partitions(partitions[2:], br=br, reservation_context=later_owner)
-    final = br.drain_memory_events()
-    (later_event,) = final.spill_events
-    assert later_event.owner == later_owner
-    assert final.dropped_spill_event_count == 0
-    assert any(r.reservation_context == owner for r in final.reservation_events)
+    reservations = br.drain_reservation_events()
+    (reservation_event,) = reservations.reservation_events
+    assert reservation_event.reservation_context == owner
+    assert reservation_event.memory_type == MemoryType.DEVICE
+    assert reservation_event.byte_delta == 100
+    assert reservations.dropped_reservation_event_count == 1
     br.stop_memory_event_recording()
 
 
