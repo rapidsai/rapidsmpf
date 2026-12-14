@@ -100,6 +100,8 @@ def test_spill_function_outlive_buffer_resource(
     with pytest.raises(ValueError):
         spill_manager.spill(10)
     with pytest.raises(ValueError):
+        spill_manager.spill_to_make_headroom(10)
+    with pytest.raises(ValueError):
         spill_manager.spill_generation(MemoryType.DEVICE)
     with pytest.raises(ValueError):
         spill_manager.spilling_now(MemoryType.DEVICE)
@@ -253,3 +255,78 @@ def test_spill_generation_when_spill_function_raises(
         sm.spill(10)
     assert sm.spill_generation(MemoryType.DEVICE) == start + 1
     assert not sm.spilling_now(MemoryType.DEVICE)
+
+
+def test_spill_to_make_headroom(
+    device_mr: rmm.mr.CudaMemoryResource,
+) -> None:
+    limit = 1000
+    br = BufferResource(
+        device_mr,
+        memory_limits={MemoryType.DEVICE: limit},
+        periodic_spill_check=None,
+    )
+    sm = br.spill_manager
+    calls: list[int] = []
+
+    def spill(amount: int, recorder: SpillRecorder) -> int:
+        calls.append(amount)
+        return 30
+
+    sm.add_spill_function(spill, priority=0)
+    assert br.memory_available_for_reservation(MemoryType.DEVICE) == limit
+
+    # The headroom is already available.
+    generation = sm.spill_generation(MemoryType.DEVICE)
+    assert sm.spill_to_make_headroom(limit) == (0, 0)
+    assert calls == []
+    assert sm.spill_generation(MemoryType.DEVICE) == generation
+
+    # The spill function is asked for the deficit and frees less than that.
+    assert sm.spill_to_make_headroom(limit + 100, MemoryType.DEVICE) == (100, 30)
+    assert calls == [100]
+    assert sm.spill_generation(MemoryType.DEVICE) == generation + 1
+
+
+def test_spill_to_make_headroom_host(
+    device_mr: rmm.mr.CudaMemoryResource,
+) -> None:
+    limit = 1000
+    br = BufferResource(
+        device_mr,
+        memory_limits={MemoryType.HOST: limit},
+        periodic_spill_check=None,
+    )
+    sm = br.spill_manager
+    calls: list[int] = []
+
+    def spill(amount: int, recorder: SpillRecorder) -> int:
+        calls.append(amount)
+        return amount
+
+    sm.add_spill_function(spill, priority=0)
+    assert br.memory_available_for_reservation(MemoryType.HOST) == limit
+    # Python spill functions are not called for host memory.
+    assert sm.spill_to_make_headroom(limit + 100, MemoryType.HOST) == (100, 0)
+    assert calls == []
+
+
+def test_spill_to_make_headroom_negative(
+    device_mr: rmm.mr.CudaMemoryResource,
+) -> None:
+    br = BufferResource(device_mr, periodic_spill_check=None)
+    br.set_memory_limit(MemoryType.DEVICE, -50)
+    assert br.memory_available_for_reservation(MemoryType.DEVICE) == -50
+    sm = br.spill_manager
+    sm.add_spill_function(lambda amount, recorder: amount, priority=0)
+
+    assert sm.spill_to_make_headroom(-60) == (0, 0)
+    assert sm.spill_to_make_headroom(-10) == (40, 40)
+
+
+def test_spill_to_make_headroom_rejects_unspillable_mem_type(
+    device_mr: rmm.mr.CudaMemoryResource,
+) -> None:
+    br = BufferResource(device_mr, periodic_spill_check=None)
+    with pytest.raises(ValueError):
+        br.spill_manager.spill_to_make_headroom(10, MemoryType.DISK)
