@@ -1019,37 +1019,51 @@ cdef class BufferResource:
 
     def drain_reservation_events(self):
         """
-        Atomically drain buffered reservation events as a ``ReservationEventBatch``.
+        Atomically drain buffered reservation events.
 
         Resets the reservation drop count. Recording stays active, and buffered
         spill events and their dropped-event count are unchanged. Releases may
         refer to reservations returned by an earlier drain in the same session.
-        Returns an empty batch if recording is disabled.
+
+        Returns
+        -------
+        ReservationEventBatch
+            The buffered reservation events and their dropped-event count.
+            An empty batch if recording is disabled.
         """
         cdef cpp_ReservationEventBatch batch
         with nogil:
             batch = deref(self._handle).drain_reservation_events()
-        return ReservationEventBatch(
-            reservation_events=_reservation_events_from_cpp(batch.reservation_events),
-            dropped_reservation_event_count=batch.dropped_reservation_event_count,
+        cdef ReservationEventBatch result = ReservationEventBatch.__new__(
+            ReservationEventBatch
         )
+        result.reservation_events = _reservation_events_from_cpp(
+            batch.reservation_events
+        )
+        result.dropped_reservation_event_count = batch.dropped_reservation_event_count
+        return result
 
     def drain_spill_events(self):
         """
         Atomically drain buffered spill and device unspill events.
 
-        Returns a ``SpillEventBatch`` and resets the spill drop count.
+        Resets the spill drop count.
         Recording stays active, and buffered reservation events and their
         dropped-event count are unchanged.
-        Returns an empty batch if recording is disabled.
+
+        Returns
+        -------
+        SpillEventBatch
+            The buffered spill and device unspill events and their dropped-event
+            count. An empty batch if recording is disabled.
         """
         cdef cpp_SpillEventBatch batch
         with nogil:
             batch = deref(self._handle).drain_spill_events()
-        return SpillEventBatch(
-            spill_events=_spill_events_from_cpp(batch.spill_events),
-            dropped_spill_event_count=batch.dropped_spill_event_count,
-        )
+        cdef SpillEventBatch result = SpillEventBatch.__new__(SpillEventBatch)
+        result.spill_events = _spill_events_from_cpp(batch.spill_events)
+        result.dropped_spill_event_count = batch.dropped_spill_event_count
+        return result
 
     def stop_memory_event_recording(self):
         """Disable recording and return the final ``MemoryEventBatch``."""

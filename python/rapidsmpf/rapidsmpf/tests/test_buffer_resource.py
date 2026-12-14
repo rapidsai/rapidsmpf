@@ -24,6 +24,7 @@ from rapidsmpf.memory.buffer_resource import (
     ReservationEvent,
     ReservationEventBatch,
     SpillEvent,
+    SpillEventBatch,
     SpillReason,
     allow_overbooking_by_default_from_options,
     max_reservation_events_from_options,
@@ -660,6 +661,16 @@ def test_memory_event_types() -> None:
     assert batch.dropped_spill_event_count == 0
     assert "spill_events=<1 events>" in repr(batch)
     assert MemoryEventBatch(reservation_events=[]).spill_events == []
+
+    reservation_batch = ReservationEventBatch(reservation_events=[])
+    assert reservation_batch.reservation_events == []
+    assert reservation_batch.dropped_reservation_event_count == 0
+    assert "reservation_events=<0 events>" in repr(reservation_batch)
+
+    spill_batch = SpillEventBatch(spill_events=[])
+    assert spill_batch.spill_events == []
+    assert spill_batch.dropped_spill_event_count == 0
+    assert "spill_events=<0 events>" in repr(spill_batch)
 
 
 def test_spill_directory_from_options(tmp_path: pathlib.Path) -> None:
