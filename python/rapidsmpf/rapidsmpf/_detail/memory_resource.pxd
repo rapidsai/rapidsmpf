@@ -20,7 +20,7 @@ cdef extern from * nogil:
         rapidsmpf_device_resource_ref(T const& r) noexcept
           : ref(static_cast<cuda::mr::device_resource_ref>(r)) {}
 
-        operator cuda::mr::device_resource_ref() const noexcept {
+        operator cuda::mr::device_resource_ref() const {
             return ref.value();
         }
     };
