@@ -4,21 +4,44 @@
  */
 
 #include <algorithm>
-#include <atomic>
+#include <array>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include <coro/sync_wait.hpp>
 
+#include <rapidsmpf/config.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/streaming/core/context.hpp>
 #include <rapidsmpf/streaming/core/memory_reserve_or_wait.hpp>
+#include <rapidsmpf/utils/misc.hpp>
 #include <rapidsmpf/utils/string.hpp>
 
 namespace rapidsmpf::streaming {
+
+namespace {
+
+/**
+ * @brief Upper bound on how long a request may keep waiting on spilling past the
+ * timeout, as a multiple of the timeout.
+ *
+ * Normally the wait ends when the request is admitted or a spill frees nothing. This
+ * cap only kicks in when spilling keeps going, e.g. a spill function that never
+ * returns.
+ *
+ * The exact value is not critical. If it is too small for an unusually long spill,
+ * the result is still correct, just with some extra overbooking.
+ */
+constexpr int SPILL_WAIT_CAP_FACTOR = 10;
+
+}  // namespace
 
 MemoryReserveOrWait::MemoryReserveOrWait(
     config::Options options,
@@ -29,11 +52,42 @@ MemoryReserveOrWait::MemoryReserveOrWait(
     : mem_type_{mem_type},
       executor_{std::move(executor)},
       br_{std::move(br)},
-      timeout_{options.get<Duration>("memory_reserve_timeout", [](std::string const& s) {
-          return s.empty() ? parse_duration("100 ms") : parse_duration(s);
-      })} {
+      timeout_{options.get<Duration>("memory_reserve_timeout", parse_duration)},
+      spill_on_timeout_{
+          options.get<bool>("memory_reserve_spill_on_timeout", parse_string<bool>)
+      },
+      stat_prefix_{"reserve-" + to_lower(to_string(mem_type)) + "-"} {
     RAPIDSMPF_EXPECTS(executor_ != nullptr, "executor cannot be NULL");
     RAPIDSMPF_EXPECTS(br_ != nullptr, "br cannot be NULL");
+
+    // Shared with `br_` and `Context`, see `Context::statistics()`.
+    statistics_ = br_->statistics();
+}
+
+void MemoryReserveOrWait::record_stat(std::string_view suffix, double value) const {
+    if (!statistics_->enabled()) {
+        return;
+    }
+    std::call_once(report_entries_once_, [this] {
+        using Formatter = Statistics::Formatter;
+        auto entry = [this](std::string_view name, Formatter formatter) {
+            auto full = stat_prefix_ + std::string{name};
+            statistics_->add_report_entry(
+                full, std::vector<std::string>{full}, formatter
+            );
+        };
+        entry("wait-avoided", Formatter::HitRate);
+        entry("wait-timeout", Formatter::HitRate);
+        entry("waiting-requests", Formatter::Gauge);
+        entry("wait-satisfied-time", Formatter::Duration);
+        entry("wait-timeout-time", Formatter::Duration);
+        entry("request-bytes", Formatter::Bytes);
+        entry("overbook-bytes", Formatter::Bytes);
+        entry("wait-spill-extended", Formatter::HitRate);
+        entry("wait-spill-rescued", Formatter::HitRate);
+        entry("wait-spill-extension-time", Formatter::Duration);
+    });
+    statistics_->add_stat(stat_prefix_ + std::string{suffix}, value);
 }
 
 MemoryReserveOrWait::~MemoryReserveOrWait() noexcept {
@@ -65,13 +119,20 @@ Actor MemoryReserveOrWait::shutdown() {
 }
 
 coro::task<MemoryReservation> MemoryReserveOrWait::reserve_or_wait(
-    std::size_t size, std::int64_t net_memory_delta
+    std::size_t size,
+    std::int64_t net_memory_delta,
+    ReservationContext reservation_context
 ) {
+    record_stat("request-bytes", static_cast<double>(size));
+
     // First, check whether the requested memory is immediately available.
-    auto [res, _] = br_->reserve(mem_type_, size, AllowOverbooking::NO);
+    auto [res, _] =
+        br_->reserve(mem_type_, size, AllowOverbooking::NO, reservation_context);
     if (res.size() == size) {
+        record_stat("wait-avoided", 1);
         co_return std::move(res);
     }
+    record_stat("wait-avoided", 0);
 
     // Use libcoro's queue to track completion of this reservation request.
     // The queue will have at most one item: the fulfilled memory reservation.
@@ -79,19 +140,21 @@ coro::task<MemoryReservation> MemoryReserveOrWait::reserve_or_wait(
 
     // Enqueue a reservation request under the mutex.
     std::unique_lock lock(mutex_);
-    bool const spawn_periodic_memory_check = reservation_requests_.empty();
     reservation_requests_.insert(
         Request{
             .size = size,
             .net_memory_delta = net_memory_delta,
             .sequence_number = sequence_counter++,
-            .queue = request_queue
+            .queue = request_queue,
+            .reservation_context = reservation_context,
+            .submitted_at = Clock::now()
         }
     );
+    auto const waiting_requests = reservation_requests_.size();
 
-    // If this is the first pending request, start the periodic memory check task.
+    // If no periodic memory check task is running, start one.
     std::optional<coro::task<void>> previous_periodic_task;
-    if (spawn_periodic_memory_check) {
+    if (!periodic_task_running_) {
         // A previous periodic task may exist but is guaranteed to be either already
         // finished or about to finish. This can happen when the last request was
         // extracted and the task is in the process of exiting.
@@ -100,8 +163,15 @@ coro::task<MemoryReservation> MemoryReserveOrWait::reserve_or_wait(
         // ensuring that at most one periodic task is active at any time.
         previous_periodic_task = std::move(periodic_memory_check_task_);
         periodic_memory_check_task_ = executor_->spawn_joinable(periodic_memory_check());
+        // Claim the slot until the task releases it.
+        periodic_task_running_ = true;
     }
     lock.unlock();
+
+    // Recorded each time a request starts waiting, not sampled over time. The set
+    // only grows at the insert above, so the maximum is exact, while the mean is the
+    // queue depth seen when a request starts waiting.
+    record_stat("waiting-requests", static_cast<double>(waiting_requests));
 
     // If a previous periodic task existed, wait for it to fully exit before
     // continuing. The await must happen without holding the mutex, otherwise the
@@ -120,19 +190,31 @@ coro::task<MemoryReservation> MemoryReserveOrWait::reserve_or_wait(
 
 coro::task<std::pair<MemoryReservation, std::size_t>>
 MemoryReserveOrWait::reserve_or_wait_or_overbook(
-    std::size_t size, std::int64_t net_memory_delta
+    std::size_t size,
+    std::int64_t net_memory_delta,
+    ReservationContext reservation_context
 ) {
-    auto ret = co_await reserve_or_wait(size, net_memory_delta);
+    auto ret = co_await reserve_or_wait(size, net_memory_delta, reservation_context);
     if (ret.size() < size) {
-        co_return br_->reserve(mem_type_, size, AllowOverbooking::YES);
+        auto overbooked =
+            br_->reserve(mem_type_, size, AllowOverbooking::YES, reservation_context);
+        // `reserve()` returns the total overbooking after the reservation, including any
+        // already outstanding, so clamp to `size` for the amount this request added.
+        auto const added = std::min(size, overbooked.second);
+        if (added > 0) {
+            record_stat("overbook-bytes", static_cast<double>(added));
+        }
+        co_return overbooked;
     }
     co_return {std::move(ret), 0};
 }
 
 coro::task<MemoryReservation> MemoryReserveOrWait::reserve_or_wait_or_fail(
-    std::size_t size, std::int64_t net_memory_delta
+    std::size_t size,
+    std::int64_t net_memory_delta,
+    ReservationContext reservation_context
 ) {
-    auto ret = co_await reserve_or_wait(size, net_memory_delta);
+    auto ret = co_await reserve_or_wait(size, net_memory_delta, reservation_context);
     RAPIDSMPF_EXPECTS(
         ret.size() == size,
         "cannot reserve " + std::string{to_string(mem_type_)} + " memory ("
@@ -165,9 +247,10 @@ Duration MemoryReserveOrWait::timeout() const noexcept {
 }
 
 coro::task<void> MemoryReserveOrWait::periodic_memory_check() {
-    // Helper that returns available memory, clamped so negative values become zero.
-    auto memory_available = [f = br_->memory_available(mem_type_)]() -> std::size_t {
-        std::int64_t const ret = f();
+    // Helper that returns the memory available for new reservations, clamped so
+    // negative values become zero.
+    auto memory_available = [this]() -> std::size_t {
+        std::int64_t const ret = br_->memory_available_for_reservation(mem_type_);
         return safe_cast<std::size_t>(std::max(ret, std::int64_t{0}));
     };
 
@@ -199,22 +282,167 @@ coro::task<void> MemoryReserveOrWait::periodic_memory_check() {
         RAPIDSMPF_EXPECTS(err, "cannot spawn push-into-queue task");
     };
 
+    // RAII helper that releases `periodic_task_running_` when this task exits without
+    // reaching one of the `co_return` paths below, such as on an exception. Those paths
+    // release the flag under the same lock acquisition that observes the empty request
+    // set, and dismiss the guard.
+    struct RunningFlagGuard {
+        MemoryReserveOrWait* self;
+
+        ~RunningFlagGuard() {
+            if (self != nullptr) {
+                std::lock_guard lock(self->mutex_);
+                self->periodic_task_running_ = false;
+            }
+        }
+
+        void dismiss() noexcept {
+            self = nullptr;
+        }
+    };
+
+    RunningFlagGuard running_flag_guard{.self = this};
+
+    // Waiting on an in-flight spill.
+    //
+    // When no request has been admitted for `timeout_`, the smallest request is
+    // normally forced through by overbooking. If a spill is running at that moment,
+    // it may be about to free enough memory, so instead we keep waiting:
+    //
+    //  - Only addressable memory types wait, since nothing spills out of disk.
+    //  - The wait continues only while a spill of `mem_type_` is in flight. Spills of
+    //    other memory types cannot free memory for it. Admission is still checked on
+    //    every pass, so memory released meanwhile is used right away.
+    //  - Each time a spill completes, the wait continues only if the memory available
+    //    for reservation went up. Once a spill frees nothing, the wait is over until
+    //    the next admission, even if another spill starts. Under pressure spills run
+    //    back to back, and letting the next one reopen the wait would hold every
+    //    request until the cap. Availability is signed, so a spill that reduces other
+    //    callers' overbooking counts as progress even while it stays below zero.
+    //  - When the spill ends, one more admission pass runs before giving up, so the
+    //    memory it freed is not missed.
+    //  - The extension beyond the timeout is capped, see `SPILL_WAIT_CAP_FACTOR`.
+    //
+    // Most spills target zero headroom, so a spill on its own rarely frees enough to
+    // admit a waiting request. It brings the availability back up, and the request is
+    // then usually admitted by a reservation released during the extension, or by a
+    // spill that frees more than it was asked for, since spilling works in whole
+    // buffers. That is why the progress rule counts any gain, even below zero.
+    //
+    // By default nothing is spilled from here, this only declines to give up during a
+    // spill that someone else started. With `spill_on_timeout_`, the first timeout of
+    // a wait window asks the spill manager for room for the smallest pending request,
+    // and the wait continues until the spill thread has handled that request, whatever
+    // other spills free meanwhile. Then the progress rule above decides as for any
+    // other spill.
+    SpillManager::HeadroomRequester headroom_requester;
+    std::array const headroom_mem_types{mem_type_};
     while (true) {
         auto last_reservation_success = Clock::now();
+        headroom_requester.reset();
+        // When this wait window was first extended, for the statistics.
+        std::optional<Clock::time_point> extended_at;
+        // Take one more admission pass once the spill ends.
+        bool recheck_after_spill{false};
+        // A completed spill freed nothing. Final until the next admission.
+        bool spill_stalled{false};
+        // Spill count and available memory when progress was last judged.
+        std::uint64_t extend_generation{0};
+        std::int64_t extend_available{0};
+        // Headroom was requested at the timeout of this window (`spill_on_timeout_`).
+        bool headroom_requested{false};
         while (true) {
             // Exit if no more pending requests remain.
             {
                 std::unique_lock lock(mutex_);
                 if (reservation_requests_.empty()) {
+                    periodic_task_running_ = false;
+                    running_flag_guard.dismiss();
                     co_return;
                 }
             }
             periodic_memory_check_counter_.fetch_add(1, std::memory_order_acq_rel);
             co_await executor_->yield();
-            if (Clock::now() - last_reservation_success > timeout_) {
-                // This is the only way out of the while-loop that doesn't shutdown
-                // the periodic memory check.
-                break;
+            if (auto const now = Clock::now(); now - last_reservation_success > timeout_)
+            {
+                auto& spill_manager = br_->spill_manager();
+                if (extended_at.has_value() && !spill_stalled) {
+                    if (auto const generation = spill_manager.spill_generation(mem_type_);
+                        generation != extend_generation)
+                    {
+                        // A spill completed, check that it freed memory.
+                        auto const available =
+                            br_->memory_available_for_reservation(mem_type_);
+                        spill_stalled = available <= extend_available;
+                        extend_generation = generation;
+                        extend_available = available;
+                    }
+                }
+                bool const spillable = contains(ADDRESSABLE_MEMORY_TYPES, mem_type_);
+                if (spill_on_timeout_ && spillable && !headroom_requested) {
+                    headroom_requested = true;
+                    std::size_t smallest{0};
+                    ReservationContext trigger{};
+                    {
+                        std::lock_guard lock(mutex_);
+                        if (auto const request = reservation_requests_.begin();
+                            request != reservation_requests_.end())
+                        {
+                            smallest = request->size;
+                            trigger = request->reservation_context;
+                        }
+                    }
+                    if (headroom_requester.request(
+                            spill_manager,
+                            safe_cast<std::int64_t>(smallest),
+                            headroom_mem_types,
+                            trigger
+                        ))
+                    {
+                        // Take an admission pass even if the spill is already done
+                        // when the checks below run.
+                        recheck_after_spill = true;
+                    }
+                }
+                // Two reasons to keep waiting, and neither implies the other:
+                //  - A spill of `mem_type_` is running, whoever started it, and none
+                //    that completed has stalled.
+                //  - The round requested at this timeout has not been handled. That
+                //    includes the time before the spill thread takes it, when nothing
+                //    may be spilling yet, and a stall of another spill does not end it.
+                bool const headroom_pending = headroom_requester.is_pending();
+                bool const keep_waiting =
+                    spillable
+                    && now - last_reservation_success
+                           <= (1 + SPILL_WAIT_CAP_FACTOR) * timeout_
+                    && ((spill_manager.spilling_now(mem_type_) && !spill_stalled)
+                        || headroom_pending);
+
+                if (keep_waiting) {
+                    if (!extended_at.has_value()) {
+                        extended_at = now;
+                        extend_generation = spill_manager.spill_generation(mem_type_);
+                        extend_available =
+                            br_->memory_available_for_reservation(mem_type_);
+                    }
+                    recheck_after_spill = true;
+                } else if (recheck_after_spill) {
+                    recheck_after_spill = false;
+                } else if (extended_at.has_value()) {
+                    // Extended and still timed out, so the wait was spent for nothing.
+                    record_stat("wait-spill-extended", 1);
+                    record_stat("wait-spill-rescued", 0);
+                    record_stat(
+                        "wait-spill-extension-time", Duration{now - *extended_at}.count()
+                    );
+
+                    // This is the only way out of the while-loop that doesn't shutdown
+                    // the periodic memory check.
+                    break;
+                } else {
+                    record_stat("wait-spill-extended", 0);
+                    break;
+                }
             }
             auto const max_size = memory_available();
 
@@ -223,6 +451,9 @@ coro::task<void> MemoryReserveOrWait::periodic_memory_check() {
             std::unique_lock lock(mutex_);
             auto eligibles = eligible_requests(max_size);
             if (eligibles.empty()) {
+                // Nothing currently fits. Preserve resident data while ordinary
+                // admission waits for a reservation release; the timeout path
+                // below remains responsible for bounded progress.
                 continue;  // No eligible requests.
             }
 
@@ -231,7 +462,9 @@ coro::task<void> MemoryReserveOrWait::periodic_memory_check() {
             );
 
             // Try to reserve memory for the selected request.
-            auto [res, _] = br_->reserve(mem_type_, it->size, AllowOverbooking::NO);
+            auto [res, _] = br_->reserve(
+                mem_type_, it->size, AllowOverbooking::NO, it->reservation_context
+            );
             if (res.size() == 0) {
                 continue;  // Memory is no longer available.
             }
@@ -239,15 +472,44 @@ coro::task<void> MemoryReserveOrWait::periodic_memory_check() {
             // Extract the selected request and push the reservation into its queue.
             Request request = reservation_requests_.extract(it).value();
             lock.unlock();
-            push_into_queue(request.queue, std::move(res));
             last_reservation_success = Clock::now();
+            spill_stalled = false;
+            recheck_after_spill = false;
+            headroom_requested = false;
+            headroom_requester.reset();
+
+            if (extended_at.has_value()) {
+                // Admitted during an extension, which is the case the extension exists
+                // for: without it this request would have overbooked instead.
+                record_stat("wait-spill-extended", 1);
+                record_stat("wait-spill-rescued", 1);
+                record_stat(
+                    "wait-spill-extension-time",
+                    Duration{last_reservation_success - *extended_at}.count()
+                );
+                extended_at.reset();
+            }
+
+            // Satisfied without forcing progress. The memory came from a reservation
+            // release, or from a spill if the request was in a spill extension.
+            record_stat("wait-timeout", 0);
+            record_stat(
+                "wait-satisfied-time",
+                Duration{last_reservation_success - request.submitted_at}.count()
+            );
+
+            push_into_queue(request.queue, std::move(res));
         }
 
-        // Reaching this point means we hit the timeout. We force progress by selecting
-        // among the smallest pending requests, preferring the one with the smallest
-        // net_memory_delta.
+        // Reaching this point means we hit the timeout. Force bounded progress by
+        // selecting among the smallest pending requests, preferring the one with the
+        // smallest net_memory_delta. Do not spill queued data here: callers that
+        // permit overbooking receive the zero-size reservation below and decide how
+        // to proceed, while non-overbooking callers retain the existing failure path.
         std::unique_lock lock(mutex_);
         if (reservation_requests_.empty()) {
+            periodic_task_running_ = false;
+            running_flag_guard.dismiss();
             co_return;
         }
 
@@ -274,7 +536,18 @@ coro::task<void> MemoryReserveOrWait::periodic_memory_check() {
 
         // Reserve memory and accept a zero-size result if it does not fit into the
         // currently available memory.
-        auto [res, _] = br_->reserve(mem_type_, request.size, AllowOverbooking::NO);
+        auto [res, _] = br_->reserve(
+            mem_type_, request.size, AllowOverbooking::NO, request.reservation_context
+        );
+
+        // Forced progress: this request ran out the timeout rather than being admitted
+        // by a reservation release. Whether the forced attempt then found memory is
+        // visible as the `overbook-bytes` count, which only moves when it did not.
+        record_stat("wait-timeout", 1);
+        record_stat(
+            "wait-timeout-time", Duration{Clock::now() - request.submitted_at}.count()
+        );
+
         push_into_queue(request.queue, std::move(res));
     }
 }
@@ -284,14 +557,13 @@ coro::task<MemoryReservation> reserve_memory(
     std::size_t size,
     std::int64_t net_memory_delta,
     MemoryType mem_type,
-    std::optional<AllowOverbooking> allow_overbooking
+    std::optional<AllowOverbooking> allow_overbooking,
+    ReservationContext reservation_context
 ) {
     // If allow_overbooking is not specified, get it from the configuration options.
     if (!allow_overbooking.has_value()) {
-        bool const allow_overbook_default = ctx->options().get<bool>(
-            "allow_overbooking_by_default",
-            [](std::string const& s) { return s.empty() ? true : parse_string<bool>(s); }
-        );
+        bool const allow_overbook_default =
+            ctx->options().get<bool>("allow_overbooking_by_default", parse_string<bool>);
         allow_overbooking =
             allow_overbook_default ? AllowOverbooking::YES : AllowOverbooking::NO;
     }
@@ -299,12 +571,12 @@ coro::task<MemoryReservation> reserve_memory(
     // Reserve memory based on the overbooking policy.
     if (allow_overbooking.value() == AllowOverbooking::YES) {
         auto [res, _] = co_await ctx->memory(mem_type)->reserve_or_wait_or_overbook(
-            size, net_memory_delta
+            size, net_memory_delta, reservation_context
         );
         co_return std::move(res);
     } else {
         co_return co_await ctx->memory(mem_type)->reserve_or_wait_or_fail(
-            size, net_memory_delta
+            size, net_memory_delta, reservation_context
         );
     }
 }

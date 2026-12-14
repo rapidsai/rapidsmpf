@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <atomic>
 #include <cstring>
 #include <numeric>
 
@@ -10,11 +11,12 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cuda/stream>
+
 #include <coro/latch.hpp>
 
 #include <rapidsmpf/communicator/single.hpp>
 #include <rapidsmpf/cuda_stream.hpp>
-#include <rapidsmpf/integrations/cudf/partition.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
@@ -25,6 +27,8 @@
 #include <rapidsmpf/streaming/core/context.hpp>
 #include <rapidsmpf/streaming/core/leaf_actor.hpp>
 
+#include "../fake_communicator.hpp"
+#include "../utils.hpp"
 #include "base_streaming_fixture.hpp"
 
 using namespace rapidsmpf;
@@ -72,15 +76,18 @@ TEST_P(StreamingAllGather, basic) {
         }
 
         auto br = ctx->br();
-        auto buf = br->allocate(
-            br->stream_pool().get_stream(),
+        auto buf = br->make_buffer(
+            br->stream_pool()->get_stream(),
             br->reserve_or_fail(data.size() * sizeof(int), mem_type)
         );
-        buf->write_access([&](std::byte* buf_data, rmm::cuda_stream_view stream) {
+        buf->write_access([&](std::byte* buf_data, cuda::stream_ref stream) {
             RAPIDSMPF_CUDA_TRY(cuda_memcpy_async(
                 buf_data, data.data(), data.size() * sizeof(int), stream
             ));
         });
+        // Wait for the copy to complete before the local `data` source goes out of
+        // scope.
+        buf->latest_write_event().host_wait();
         auto meta = std::make_unique<std::vector<std::uint8_t>>(sizeof(int));
         std::memcpy(meta->data(), &size, sizeof(int));
         allgather.insert(sequence, PackedData{std::move(meta), std::move(buf)});
@@ -107,7 +114,7 @@ TEST_P(StreamingAllGather, basic) {
                 result.data() + offset, pd.data->data(), pd.data->size, pd.data->stream()
             ));
             offset += msize;
-            pd.data->stream().synchronize();
+            pd.data->stream().sync();
         }
     };
 
@@ -119,9 +126,42 @@ TEST_P(StreamingAllGather, basic) {
     pipeline.push_back(ctx->executor()->schedule(insert_finished()));
     pipeline.push_back(ctx->executor()->schedule(extract()));
     streaming::run_actor_network(std::move(pipeline));
-    std::vector<int> expected(size * size * n_inserts);
-    std::iota(expected.begin(), expected.end(), 0);
+    auto expected = iota_vector<int>(size * size * n_inserts);
     EXPECT_EQ(expected, result);
+}
+
+TEST_P(StreamingAllGather, concurrent_wait) {
+    auto comm = GlobalEnvironment->comm_;
+    auto allgather = streaming::AllGather(ctx, comm, OpID{0});
+    std::atomic<int> num_waited{0};
+    std::size_t num_extracted{1};
+
+    auto waiter = [&]() -> coro::task<void> {
+        co_await allgather.wait();
+        num_waited.fetch_add(1);
+    };
+    auto finisher = [&]() -> coro::task<void> {
+        allgather.insert_finished();
+        co_return;
+    };
+    auto extract = [&]() -> coro::task<void> {
+        auto data = co_await allgather.extract_all(streaming::AllGather::Ordered::YES);
+        num_extracted = data.size();
+    };
+
+    // The finisher may run before the waiters suspend, in which case they find the
+    // event already set. Both orders are valid.
+    std::vector<coro::task<void>> pipeline{};
+    pipeline.push_back(ctx->executor()->schedule(waiter()));
+    pipeline.push_back(ctx->executor()->schedule(waiter()));
+    pipeline.push_back(ctx->executor()->schedule(extract()));
+    pipeline.push_back(ctx->executor()->schedule(finisher()));
+    streaming::run_actor_network(std::move(pipeline));
+    EXPECT_EQ(num_waited.load(), 2);
+    EXPECT_EQ(num_extracted, 0);
+
+    // Awaiting a completed allgather returns immediately.
+    coro::sync_wait(allgather.wait());
 }
 
 TEST_P(StreamingAllGather, streaming_actor) {
@@ -143,15 +183,18 @@ TEST_P(StreamingAllGather, streaming_actor) {
         }
 
         auto br = ctx->br();
-        auto buf = br->allocate(
-            br->stream_pool().get_stream(),
+        auto buf = br->make_buffer(
+            br->stream_pool()->get_stream(),
             br->reserve_or_fail(data.size() * sizeof(int), mem_type)
         );
-        buf->write_access([&](std::byte* buf_data, rmm::cuda_stream_view stream) {
+        buf->write_access([&](std::byte* buf_data, cuda::stream_ref stream) {
             RAPIDSMPF_CUDA_TRY(cuda_memcpy_async(
                 buf_data, data.data(), data.size() * sizeof(int), stream
             ));
         });
+        // Wait for the copy to complete before the local `data` source goes out of
+        // scope.
+        buf->latest_write_event().host_wait();
         auto meta = std::make_unique<std::vector<std::uint8_t>>(sizeof(int));
         std::memcpy(meta->data(), &size, sizeof(int));
         input_messages.emplace_back(
@@ -187,9 +230,21 @@ TEST_P(StreamingAllGather, streaming_actor) {
             actual.data() + offset, pd.data->data(), pd.data->size, pd.stream()
         ));
         offset += msize;
-        pd.stream().synchronize();
+        pd.stream().sync();
     }
-    std::vector<int> expected(size * size * n_inserts);
-    std::iota(expected.begin(), expected.end(), 0);
+    auto expected = iota_vector<int>(size * size * n_inserts);
     EXPECT_EQ(expected, actual);
+}
+
+TEST_P(StreamingAllGather, progress_error_is_rethrown) {
+    auto comm = std::make_shared<FakeCommunicator>(
+        GlobalEnvironment->comm_, FakeCommunicator::Mode::FailAll
+    );
+    streaming::AllGather op(ctx, comm, OpID{0});
+    op.insert_finished();
+    // Awaiting completion does not hang: the failure wakes up the awaiters, which
+    // rethrow it, every time.
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_THAT([&] { coro::sync_wait(op.wait()); }, ThrowsInjectedFailure());
+    }
 }

@@ -37,16 +37,20 @@ class Single final : public Communicator {
         friend class Single;
 
       public:
+        /// @brief Destructor.
         ~Future() noexcept override = default;
     };
 
     /**
      * @brief Construct a single process communicator.
      *
-     * @param options Configuration options.
      * @param progress_thread Progress thread for this communicator.
+     * @param logger Externally provided logger. Must be non-null. The
+     * communicator will overwrite the logger's rank to `0`.
      */
-    Single(config::Options options, std::shared_ptr<ProgressThread> progress_thread);
+    Single(
+        std::shared_ptr<ProgressThread> progress_thread, std::shared_ptr<Logger> logger
+    );
 
     ~Single() noexcept override = default;
 
@@ -135,16 +139,19 @@ class Single final : public Communicator {
         std::vector<std::size_t>>
     test_some(std::vector<std::unique_ptr<Communicator::Future>>& future_vector) override;
 
-    // clang-format off
     /**
-     * @copydoc Communicator::test_some(std::unordered_map<std::size_t, std::unique_ptr<Communicator::Future>> const& future_map)
+     * @brief Tests for completion of multiple futures in a map.
      *
-     * @throws std::runtime_error if called (single-process communicators should never send messages).
+     * @param[inout] future_map Map of futures identified by keys. Completed futures are
+     * erased from the map.
+     * @return Map of the completed futures, identified by their keys.
+     *
+     * @throws std::runtime_error if called (single-process communicators should never
+     * send messages).
      */
-    // clang-format on
-    std::vector<std::size_t> test_some(
-        std::unordered_map<std::size_t, std::unique_ptr<Communicator::Future>> const&
-            future_map
+    [[nodiscard]] std::unordered_map<std::size_t, std::unique_ptr<Communicator::Future>>
+    test_some(
+        std::unordered_map<std::size_t, std::unique_ptr<Communicator::Future>>& future_map
     ) override;
 
     /// @copydoc Communicator::test
@@ -187,7 +194,7 @@ class Single final : public Communicator {
     /**
      * @copydoc Communicator::logger
      */
-    [[nodiscard]] std::shared_ptr<Communicator::Logger> const& logger() override {
+    [[nodiscard]] std::shared_ptr<Logger> const& logger() override {
         return logger_;
     }
 

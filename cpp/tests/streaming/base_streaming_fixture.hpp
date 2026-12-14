@@ -4,10 +4,14 @@
  */
 
 #pragma once
+#include <filesystem>
+#include <optional>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <cudf/utilities/default_stream.hpp>
+#include <cuda/stream>
+
 #include <rmm/mr/cuda_memory_resource.hpp>
 
 #include <rapidsmpf/communicator/single.hpp>
@@ -34,9 +38,12 @@ class BaseStreamingFixture : public ::testing::Test {
 
     void SetUpWithThreads(
         int num_streaming_threads,
-        std::unordered_map<
-            rapidsmpf::MemoryType,
-            rapidsmpf::BufferResource::MemoryAvailable> memory_available = {}
+        std::optional<rapidsmpf::PinnedPoolProperties> pinned_pool_properties =
+            rapidsmpf::PinnedMemoryDisabled,
+        std::unordered_map<rapidsmpf::MemoryType, std::int64_t> memory_limits = {},
+        std::optional<rapidsmpf::Duration> periodic_spill_check =
+            std::chrono::milliseconds{1},
+        std::optional<std::filesystem::path> spill_directory = std::nullopt
     ) {
         // create a new options object, since we can not modify values in the global
         // options object
@@ -44,16 +51,22 @@ class BaseStreamingFixture : public ::testing::Test {
         env_vars["num_streaming_threads"] = std::to_string(num_streaming_threads);
         rapidsmpf::config::Options options(std::move(env_vars));
 
-        stream = cudf::get_default_stream();
-        br = std::make_shared<rapidsmpf::BufferResource>(
-            mr_cuda, rapidsmpf::PinnedMemoryResource::Disabled, memory_available
+        stream = cuda::stream_ref{cudaStreamLegacy};
+        br = rapidsmpf::BufferResource::create(
+            mr_cuda,
+            pinned_pool_properties,
+            std::move(memory_limits),
+            periodic_spill_check,
+            std::make_shared<rapidsmpf::StreamPool>(16),
+            rapidsmpf::Statistics::disabled(),
+            std::move(spill_directory)
         );
         ctx = std::make_shared<rapidsmpf::streaming::Context>(
             std::move(options), GlobalEnvironment->comm_->logger(), br
         );
     }
 
-    rmm::cuda_stream_view stream;
+    cuda::stream_ref stream{cudaStreamLegacy};
     rmm::mr::cuda_memory_resource mr_cuda;
     std::shared_ptr<rapidsmpf::BufferResource> br;
     std::shared_ptr<rapidsmpf::streaming::Context> ctx;

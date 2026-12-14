@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # See file LICENSE for terms.
 
@@ -11,6 +11,9 @@ ignore-regex = "\\b(.{1,4}|[A-Z]\\w*T)\\b"
 ignore-words-list = "inout,unparseable,falsy,couldn,Couldn,thirdparty"
 builtin = "clear"
 quiet-level = 3
+
+[tool.cython-lint]
+max-line-length = 120
 
 [tool.isort]
 # Define known first party modules explicitly to avoid directory name dependency.
@@ -27,16 +30,17 @@ warn_unused_configs = true
 [[tool.mypy.overrides]]
 module = "rapidsmpf.*"
 disallow_untyped_defs = true
+ignore_missing_imports = false
 
 [tool.pytest.ini_options]
 addopts = [
-  "--import-mode=importlib", # Dask subprocesses fail to import RAPIDSMPF otherwise
+  "--import-mode=importlib",
 ]
 
 [tool.ruff]
 line-length = 88
 indent-width = 4
-target-version = "py311"
+target-version = "py312"
 fix = true
 
 [tool.ruff.lint]
@@ -153,7 +157,7 @@ required-imports = ["from __future__ import annotations"]
 
 [tool.ruff.lint.isort.sections]
 rapidsmpf = ["rapidsmpf"]
-rapids = ["rmm", "pylibcudf", "cudf"]
+rapids = ["rmm"]
 
 [tool.ruff.format]
 docstring-code-format = true

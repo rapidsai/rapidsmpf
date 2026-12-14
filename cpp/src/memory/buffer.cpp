@@ -8,23 +8,21 @@
 #include <cuda_runtime.h>
 
 #include <cuda/std/cstdint>
-
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 
 #include <rapidsmpf/cuda_stream.hpp>
+#include <rapidsmpf/disk/disk_buffer.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/stream_ordered_timing.hpp>
+#include <rapidsmpf/utils/string.hpp>
 
 namespace rapidsmpf {
 
-
 Buffer::Buffer(
-    std::unique_ptr<HostBuffer> host_buffer,
-    rmm::cuda_stream_view stream,
-    MemoryType mem_type
+    std::unique_ptr<HostBuffer> host_buffer, cuda::stream_ref stream, MemoryType mem_type
 )
     : size{host_buffer ? host_buffer->size() : 0},
       mem_type_{mem_type},
@@ -40,6 +38,8 @@ Buffer::Buffer(
         "memory type is not suitable for a host buffer",
         std::logic_error
     );
+    // Record the allocation as the latest write on `stream`.
+    latest_write_event_.record(stream_);
 }
 
 Buffer::Buffer(std::unique_ptr<rmm::device_buffer> device_buffer, MemoryType mem_type)
@@ -60,6 +60,19 @@ Buffer::Buffer(std::unique_ptr<rmm::device_buffer> device_buffer, MemoryType mem
     latest_write_event_.record(stream_);
 }
 
+Buffer::Buffer(std::unique_ptr<DiskBuffer> disk_buffer, cuda::stream_ref stream)
+    : size{disk_buffer ? disk_buffer->size() : 0},
+      mem_type_{MemoryType::DISK},
+      storage_{std::move(disk_buffer)},
+      stream_{stream} {
+    RAPIDSMPF_EXPECTS(
+        std::get<DiskBufferT>(storage_) != nullptr,
+        "the disk buffer cannot be NULL",
+        std::invalid_argument
+    );
+    latest_write_event_.record(stream_);
+}
+
 void Buffer::throw_if_locked() const {
     RAPIDSMPF_EXPECTS(!lock_.load(std::memory_order_acquire), "the buffer is locked");
 }
@@ -67,8 +80,13 @@ void Buffer::throw_if_locked() const {
 std::byte const* Buffer::data() const {
     throw_if_locked();
     return std::visit(
-        [](auto&& storage) -> std::byte const* {
-            return reinterpret_cast<std::byte const*>(storage->data());
+        overloaded{
+            [](auto const& storage) {
+                return reinterpret_cast<std::byte const*>(storage->data());
+            },
+            [](DiskBufferT const&) -> std::byte const* {
+                RAPIDSMPF_FAIL("disk-backed buffers do not expose a data pointer");
+            },
         },
         storage_
     );
@@ -85,8 +103,11 @@ std::byte* Buffer::exclusive_data_access() {
         "the buffer is already locked"
     );
     return std::visit(
-        [](auto&& storage) -> std::byte* {
-            return reinterpret_cast<std::byte*>(storage->data());
+        overloaded{
+            [](auto& storage) { return reinterpret_cast<std::byte*>(storage->data()); },
+            [](DiskBufferT&) -> std::byte* {
+                RAPIDSMPF_FAIL("disk-backed buffers do not expose a data pointer");
+            },
         },
         storage_
     );
@@ -117,9 +138,22 @@ Buffer::HostBufferT Buffer::release_host_buffer() {
     RAPIDSMPF_FAIL("Buffer doesn't hold a HostBuffer");
 }
 
-void Buffer::rebind_stream(rmm::cuda_stream_view new_stream) {
+Buffer::DiskBufferT Buffer::release_disk_buffer() {
     throw_if_locked();
-    if (new_stream.value() == stream_.value()) {
+    if (auto ref = std::get_if<DiskBufferT>(&storage_)) {
+        return std::move(*ref);
+    }
+    RAPIDSMPF_FAIL("Buffer doesn't hold a DiskBuffer");
+}
+
+void Buffer::rebind_stream(cuda::stream_ref new_stream) {
+    throw_if_locked();
+    RAPIDSMPF_EXPECTS(
+        new_stream != cuda::invalid_stream,
+        "new_stream must be valid",
+        std::invalid_argument
+    );
+    if (new_stream.get() == stream_.get()) {
         return;
     }
 
@@ -129,6 +163,11 @@ void Buffer::rebind_stream(rmm::cuda_stream_view new_stream) {
     stream_ = new_stream;
 
     std::visit([&](auto&& storage) { storage->set_stream(new_stream); }, storage_);
+}
+
+void Buffer::record_write_event() {
+    throw_if_locked();
+    latest_write_event_.record(stream_);
 }
 
 void buffer_copy(
@@ -155,23 +194,79 @@ void buffer_copy(
         std::invalid_argument
     );
     if (size == 0) {
-        return;  // Nothing to copy.
+        return;
     }
     RAPIDSMPF_EXPECTS(statistics != nullptr, "the statistics pointer cannot be NULL");
 
-    // We have to sync both before *and* after the memcpy. Otherwise, `src.stream()`
-    // might deallocate `src` before the memcpy enqueued on `dst.stream()` has completed.
+    auto const src_is_disk = src.mem_type() == MemoryType::DISK;
+    auto const dst_is_disk = dst.mem_type() == MemoryType::DISK;
+
     src.latest_write_event().stream_wait(dst.stream());
     StreamOrderedTiming timing{dst.stream(), statistics};
-    dst.write_access([&](std::byte* dst_data, rmm::cuda_stream_view stream) {
-        RAPIDSMPF_CUDA_TRY(cuda_memcpy_async(
-            dst_data + dst_offset, src.data() + src_offset, size, stream
-        ));
-    });
-    // after the dst.write_access(), its last_write_event is recorded on dst.stream(). So,
-    // we need the src.stream() to wait for that event.
-    dst.latest_write_event().stream_wait(src.stream());
+    if (src_is_disk && dst_is_disk) {
+        auto const& disk_src = *src.get_storage<Buffer::DiskBufferT>();
+        auto const& disk_dst = *dst.get_storage<Buffer::DiskBufferT>();
+        auto const file_size = disk_src.file_size();
+        auto const offset = static_cast<std::size_t>(src_offset);
+        RAPIDSMPF_EXPECTS(
+            offset <= file_size && size <= file_size - offset,
+            "src_offset + size can't be greater than the backing file size",
+            std::invalid_argument
+        );
+        auto const transferred = disk_dst.disk_resource()->copy(
+            disk_src.path(), disk_dst.path(), size, dst.stream(), src_offset, dst_offset
+        );
+        RAPIDSMPF_EXPECTS(
+            transferred == size,
+            "disk copy transferred " + format_nbytes(transferred) + " of "
+                + format_nbytes(size),
+            std::runtime_error
+        );
+        dst.record_write_event();
+    } else if (dst_is_disk) {
+        auto const& disk_dst = *dst.get_storage<Buffer::DiskBufferT>();
+        auto const transferred = disk_dst.disk_resource()->write(
+            disk_dst.path(), src.data() + src_offset, size, dst.stream(), dst_offset
+        );
+        RAPIDSMPF_EXPECTS(
+            transferred == size,
+            "disk write transferred " + format_nbytes(transferred) + " of "
+                + format_nbytes(size),
+            std::runtime_error
+        );
+        dst.record_write_event();
+    } else if (src_is_disk) {
+        auto const& disk_src = *src.get_storage<Buffer::DiskBufferT>();
+        auto const file_size = disk_src.file_size();
+        auto const offset = static_cast<std::size_t>(src_offset);
+        RAPIDSMPF_EXPECTS(
+            offset <= file_size && size <= file_size - offset,
+            "src_offset + size can't be greater than the backing file size",
+            std::invalid_argument
+        );
+
+        dst.write_access([&](std::byte* dst_data, cuda::stream_ref stream) {
+            auto const transferred = disk_src.disk_resource()->read(
+                disk_src.path(), dst_data + dst_offset, size, stream, src_offset
+            );
+            RAPIDSMPF_EXPECTS(
+                transferred == size,
+                "disk read transferred " + format_nbytes(transferred) + " of "
+                    + format_nbytes(size),
+                std::runtime_error
+            );
+        });
+    } else {
+        dst.write_access([&](std::byte* dst_data, cuda::stream_ref stream) {
+            RAPIDSMPF_CUDA_TRY(cuda_memcpy_async(
+                dst_data + dst_offset, src.data() + src_offset, size, stream
+            ));
+        });
+    }
     statistics->record_copy(src.mem_type(), dst.mem_type(), size, std::move(timing));
+    // Every branch above records dst's latest-write event on dst.stream(). Make
+    // src.stream() wait for it, so src is not reused before the copy completes.
+    dst.latest_write_event().stream_wait(src.stream());
 }
 
 }  // namespace rapidsmpf

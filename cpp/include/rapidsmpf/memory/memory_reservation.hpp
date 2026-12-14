@@ -1,14 +1,14 @@
 /**
- * SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
-#include <rmm/cuda_stream_pool.hpp>
+#include <cstdint>
 
 #include <rapidsmpf/memory/buffer.hpp>
-#include <rapidsmpf/memory/memory_reservation.hpp>
+#include <rapidsmpf/memory/reservation_events.hpp>
 
 namespace rapidsmpf {
 
@@ -35,6 +35,23 @@ class MemoryReservation {
      * @brief Clear the remaining size of the reservation.
      */
     void clear() noexcept;
+
+    /**
+     * @brief Split off a sub-reservation of @p size bytes.
+     *
+     * Reduces this reservation by @p size and returns a new reservation of that size
+     * on the same buffer resource and memory type. The total reserved by the buffer
+     * resource is unchanged, the bytes are only moved between the two reservations.
+     *
+     * Useful for scoping part of a reservation to the allocation it covers, since the
+     * returned reservation releases its bytes when it goes out of scope.
+     *
+     * @param size The number of bytes to split off.
+     * @return The new reservation.
+     *
+     * @throws rapidsmpf::reservation_error if @p size exceeds the remaining size.
+     */
+    [[nodiscard]] MemoryReservation split(std::size_t size);
 
     /**
      * @brief Move constructor for MemoryReservation.
@@ -82,6 +99,15 @@ class MemoryReservation {
         return br_;
     }
 
+    /**
+     * @brief Return the opaque attribution token carried by this reservation.
+     *
+     * @return The reservation context token.
+     */
+    [[nodiscard]] constexpr ReservationContext reservation_context() const noexcept {
+        return reservation_context_;
+    }
+
   private:
     /**
      * @brief Constructs a memory reservation.
@@ -91,13 +117,28 @@ class MemoryReservation {
      * @param mem_type The type of memory associated with this reservation.
      * @param br Pointer to the buffer resource managing this reservation.
      * @param size The size of the reserved memory in bytes.
+     * @param reservation_context Opaque telemetry attribution token.
+     * @param observed_session Recording session that observed creation, or zero.
      */
-    constexpr MemoryReservation(MemoryType mem_type, BufferResource* br, std::size_t size)
-        : mem_type_{mem_type}, br_{br}, size_{size} {}
+    MemoryReservation(
+        MemoryType mem_type,
+        BufferResource* br,
+        std::size_t size,
+        ReservationContext reservation_context,
+        std::uint64_t observed_session = 0
+    )
+        : mem_type_{mem_type},
+          br_{br},
+          size_{size},
+          reservation_context_{reservation_context},
+          observed_session_{observed_session} {}
 
   private:
     MemoryType mem_type_;  ///< The type of memory for this reservation.
     BufferResource* br_;  ///< The buffer resource that manages this reservation.
     std::size_t size_;  ///< The remaining size of the reserved memory in bytes.
+    ReservationContext reservation_context_;  ///< Opaque telemetry attribution token.
+    std::uint64_t observed_session_;  ///< Recording session that observed creation, or
+                                      ///< zero.
 };
 }  // namespace rapidsmpf

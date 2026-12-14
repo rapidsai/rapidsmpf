@@ -19,9 +19,6 @@ options = Options()
 options.insert_if_absent(get_environment_variables())
 ```
 
-However, Dask automatically reads environment variables for any options not set
-explicitly when calling {func}`rapidsmpf.integrations.dask.bootstrap_dask_cluster`.
-
 It is always explicit in C++, use something like:
 
 ```c++
@@ -76,23 +73,88 @@ rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables(
     This option ensures forward progress under memory pressure and prevents the
     system from stalling indefinitely when memory availability fluctuates.
 
+    A spill frees memory in whole buffers and can take longer than this timeout.
+    So when the timeout expires while a spill is executing, the request keeps
+    waiting for as long as spilling keeps increasing the memory available, then
+    takes one more admission attempt before forcing progress. This extra wait is
+    capped at ten times this timeout. Unless `memory_reserve_spill_on_timeout` is
+    enabled, nothing is spilled on behalf of the request, so a workload that does not
+    spill sees the timeout unchanged.
+
+    The shuffler uses the same timeout for receive buffers. When no incoming
+    payload could get a buffer for this long, the shuffler allocates one in host
+    memory, even beyond the host memory limit, if `allow_overbooking_by_default`
+    allows it, and fails with an error otherwise. Only one payload is forced per
+    timeout, so under sustained memory pressure N waiting payloads take about N
+    timeouts to get their buffers. Receive buffers only have to wait when host
+    memory is limited too (see `spill_host_limit`), since otherwise they always fit
+    in host memory.
+
+- **`memory_reserve_spill_on_timeout`**
+  - **Environment Variable**: `RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT`
+  - **Default**: `false`
+  - **Description**: Whether a memory reservation request that reaches
+    `memory_reserve_timeout` asks the spill manager for room before progress is
+    forced.
+
+    When enabled, a request that reaches the timeout doesn't give up and accept
+    overbooking right away. It asks the periodic spill thread to make room for the
+    smallest pending request and keeps waiting until the spill thread has handled
+    that request. Progress is then forced, possibly by overbooking, if the smallest
+    pending request still doesn't fit. As for any spill in flight, the wait is capped
+    at ten times `memory_reserve_timeout`, so raise the timeout if spills take longer
+    than that, for example spills to disk. When disabled, nothing is spilled at the
+    timeout. It only waits for a spill that is already running, as described under
+    `memory_reserve_timeout`.
+
+    This is useful when overbooking at the timeout would run out of memory, typically
+    when host memory is limited too, so that spills go to disk and can take longer
+    than the timeout. Waiting for the spill then avoids overbooking a memory type
+    that has no room left.
+
+    It is off by default because spilling at the timeout can evict queued data that
+    is needed again soon. When host memory is plentiful, the periodic spill thread
+    soon moves overbooked device memory to host memory anyway, so spilling first
+    rarely helps and only adds to the wait.
+
 - **`allow_overbooking_by_default`**
   - **Environment Variable**: `RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT`
   - **Default**: `true`
   - **Description**: Controls the default overbooking behavior for *high-level*
-    memory reservation APIs, such as `reserve_memory()`.
+    memory reservation APIs, such as `reserve_memory()`, and for receive buffers
+    in the shuffler.
 
-    When enabled, high-level memory reservation requests may overbook memory
-    after the global `memory_reserve_timeout` expires, allowing forward
-    progress under memory pressure.
+    When enabled, high-level memory reservation requests and shuffler receives
+    may overbook memory after the global `memory_reserve_timeout` expires,
+    allowing forward progress under memory pressure.
 
-    When disabled, high-level memory reservation requests fail with an error if
-    no progress is possible within the timeout.
+    When disabled, they fail with an error if no progress is possible within
+    the timeout.
 
     This option is only used when a high-level API does not explicitly specify
     an overbooking policy. It does **not** change the behavior of lower-level
     memory reservation primitives or imply that overbooking is enabled or
     disabled globally across the system.
+
+- **`max_reservation_events`**
+  - **Environment Variable**: `RAPIDSMPF_MAX_RESERVATION_EVENTS`
+  - **Default**: `1000000`
+  - **Description**: Maximum number of reservation events the buffer resource
+    retains while memory event recording is active. Events are held in memory
+    until they are drained or recording is stopped. Once this many are held,
+    further reservation events are dropped and counted in the batch's
+    `dropped_reservation_event_count`, until the next drain frees space. Must not
+    be negative; `0` drops every reservation event.
+
+- **`max_spill_events`**
+  - **Environment Variable**: `RAPIDSMPF_MAX_SPILL_EVENTS`
+  - **Default**: `1000000`
+  - **Description**: Maximum combined number of spill and device unspill events
+    the buffer resource retains while memory event recording is active. Events
+    are held in memory until they are drained or recording is stopped. Once this
+    many are held, further events of either direction are dropped and counted in
+    the batch's `dropped_spill_event_count`, until the next drain frees space.
+    Must not be negative; `0` drops every spill and unspill event.
 
 - **`pinned_memory`**
   - **Environment Variable**: `RAPIDSMPF_PINNED_MEMORY`
@@ -105,17 +167,22 @@ rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables(
 
 - **`pinned_initial_pool_size`**
   - **Environment Variable**: `RAPIDSMPF_PINNED_INITIAL_POOL_SIZE`
-  - **Default**: `0`
-  - **Description**: Initial size (in bytes) of the pinned host memory pool when
-    `pinned_memory` is enabled. A value of `0` means the pool starts empty and grows
-    on demand. Accepts byte counts (e.g. `"1GiB"`, `"512MiB"`).
+  - **Default**: 10% of per-GPU host memory
+  - **Description**: Initial size of the pinned host memory pool when `pinned_memory` is
+    enabled. When unset or empty, the pool is pre-allocated to 10% of total host memory
+    available in the current NUMA node divided by the number of GPUs in that NUMA node.
+    Accepts byte counts or percentage (e.g. `"1GiB"`, `"512MiB"`).
 
 - **`pinned_max_pool_size`**
   - **Environment Variable**: `RAPIDSMPF_PINNED_MAX_POOL_SIZE`
-  - **Default**: `"disabled"`
-  - **Description**: Maximum size (in bytes) of the pinned host memory pool when
-    `pinned_memory` is enabled. When unset or empty, the pool is allowed to grow
-    without an upper bound. Accepts byte counts (e.g. `"4GiB"`, `"2048MiB"`).
+  - **Default**: 80% of per-GPU host memory
+  - **Description**: Maximum size of the pinned host memory pool when `pinned_memory` is
+    enabled. When unset or empty, the pool is capped at 80% of total host memory
+    available in the current NUMA node divided by the number of GPUs in that NUMA node.
+    Accepts positive byte counts or percentages (e.g. `"4GiB"`, `"2048MiB"`).
+    Use `"disabled"` for an unbounded pool; zero is not valid. The value cannot exceed the host memory of the
+    current NUMA node. See also `spill_host_limit`, which limits pageable host memory
+    separately and shares the same percentage base.
 
 - **`spill_device_limit`**
   - **Environment Variable**: `RAPIDSMPF_SPILL_DEVICE_LIMIT`
@@ -126,85 +193,47 @@ rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables(
     count (e.g. `"10GiB"`, `"512MB"`) or as a percentage of the total memory of the
     current device (e.g. `"80%"`).
 
+- **`spill_host_limit`**
+  - **Environment Variable**: `RAPIDSMPF_SPILL_HOST_LIMIT`
+  - **Default**: disabled (unbounded)
+  - **Description**: Soft upper limit on pageable host memory used by RapidsMPF
+    for spilling. Accepts byte counts (e.g. `"10GiB"`, `"512MB"`) or a percentage
+    of the host memory available per GPU, the same base as `pinned_max_pool_size`
+    (e.g. `"40%"`). Use `"disabled"` for an unbounded limit; zero is not valid.
+    This limit is what makes host data spill to disk: once it is exceeded, host data
+    is spilled to disk (if `disk_spill_dir` is set). With the default unbounded limit,
+    host data is never spilled to disk. This limit is
+    independent of `pinned_max_pool_size` and is not validated against it. Keep the
+    two at or below 80% combined (e.g. `pinned_max_pool_size=40%` and
+    `spill_host_limit=40%`), leaving 20% of the host memory available per GPU for the
+    OS and any other untracked host allocations. Since `pinned_max_pool_size`
+    defaults to 80%, lower it when setting this limit with `pinned_memory` enabled.
+
 - **`periodic_spill_check`**
   - **Environment Variable**: `RAPIDSMPF_PERIODIC_SPILL_CHECK`
   - **Default**: `1ms`
   - **Description**: Enable periodic spill checks. A dedicated thread continuously
     checks and performs spilling based on the current available memory as reported by
-    the buffer resource. The value of `periodic_spill_check` specifies the pause
+    the buffer resource, making headroom in every addressable memory type (device,
+    pinned host and host). The value of `periodic_spill_check` specifies the pause
     between checks and supports time units, e.g. `us` or `ms`. If no unit is
     specified, seconds are assumed. Use `"disabled"` to disable periodic spill checks.
 
-- **`unbounded_file_read_cache`**
-  - **Environment Variable**: `RAPIDSMPF_UNBOUNDED_FILE_READ_CACHE`
-  - **Default**: `"disabled"`
-  - **Description**: Configure caching of file read results for file-backed messages.
+    The thread also spills to make room for received messages that do not fit
+    (`receive-headroom-requests` in the statistics). With periodic spill checks
+    disabled, nothing spills for them, and a message that does not fit waits until an
+    allocation succeeds or the allocation timeout forces it.
 
-    When set to a memory type (for example `host`, `pinned`, or `device`), the
-    first read of a specific file slice is cached by storing a copy of the data
-    in the associated Context's message storage using the specified memory type.
-    Subsequent reads of the exact same slice reuse the cached copy instead of
-    re-reading from disk.
+- **`disk_spill_dir`**
+  - **Environment Variable**: `RAPIDSMPF_DISK_SPILL_DIR`
+  - **Default**: `false`
+  - **Description**: Directory used for disk spill files. When set to a path,
+    RapidsMPF creates an exclusively owned subdirectory and enables disk I/O.
+    Disabled values (`false`, `none`, `off`, …) leave disk spilling disabled. A
+    whitespace-only value is invalid.
 
-    When set to `"disabled"`, no caching is performed.
-
-    This option is primarily intended for benchmarking and performance analysis.
-    After an initial warm-up run, subsequent runs can avoid most disk I/O (metadata
-    access and file listing will still occur).
-
-    Cached data is scoped to the Context that performed the read, and its lifetime
-    matches the lifetime of that Context. The cache is unbounded, and entries are
-    only released when the Context is destroyed.
-
-    **Warning:** This feature assumes that each file slice is always read with
-    identical read parameters, such as filters and schemas. No validation is
-    performed. If these parameters differ, incorrect data may be returned.
-
-### Dask Integration
-
-- **`dask_spill_device`**
-  - **Environment Variable**: `RAPIDSMPF_DASK_SPILL_DEVICE`
-  - **Default**: `0.50`
-  - **Description**: GPU memory limit for shuffling as a fraction of total device memory.
-
-- **`dask_spill_to_pinned_memory`**
-  - **Environment Variable**: `RAPIDSMPF_DASK_SPILL_TO_PINNED_MEMORY`
-  - **Default**: `False`
-  - **Description**: Control whether RapidsMPF spills to pinned host memory when
-    available, or falls back to regular pageable host memory. Pinned host memory
-    provides higher bandwidth and lower latency for device-to-host transfers
-    compared to pageable host memory.
-
-- **`dask_oom_protection`**
-  - **Environment Variable**: `RAPIDSMPF_DASK_OOM_PROTECTION`
-  - **Default**: `False`
-  - **Description**: Enable out-of-memory protection by using managed memory when
-    the device memory pool raises OOM errors.
-
-- **`dask_periodic_spill_check`**
-  - **Environment Variable**: `RAPIDSMPF_DASK_PERIODIC_SPILL_CHECK`
-  - **Default**: `1e-3`
-  - **Description**: Enable periodic spill checks. A dedicated thread continuously
-    checks and performs spilling based on the current available memory as reported
-    by the buffer resource. The value of `dask_periodic_spill_check` is used as the
-    pause between checks (in seconds). Use `"disabled"` to disable periodic spill
-    checks.
-
-- **`dask_statistics`**
-  - **Environment Variable**: `RAPIDSMPF_DASK_STATISTICS`
-  - **Default**: `False`
-  - **Description**: Enable RapidsMPF statistics collection.
-
-- **`dask_print_statistics`**
-  - **Environment Variable**: `RAPIDSMPF_DASK_STATISTICS`
-  - **Default**: `True`
-  - **Description**: Print RapidsMPF statistics to stdout on Dask Worker shutdown
-    when `dask_statistics` is enabled.
-
-- **`dask_staging_spill_buffer`**
-  - **Environment Variable**: `RAPIDSMPF_DASK_STAGING_SPILL_BUFFER`
-  - **Default**: `128 MiB`
-  - **Description**: Size of the intermediate staging buffer (in bytes) used for
-    device-to-host spilling. This temporary buffer is allocated on the device to
-    reduce memory pressure when transferring Python-managed GPU objects during
-    Dask spilling. Use `disabled` to skip allocation of the staging buffer.
+    Disk is the last resort for spilling. Device data reaches disk only when pinned
+    and host memory are both full, and host data reaches disk only once
+    `spill_host_limit` is exceeded. With the default unbounded `spill_host_limit`,
+    nothing is ever spilled to disk, so set `spill_host_limit` as well when you expect
+    disk spilling.

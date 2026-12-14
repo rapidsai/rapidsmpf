@@ -1,40 +1,43 @@
 #!/bin/bash
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 set -euo pipefail
 
-. /opt/conda/etc/profile.d/conda.sh
-
 # This script sets up the test environment and runs compute-sanitizer on librapidsmpf tests
-# Usage: ./test_cpp_sanitizer.sh TOOL_NAME TEST_NAME [additional gtest args...]
+# Usage: ./test_cpp_sanitizer.sh [--use-published-packages] TOOL_NAME TEST_NAME [additional gtest args...]
 # Example: ./test_cpp_sanitizer.sh memcheck single_tests
-# Example: ./test_cpp_sanitizer.sh racecheck single_tests --gtest_filter=ShufflerTest.*
+# Example: ./test_cpp_sanitizer.sh --use-published-packages racecheck single_tests
 
+use_published_packages=false
+if [[ "${1:-}" == "--use-published-packages" ]]; then
+  use_published_packages=true
+  shift
+fi
 if [ $# -lt 2 ]; then
-  echo "Error: Tool and test name required"
-  echo "Usage: $0 TOOL_NAME TEST_NAME [additional gtest args...]"
-  echo "  TOOL_NAME: compute-sanitizer tool (memcheck, racecheck, initcheck, synccheck)"
-  echo "  TEST_NAME: librapidsmpf test name (e.g., single_tests)"
+  echo "Usage: $0 [--use-published-packages] TOOL_NAME TEST_NAME [additional gtest args...]" >&2
   exit 1
 fi
 
-TOOL_NAME="${1}"
-shift
-TEST_NAME="${1}"
-shift
+SCRIPT_DIR="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
+
+. /opt/conda/etc/profile.d/conda.sh
 
 rapids-logger "Configuring conda strict channel priority"
 conda config --set channel_priority strict
 
-CPP_CHANNEL=$(rapids-download-conda-from-github cpp)
+channel_args=()
+if [[ "${use_published_packages}" == false ]]; then
+  CPP_CHANNEL=$(rapids-download-from-github "$(rapids-artifact-name conda_cpp librapidsmpf rapidsmpf --cuda "${RAPIDS_CUDA_VERSION}")")
+  channel_args+=(--prepend-channel "${CPP_CHANNEL}")
+fi
 
 rapids-logger "Generate C++ testing dependencies"
 rapids-dependency-file-generator \
   --output conda \
   --file-key test_cpp \
   --matrix "cuda=${RAPIDS_CUDA_VERSION%.*};arch=$(arch)" \
-  --prepend-channel "${CPP_CHANNEL}" \
+  "${channel_args[@]}" \
   | tee env.yaml
 
 rapids-mamba-retry env create --yes -f env.yaml -n test
@@ -49,7 +52,4 @@ rapids-print-env
 rapids-logger "Check GPU usage"
 nvidia-smi
 
-# Support invoking test_cpp_sanitizer.sh outside the script directory
-cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
-
-./run_compute_sanitizer_test.sh "${TOOL_NAME}" "${TEST_NAME}" "$@"
+exec "${SCRIPT_DIR}/run_compute_sanitizer_test.sh" "$@"

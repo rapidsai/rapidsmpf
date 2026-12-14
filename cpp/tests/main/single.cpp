@@ -22,7 +22,8 @@ TestEnvironmentType Environment::type() const {
 void Environment::SetUp() {
     options_ = rapidsmpf::config::Options(rapidsmpf::config::get_environment_variables());
     comm_ = std::make_shared<rapidsmpf::Single>(
-        options_, std::make_shared<rapidsmpf::ProgressThread>()
+        std::make_shared<rapidsmpf::ProgressThread>(),
+        rapidsmpf::Logger::from_options(options_)
     );
     split_comm_ = comm_;
 }
@@ -36,6 +37,11 @@ void Environment::barrier() {}
 
 std::shared_ptr<rapidsmpf::Communicator> Environment::split_comm() {
     return split_comm_;
+}
+
+std::shared_ptr<rapidsmpf::Communicator> Environment::new_comm() {
+    // Single creates no futures, so it is never aborted.
+    return nullptr;
 }
 
 int main(int argc, char** argv) {

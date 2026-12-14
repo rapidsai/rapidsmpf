@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 # Tests building without MPI and without UCXX. This script only ensures the build
@@ -22,7 +22,7 @@ rapids-dependency-file-generator \
   --output requirements \
   --file-key "py_build_${package_name}" \
   --file-key "py_rapids_build_${package_name}" \
-  --matrix "cuda=${RAPIDS_CUDA_VERSION%.*};arch=$(arch);py=${RAPIDS_PY_VERSION};cuda_suffixed=true" \
+  --matrix "cuda=${RAPIDS_CUDA_VERSION%.*};arch=$(arch);py=${RAPIDS_PY_VERSION};cuda_suffixed=true;use_cuda_wheels=true" \
 | tee /tmp/requirements-build.txt
 
 rapids-logger "Installing build requirements for ${package_name}"
@@ -44,7 +44,6 @@ export SITE_PACKAGES
 ./ci/build_wheel.sh "${package_name}" "${package_dir}"
 
 python -m auditwheel repair \
-    --exclude libcudf.so \
     --exclude libkvikio.so \
     --exclude libnvidia-ml.so.1 \
     --exclude librapids_logger.so \
@@ -63,7 +62,7 @@ rapids-dependency-file-generator \
   --output requirements \
   --file-key "py_build_${package_name_py}" \
   --file-key "py_rapids_build_${package_name_py}" \
-  --matrix "cuda=${RAPIDS_CUDA_VERSION%.*};arch=$(arch);py=${RAPIDS_PY_VERSION};cuda_suffixed=true" \
+  --matrix "cuda=${RAPIDS_CUDA_VERSION%.*};arch=$(arch);py=${RAPIDS_PY_VERSION};cuda_suffixed=true;use_cuda_wheels=true" \
 | tee /tmp/requirements-build.txt
 
 echo "librapidsmpf-${RAPIDS_PY_CUDA_SUFFIX} @ file://$(echo "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}"/librapidsmpf_*.whl)" >> "${PIP_CONSTRAINT}"
@@ -85,7 +84,6 @@ export RAPIDS_PY_API
 ./ci/build_wheel.sh "${package_name_py}" "${package_dir_py}" --stable
 
 python -m auditwheel repair \
-    --exclude libcudf.so \
     --exclude libkvikio.so \
     --exclude libnvidia-ml.so.1 \
     --exclude librapids_logger.so \
@@ -97,3 +95,6 @@ python -m auditwheel repair \
 # Remove librapidsmpf package before validating rapidsmpf package
 rm "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}"/librapidsmpf_*.whl
 ./ci/validate_wheel.sh "${package_dir_py}" "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}"
+
+RAPIDS_PACKAGE_NAME="$(rapids-artifact-name wheel_python rapidsmpf-singlecomm rapidsmpf --stable --cuda "$RAPIDS_CUDA_VERSION")"
+export RAPIDS_PACKAGE_NAME

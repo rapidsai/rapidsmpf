@@ -8,17 +8,17 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <cudf/utilities/memory_resource.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
 
 #include <rapidsmpf/communicator/single.hpp>
 #include <rapidsmpf/config.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/pinned_memory_resource.hpp>
-#include <rapidsmpf/rmm_resource_adaptor.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/streaming/core/context.hpp>
+#include <rapidsmpf/system_info.hpp>
 #include <rapidsmpf/utils/misc.hpp>
+#include <rapidsmpf/utils/string.hpp>
 
 #include "utils.hpp"
 
@@ -445,9 +445,7 @@ TEST(OptionsTest, StatisticsFromOptionsEnabledWhenSetToTrue) {
     std::unordered_map<std::string, std::string> strings = {{"statistics", "True"}};
     Options opts(strings);
 
-    rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto stats = Statistics::from_options(&mr, opts);
+    auto stats = Statistics::from_options(opts);
 
     ASSERT_NE(stats, nullptr);
     EXPECT_TRUE(stats->enabled());
@@ -457,9 +455,7 @@ TEST(OptionsTest, StatisticsFromOptionsEnabledWhenSetToOne) {
     std::unordered_map<std::string, std::string> strings = {{"statistics", "1"}};
     Options opts(strings);
 
-    rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto stats = Statistics::from_options(&mr, opts);
+    auto stats = Statistics::from_options(opts);
 
     ASSERT_NE(stats, nullptr);
     EXPECT_TRUE(stats->enabled());
@@ -469,9 +465,7 @@ TEST(OptionsTest, StatisticsFromOptionsDisabledWhenSetToFalse) {
     std::unordered_map<std::string, std::string> strings = {{"statistics", "False"}};
     Options opts(strings);
 
-    rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto stats = Statistics::from_options(&mr, opts);
+    auto stats = Statistics::from_options(opts);
 
     ASSERT_NE(stats, nullptr);
     EXPECT_FALSE(stats->enabled());
@@ -480,104 +474,138 @@ TEST(OptionsTest, StatisticsFromOptionsDisabledWhenSetToFalse) {
 TEST(OptionsTest, StatisticsFromOptionsDisabledByDefault) {
     Options opts;  // Empty options
 
-    rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto stats = Statistics::from_options(&mr, opts);
-    EXPECT_TRUE(stats == Statistics::disabled());
+    auto stats = Statistics::from_options(opts);
     EXPECT_FALSE(stats->enabled());
 }
 
-TEST(OptionsTest, PinnedMemoryResourceFromOptionsEnabledWhenSetToTrue) {
+TEST(OptionsTest, PinnedPoolPropertiesFromOptionsEnabledWhenSetToTrue) {
     std::unordered_map<std::string, std::string> strings = {{"pinned_memory", "True"}};
     Options opts(strings);
 
-    auto pmr = PinnedMemoryResource::from_options(opts);
-
-    // Should be enabled if system supports it, or Disabled (nullptr) if not
-    if (is_pinned_memory_resources_supported()) {
-        EXPECT_NE(pmr, PinnedMemoryResource::Disabled);
-        EXPECT_NE(pmr, nullptr);
-    } else {
-        EXPECT_EQ(pmr, PinnedMemoryResource::Disabled);
-        EXPECT_EQ(pmr, nullptr);
-    }
+    // The parsed properties carry the pinned-memory request regardless of whether
+    // the system supports pinned memory; `BufferResource` decides whether to
+    // actually construct the resource.
+    auto props = pinned_pool_properties_from_options(opts);
+    EXPECT_TRUE(props.has_value());
 }
 
-TEST(OptionsTest, PinnedMemoryResourceFromOptionsDisabledWhenSetToFalse) {
+TEST(OptionsTest, PinnedPoolPropertiesFromOptionsDisabledWhenSetToFalse) {
     std::unordered_map<std::string, std::string> strings = {{"pinned_memory", "False"}};
     Options opts(strings);
 
-    auto pmr = PinnedMemoryResource::from_options(opts);
-
-    EXPECT_EQ(pmr, PinnedMemoryResource::Disabled);
-    EXPECT_EQ(pmr, nullptr);
+    auto props = pinned_pool_properties_from_options(opts);
+    EXPECT_FALSE(props.has_value());
 }
 
-TEST(OptionsTest, PinnedMemoryResourceFromOptionsEnabledByDefault) {
+TEST(OptionsTest, PinnedPoolPropertiesFromOptionsDisabledByDefault) {
     Options opts;  // Empty options
 
-    auto pmr = PinnedMemoryResource::from_options(opts);
+    auto props = pinned_pool_properties_from_options(opts);
+    EXPECT_FALSE(props.has_value());
+}
 
-    if (is_pinned_memory_resources_supported()) {
-        EXPECT_NE(pmr, PinnedMemoryResource::Disabled);
-        EXPECT_NE(pmr, nullptr);
-    } else {
-        EXPECT_EQ(pmr, PinnedMemoryResource::Disabled);
-        EXPECT_EQ(pmr, nullptr);
+TEST(OptionsTest, PinnedPoolPropertiesFromOptionsRejectsZeroMaxPoolSize) {
+    for (auto const& value : {"0", "0%"}) {
+        std::unordered_map<std::string, std::string> strings = {
+            {"pinned_memory", "True"},
+            {"pinned_max_pool_size", value},
+        };
+        EXPECT_THROW(
+            std::ignore = pinned_pool_properties_from_options(Options{strings}),
+            std::invalid_argument
+        ) << value;
     }
 }
 
-TEST(OptionsTest, MemoryAvailableFromOptionsCreatesMapWithDeviceLimit) {
+TEST(OptionsTest, PinnedPoolPropertiesFromOptionsAllowsUnboundedMaxPoolSize) {
+    std::unordered_map<std::string, std::string> strings = {
+        {"pinned_memory", "True"},
+        {"pinned_max_pool_size", "disabled"},
+    };
+    auto const properties = pinned_pool_properties_from_options(Options{strings});
+
+    ASSERT_TRUE(properties.has_value());
+    EXPECT_FALSE(properties->max_pool_size.has_value());
+}
+
+TEST(OptionsTest, PinnedPoolPropertiesFromOptionsRejectsMaxPoolSizeAboveNumaNode) {
+    std::unordered_map<std::string, std::string> strings = {
+        {"pinned_memory", "True"},
+        {"pinned_max_pool_size",
+         std::to_string(std::numeric_limits<std::int64_t>::max())},
+    };
+    EXPECT_THROW(
+        std::ignore = pinned_pool_properties_from_options(Options{strings}),
+        std::invalid_argument
+    );
+}
+
+TEST(OptionsTest, DeviceLimitFromOptionsReturnsConfiguredLimit) {
     std::unordered_map<std::string, std::string> strings = {
         {"spill_device_limit", "1GiB"}
     };
     Options opts(strings);
 
-    rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto mem_available = memory_available_from_options(&mr, opts);
-
-    // Should contain a DEVICE entry
-    ASSERT_TRUE(mem_available.find(MemoryType::DEVICE) != mem_available.end());
-
-    // Should return the configured limit (1 GiB)
-    auto available = mem_available[MemoryType::DEVICE]();
-    EXPECT_EQ(available, 1_GiB);
+    EXPECT_EQ(device_limit_from_options(opts), static_cast<std::int64_t>(1_GiB));
 }
 
-TEST(OptionsTest, MemoryAvailableFromOptionsUsesPercentageOfTotalMemory) {
+TEST(OptionsTest, DeviceLimitFromOptionsParsesPercentageOfTotalMemory) {
     std::unordered_map<std::string, std::string> strings = {
         {"spill_device_limit", "50%"}
     };
     Options opts(strings);
 
-    rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto mem_available = memory_available_from_options(&mr, opts);
-
-    ASSERT_TRUE(mem_available.find(MemoryType::DEVICE) != mem_available.end());
-
-    // Should return 50% of total device memory
     auto [_, total_mem] = rmm::available_device_memory();
     auto expected = rmm::align_down(total_mem / 2, rmm::CUDA_ALLOCATION_ALIGNMENT);
-    auto available = mem_available[MemoryType::DEVICE]();
-    EXPECT_EQ(available, expected);
+    EXPECT_EQ(device_limit_from_options(opts), static_cast<std::int64_t>(expected));
 }
 
-TEST(OptionsTest, MemoryAvailableFromOptionsUsesDefaultWhenNotSet) {
+TEST(OptionsTest, DeviceLimitFromOptionsUsesDefaultWhenNotSet) {
     Options opts;  // Empty options
 
-    rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto mem_available = memory_available_from_options(&mr, opts);
-
-    ASSERT_TRUE(mem_available.find(MemoryType::DEVICE) != mem_available.end());
-
-    // Should use default of 80%
     auto [_, total_mem] = rmm::available_device_memory();
     auto expected = rmm::align_down(total_mem * 4 / 5, rmm::CUDA_ALLOCATION_ALIGNMENT);
-    auto available = mem_available[MemoryType::DEVICE]();
-    EXPECT_EQ(available, expected);
+    EXPECT_EQ(device_limit_from_options(opts), static_cast<std::int64_t>(expected));
+}
+
+TEST(OptionsTest, HostLimitFromOptionsReturnsConfiguredLimit) {
+    std::unordered_map<std::string, std::string> strings = {{"spill_host_limit", "1GiB"}};
+    EXPECT_EQ(
+        host_limit_from_options(Options{strings}), std::optional<std::int64_t>{1_GiB}
+    );
+}
+
+TEST(OptionsTest, HostLimitFromOptionsIsUnboundedByDefault) {
+    EXPECT_FALSE(host_limit_from_options(Options{}).has_value());
+}
+
+TEST(OptionsTest, HostLimitFromOptionsDisabledIsUnbounded) {
+    std::unordered_map<std::string, std::string> strings = {
+        {"spill_host_limit", "disabled"}
+    };
+    EXPECT_FALSE(host_limit_from_options(Options{strings}).has_value());
+}
+
+TEST(OptionsTest, HostLimitFromOptionsRejectsZero) {
+    for (auto const& value : {"0", "0%"}) {
+        std::unordered_map<std::string, std::string> strings = {
+            {"spill_host_limit", value}
+        };
+        EXPECT_THROW(
+            std::ignore = host_limit_from_options(Options{strings}), std::invalid_argument
+        ) << value;
+    }
+}
+
+TEST(OptionsTest, HostLimitFromOptionsPercentageIsRelativeToHostMemoryPerGpu) {
+    auto const expected = safe_cast<std::int64_t>(rmm::align_down(
+        parse_nbytes_or_percent("50%", static_cast<double>(get_host_memory_per_gpu())),
+        rmm::CUDA_ALLOCATION_ALIGNMENT
+    ));
+    auto options = Options{
+        std::unordered_map<std::string, std::string>{{"spill_host_limit", "50%"}}
+    };
+    EXPECT_EQ(host_limit_from_options(options), std::optional<std::int64_t>{expected});
 }
 
 TEST(OptionsTest, PeriodicSpillCheckFromOptionsParsesMilliseconds) {
@@ -655,33 +683,31 @@ TEST(OptionsTest, BufferResourceFromOptionsCreatesInstanceWithExplicitOptions) {
         {"statistics", "True"},
         {"pinned_memory", "False"},
         {"spill_device_limit", "1GiB"},
+        {"spill_host_limit", "2GiB"},
         {"periodic_spill_check", "5ms"},
         {"num_streams", "8"}
     };
     config::Options opts(strings);
 
     rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto br = BufferResource::from_options(&mr, opts);
+    auto br = BufferResource::from_options(cuda_mr, opts, Statistics::from_options(opts));
 
     EXPECT_TRUE(br->statistics()->enabled());
-    EXPECT_EQ(br->stream_pool().get_pool_size(), 8);
-    auto mem_avail = br->memory_available(MemoryType::DEVICE);
-    EXPECT_EQ(mem_avail(), 1_GiB);
+    EXPECT_EQ(br->stream_pool()->get_pool_size(), 8);
+    EXPECT_EQ(br->memory_available(MemoryType::DEVICE), 1_GiB);
+    EXPECT_EQ(br->memory_available(MemoryType::HOST), 2_GiB);
 }
 
 TEST(OptionsTest, BufferResourceFromOptionsUsesDefaultWhenOptionsEmpty) {
     config::Options opts;  // Empty options
 
     rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto br = BufferResource::from_options(&mr, opts);
+    auto br = BufferResource::from_options(cuda_mr, opts);
     EXPECT_FALSE(br->statistics()->enabled());
-    EXPECT_EQ(br->stream_pool().get_pool_size(), 16);
+    EXPECT_EQ(br->stream_pool()->get_pool_size(), 16);
     auto [_, total_mem] = rmm::available_device_memory();
     auto expected = rmm::align_down(total_mem * 4 / 5, rmm::CUDA_ALLOCATION_ALIGNMENT);
-    auto mem_avail = br->memory_available(MemoryType::DEVICE);
-    EXPECT_EQ(mem_avail(), expected);
+    EXPECT_EQ(br->memory_available(MemoryType::DEVICE), expected);
 }
 
 TEST(OptionsTest, BufferResourceFromOptionsEnablesStatisticsWhenRequested) {
@@ -689,8 +715,7 @@ TEST(OptionsTest, BufferResourceFromOptionsEnablesStatisticsWhenRequested) {
     config::Options opts(strings);
 
     rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto br = BufferResource::from_options(&mr, opts);
+    auto br = BufferResource::from_options(cuda_mr, opts, Statistics::from_options(opts));
 
     EXPECT_TRUE(br->statistics()->enabled());
 }
@@ -702,14 +727,12 @@ TEST(OptionsTest, BufferResourceFromOptionsAcceptsPercentageForDeviceLimit) {
     config::Options opts(strings);
 
     rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto br = BufferResource::from_options(&mr, opts);
+    auto br = BufferResource::from_options(cuda_mr, opts);
 
     // Verify device memory limit is 50% of total
     auto [_, total_mem] = rmm::available_device_memory();
     auto expected = rmm::align_down(total_mem / 2, rmm::CUDA_ALLOCATION_ALIGNMENT);
-    auto mem_avail = br->memory_available(MemoryType::DEVICE);
-    EXPECT_EQ(mem_avail(), expected);
+    EXPECT_EQ(br->memory_available(MemoryType::DEVICE), expected);
 }
 
 TEST(OptionsTest, BufferResourceFromOptionsEnablesPinnedMemoryWhenSupported) {
@@ -721,11 +744,126 @@ TEST(OptionsTest, BufferResourceFromOptionsEnablesPinnedMemoryWhenSupported) {
     config::Options opts(strings);
 
     rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto br = BufferResource::from_options(&mr, opts);
+    auto br = BufferResource::from_options(cuda_mr, opts);
 
     // Should not throw when accessing pinned_mr
     EXPECT_NO_THROW(std::ignore = br->pinned_mr());
+}
+
+TEST(OptionsTest, MemoryLimitsFromOptionsDefaults) {
+    auto const limits = memory_limits_from_options(Options{}, PinnedMemoryDisabled);
+    EXPECT_EQ(limits.size(), 1);
+    EXPECT_EQ(limits.at(MemoryType::DEVICE), device_limit_from_options(Options{}));
+    EXPECT_FALSE(limits.contains(MemoryType::HOST));
+}
+
+TEST(OptionsTest, MemoryLimitsFromOptionsWiresHostAndPinned) {
+    std::unordered_map<std::string, std::string> strings = {
+        {"spill_device_limit", "1GiB"}, {"spill_host_limit", "2GiB"}
+    };
+    auto const limits = memory_limits_from_options(
+        Options{strings}, PinnedPoolProperties{.max_pool_size = 4_MiB}
+    );
+    EXPECT_EQ(limits.size(), 3);
+    EXPECT_EQ(limits.at(MemoryType::DEVICE), 1_GiB);
+    EXPECT_EQ(limits.at(MemoryType::HOST), 2_GiB);
+    EXPECT_EQ(limits.at(MemoryType::PINNED_HOST), 4_MiB);
+}
+
+TEST(OptionsTest, BufferResourceFromOptionsWiresPinnedPoolLimit) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory not supported on this system";
+    }
+
+    std::unordered_map<std::string, std::string> strings = {
+        {"pinned_memory", "True"},
+        {"pinned_max_pool_size", "1MiB"},
+    };
+    config::Options opts(strings);
+    rmm::mr::cuda_memory_resource cuda_mr;
+    auto br = BufferResource::from_options(cuda_mr, opts);
+
+    EXPECT_EQ(br->memory_available(MemoryType::PINNED_HOST), 1_MiB);
+}
+
+TEST(OptionsTest, BufferResourceFromOptionsAcceptsIndependentHostAndPinnedLimits) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory not supported on this system";
+    }
+
+    std::unordered_map<std::string, std::string> strings = {
+        {"pinned_memory", "True"},
+        {"pinned_max_pool_size", "4MiB"},
+        {"spill_host_limit", "1MiB"},
+    };
+    config::Options opts(strings);
+    rmm::mr::cuda_memory_resource cuda_mr;
+    auto br = BufferResource::from_options(cuda_mr, opts);
+
+    EXPECT_EQ(br->memory_available(MemoryType::PINNED_HOST), 4_MiB);
+    EXPECT_EQ(br->memory_available(MemoryType::HOST), 1_MiB);
+}
+
+TEST(OptionsTest, BufferResourceFromOptionsAllowsUnboundedPinnedWithBoundedHost) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory not supported on this system";
+    }
+
+    std::unordered_map<std::string, std::string> strings = {
+        {"pinned_memory", "True"},
+        {"pinned_max_pool_size", "disabled"},
+        {"spill_host_limit", "4MiB"},
+    };
+    rmm::mr::cuda_memory_resource cuda_mr;
+    auto br = BufferResource::from_options(cuda_mr, config::Options{strings});
+
+    EXPECT_EQ(
+        br->memory_available(MemoryType::PINNED_HOST),
+        std::numeric_limits<std::int64_t>::max()
+    );
+    EXPECT_EQ(br->memory_available(MemoryType::HOST), 4_MiB);
+}
+
+TEST(OptionsTest, BufferResourceFromOptionsKeepsUnboundedHostLimitsIndependent) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory not supported on this system";
+    }
+
+    std::unordered_map<std::string, std::string> strings = {
+        {"pinned_memory", "True"},
+        {"pinned_max_pool_size", "disabled"},
+    };
+    rmm::mr::cuda_memory_resource cuda_mr;
+    auto br = BufferResource::from_options(cuda_mr, config::Options{strings});
+
+    EXPECT_EQ(
+        br->memory_available(MemoryType::PINNED_HOST),
+        std::numeric_limits<std::int64_t>::max()
+    );
+    EXPECT_EQ(
+        br->memory_available(MemoryType::HOST), std::numeric_limits<std::int64_t>::max()
+    );
+}
+
+TEST(OptionsTest, BufferResourceFromOptionsDoesNotCrossValidateHostAndPinnedLimits) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "Pinned memory not supported on this system";
+    }
+
+    // The limits are independent soft limits, so their sum may exceed host memory.
+    std::unordered_map<std::string, std::string> strings = {
+        {"pinned_memory", "True"},
+        {"pinned_max_pool_size", "80%"},
+        {"spill_host_limit", "80%"},
+    };
+    rmm::mr::cuda_memory_resource cuda_mr;
+    auto br = BufferResource::from_options(cuda_mr, config::Options{strings});
+
+    auto const expected = safe_cast<std::int64_t>(rmm::align_down(
+        parse_nbytes_or_percent("80%", static_cast<double>(get_host_memory_per_gpu())),
+        rmm::CUDA_ALLOCATION_ALIGNMENT
+    ));
+    EXPECT_EQ(br->memory_available(MemoryType::HOST), expected);
 }
 
 TEST(OptionsTest, ContextFromOptionsCreatesInstanceWithExplicitOptions) {
@@ -737,28 +875,32 @@ TEST(OptionsTest, ContextFromOptionsCreatesInstanceWithExplicitOptions) {
     config::Options opts(strings);
 
     rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto comm =
-        std::make_shared<Single>(opts, std::make_shared<rapidsmpf::ProgressThread>());
-    auto ctx = streaming::Context::from_options(&mr, comm->logger(), opts);
+    auto comm = std::make_shared<Single>(
+        std::make_shared<rapidsmpf::ProgressThread>(),
+        rapidsmpf::Logger::from_options(opts)
+    );
+    auto ctx = streaming::Context::from_options(
+        cuda_mr, comm->logger(), opts, Statistics::from_options(opts)
+    );
 
     ASSERT_NE(ctx, nullptr);
     EXPECT_TRUE(ctx->statistics()->enabled());
-    EXPECT_EQ(ctx->br()->stream_pool().get_pool_size(), 8);
+    EXPECT_EQ(ctx->br()->stream_pool()->get_pool_size(), 8);
 }
 
 TEST(OptionsTest, ContextFromOptionsUsesDefaultWhenOptionsEmpty) {
     config::Options opts;
 
     rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto comm =
-        std::make_shared<Single>(opts, std::make_shared<rapidsmpf::ProgressThread>());
-    auto ctx = streaming::Context::from_options(&mr, comm->logger(), opts);
+    auto comm = std::make_shared<Single>(
+        std::make_shared<rapidsmpf::ProgressThread>(),
+        rapidsmpf::Logger::from_options(opts)
+    );
+    auto ctx = streaming::Context::from_options(cuda_mr, comm->logger(), opts);
 
     ASSERT_NE(ctx, nullptr);
     EXPECT_FALSE(ctx->statistics()->enabled());
-    EXPECT_EQ(ctx->br()->stream_pool().get_pool_size(), 16);  // Default
+    EXPECT_EQ(ctx->br()->stream_pool()->get_pool_size(), 16);  // Default
 }
 
 TEST(OptionsTest, ContextFromOptionsEnablesStatisticsWhenRequested) {
@@ -766,10 +908,13 @@ TEST(OptionsTest, ContextFromOptionsEnablesStatisticsWhenRequested) {
     config::Options opts(strings);
 
     rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto comm =
-        std::make_shared<Single>(opts, std::make_shared<rapidsmpf::ProgressThread>());
-    auto ctx = streaming::Context::from_options(&mr, comm->logger(), opts);
+    auto comm = std::make_shared<Single>(
+        std::make_shared<rapidsmpf::ProgressThread>(),
+        rapidsmpf::Logger::from_options(opts)
+    );
+    auto ctx = streaming::Context::from_options(
+        cuda_mr, comm->logger(), opts, Statistics::from_options(opts)
+    );
 
     ASSERT_NE(ctx, nullptr);
     EXPECT_TRUE(ctx->statistics()->enabled());
@@ -779,10 +924,11 @@ TEST(OptionsTest, ContextFromOptionsCreatesProgressThread) {
     config::Options opts;
 
     rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto comm =
-        std::make_shared<Single>(opts, std::make_shared<rapidsmpf::ProgressThread>());
-    auto ctx = streaming::Context::from_options(&mr, comm->logger(), opts);
+    auto comm = std::make_shared<Single>(
+        std::make_shared<rapidsmpf::ProgressThread>(),
+        rapidsmpf::Logger::from_options(opts)
+    );
+    auto ctx = streaming::Context::from_options(cuda_mr, comm->logger(), opts);
 
     ASSERT_NE(ctx, nullptr);
 }
@@ -791,10 +937,11 @@ TEST(OptionsTest, ContextFromOptionsCreatesExecutor) {
     config::Options opts;
 
     rmm::mr::cuda_memory_resource cuda_mr;
-    RmmResourceAdaptor mr{&cuda_mr};
-    auto comm =
-        std::make_shared<Single>(opts, std::make_shared<rapidsmpf::ProgressThread>());
-    auto ctx = streaming::Context::from_options(&mr, comm->logger(), opts);
+    auto comm = std::make_shared<Single>(
+        std::make_shared<rapidsmpf::ProgressThread>(),
+        rapidsmpf::Logger::from_options(opts)
+    );
+    auto ctx = streaming::Context::from_options(cuda_mr, comm->logger(), opts);
 
     ASSERT_NE(ctx, nullptr);
     EXPECT_NE(ctx->executor(), nullptr);

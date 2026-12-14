@@ -10,6 +10,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cuda/stream>
+
 #include <rapidsmpf/coll/allreduce.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
@@ -31,10 +33,10 @@ std::unique_ptr<Buffer> make_buffer(
     MemoryType mem_type
 ) {
     auto const nbytes = count * sizeof(T);
-    auto stream = br->stream_pool().get_stream();
+    auto stream = br->stream_pool()->get_stream();
     auto reservation = br->reserve_or_fail(nbytes, mem_type);
-    auto buffer = br->allocate(stream, std::move(reservation));
-    buffer->write_access([&](std::byte* buf_data, rmm::cuda_stream_view s) {
+    auto buffer = br->make_buffer(stream, std::move(reservation));
+    buffer->write_access([&](std::byte* buf_data, cuda::stream_ref s) {
         RAPIDSMPF_CUDA_TRY(cuda_memcpy_async(buf_data, data, nbytes, s));
     });
     buffer->latest_write_event().host_wait();
@@ -51,7 +53,7 @@ std::vector<T> unpack_to_host(Buffer& buffer) {
     std::vector<T> out(count);
     auto* raw_ptr = buffer.exclusive_data_access();
     RAPIDSMPF_CUDA_TRY(cuda_memcpy_async(out.data(), raw_ptr, nbytes, buffer.stream()));
-    buffer.stream().synchronize();
+    buffer.stream().sync();
     buffer.unlock();
     return out;
 }
@@ -87,7 +89,7 @@ TEST_F(StreamingAllReduce, basic_sum) {
         auto input =
             make_buffer<int>(ctx->br(), data.data(), data.size(), MemoryType::HOST);
         auto reservation = ctx->br()->reserve_or_fail(input->size, input->mem_type());
-        auto output = ctx->br()->allocate(input->size, input->stream(), reservation);
+        auto output = ctx->br()->make_buffer(input->size, input->stream(), reservation);
 
         auto reduce_op = coll::detail::make_host_reduce_operator<int>(std::plus<int>{});
 
@@ -116,7 +118,7 @@ TEST_F(StreamingAllReduce, empty_buffer) {
         std::vector<int> empty;
         auto input = make_buffer<int>(ctx->br(), empty.data(), 0, MemoryType::HOST);
         auto reservation = ctx->br()->reserve_or_fail(input->size, input->mem_type());
-        auto output = ctx->br()->allocate(input->size, input->stream(), reservation);
+        auto output = ctx->br()->make_buffer(input->size, input->stream(), reservation);
 
         auto reduce_op = coll::detail::make_host_reduce_operator<int>(std::plus<int>{});
 
@@ -148,7 +150,7 @@ TEST_F(StreamingAllReduce, concurrent_allreduces) {
         auto input =
             make_buffer<int>(ctx->br(), data.data(), data.size(), MemoryType::HOST);
         auto reservation = ctx->br()->reserve_or_fail(input->size, input->mem_type());
-        auto output = ctx->br()->allocate(input->size, input->stream(), reservation);
+        auto output = ctx->br()->make_buffer(input->size, input->stream(), reservation);
 
         auto reduce_op = coll::detail::make_host_reduce_operator<int>(std::plus<int>{});
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """
 Module for running commands with timeout and capturing stack traces.
@@ -23,12 +23,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import time
 from contextlib import suppress
 from enum import IntEnum
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import psutil
@@ -109,10 +111,31 @@ def capture_stack_trace(pid: int, stack_type=StackType.C) -> None:
     else:
         bt_command = "thread apply all py-bt"
         print(f"\nCapturing Python stack trace for process {pid}:")
-    proc = subprocess.run(
+    gdb = shutil.which("gdb")
+    if gdb is None:
+        print(f"Skipping stack trace for process {pid}: gdb not found")
+        return
+
+    gdb_args = [gdb, "--quiet"]
+    try:
+        executable = psutil.Process(pid).exe()
+    except (psutil.AccessDenied, psutil.NoSuchProcess):
+        pass
+    else:
+        auto_load_script = f"{executable}-gdb.py"
+        if Path(auto_load_script).is_file():
+            # GDB attaches while processing --pid, before regular -ex commands
+            # run. Trust only this executable's helper early enough for it to
+            # register Python commands such as py-bt during the attach.
+            gdb_args.extend(
+                [
+                    "-iex",
+                    f"add-auto-load-safe-path {auto_load_script}",
+                ]
+            )
+
+    gdb_args.extend(
         [
-            "gdb",
-            "--quiet",
             "--pid",
             str(pid),
             "-ex",
@@ -123,12 +146,19 @@ def capture_stack_trace(pid: int, stack_type=StackType.C) -> None:
             bt_command,
             "-ex",
             "quit",
-        ],
+        ]
+    )
+
+    proc = subprocess.run(
+        gdb_args,
         capture_output=True,
         text=True,
         check=False,
     )
+
     print(proc.stdout)
+    if proc.stderr:
+        print(proc.stderr, file=sys.stderr)
 
 
 def capture_all_stacks(pid: int, *, enable_python: bool = False) -> None:

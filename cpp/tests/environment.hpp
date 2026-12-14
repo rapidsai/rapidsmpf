@@ -4,10 +4,45 @@
  */
 #pragma once
 
+#include <utility>
+
 #include <gtest/gtest.h>
 #include <mpi.h>
 
 #include <rapidsmpf/communicator/communicator.hpp>
+#include <rapidsmpf/statistics.hpp>
+
+/// @brief Statistics wrapper that clears statistics counters on construction and
+/// destruction
+///
+/// Use this if you want to track statistics for a single test from the shared
+/// communicator stats object.
+class ClearedStatistics {
+  public:
+    explicit ClearedStatistics(std::shared_ptr<rapidsmpf::Statistics> statistics)
+        : statistics_{std::move(statistics)}, was_enabled_{statistics_->enabled()} {
+        statistics_->clear();
+        statistics_->enable();
+    }
+
+    ~ClearedStatistics() {
+        statistics_->clear();
+        if (!was_enabled_) {
+            statistics_->disable();
+        }
+    }
+
+    ClearedStatistics(ClearedStatistics const&) = delete;
+    ClearedStatistics& operator=(ClearedStatistics const&) = delete;
+
+    [[nodiscard]] rapidsmpf::Statistics* operator->() const noexcept {
+        return statistics_.get();
+    }
+
+  private:
+    std::shared_ptr<rapidsmpf::Statistics> statistics_;
+    bool was_enabled_;
+};
 
 enum class TestEnvironmentType : int {
     MPI,
@@ -32,6 +67,10 @@ class Environment : public ::testing::Environment {
     }
 
     std::shared_ptr<rapidsmpf::Communicator> split_comm();
+
+    /// @brief Create a new communicator over all ranks, independent of `comm_`, e.g.,
+    /// to abort it. Collective. Returns null if not supported.
+    std::shared_ptr<rapidsmpf::Communicator> new_comm();
 
     std::shared_ptr<rapidsmpf::Communicator> comm_;
 

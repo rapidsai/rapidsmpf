@@ -13,13 +13,14 @@
 #include <span>
 #include <vector>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/memory_resource>
+#include <cuda/stream>
+
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/host_memory_resource.hpp>
-#include <rapidsmpf/memory/pinned_memory_resource.hpp>
 
 namespace rapidsmpf {
 
@@ -30,17 +31,6 @@ namespace rapidsmpf {
 class HostBuffer {
   public:
     /**
-     * @brief Type-erased deleter for owned storage.
-     *
-     * This deleter holds a callable that releases the underlying storage when invoked.
-     * It enables `HostBuffer` to take ownership of different storage types
-     * (e.g., `rmm::device_buffer`, `std::vector<std::uint8_t>`) without exposing their
-     * types. The deleter captures the owned object and destroys it when the deleter
-     * itself is destroyed (the `void*` parameter is ignored).
-     */
-    using OwnedStorageDeleter = std::function<void(void*)>;
-
-    /**
      * @brief Allocate a new host buffer.
      *
      * If `size` is greater than zero, memory is allocated using the provided memory
@@ -48,10 +38,17 @@ class HostBuffer {
      *
      * @param size Number of bytes to allocate.
      * @param stream CUDA stream on which allocation and deallocation occur.
-     * @param mr RMM host memory resource used for allocation.
+     * @param mr Host-accessible memory resource used for allocation. Taken by value
+     * so the buffer shares ownership of the resource (e.g. bumps the refcount
+     * when constructed from a shared-ownership resource); an implicit
+     * conversion from `rmm::host_async_resource_ref` is also supported.
+     *
+     * @throws std::invalid_argument if @p stream is `cuda::invalid_stream`.
      */
     HostBuffer(
-        std::size_t size, rmm::cuda_stream_view stream, rmm::host_async_resource_ref mr
+        std::size_t size,
+        cuda::stream_ref stream,
+        cuda::mr::any_resource<cuda::mr::host_accessible> mr
     );
 
     ~HostBuffer() noexcept;
@@ -96,7 +93,7 @@ class HostBuffer {
      *
      * @return CUDA stream view.
      */
-    [[nodiscard]] rmm::cuda_stream_view stream() const noexcept;
+    [[nodiscard]] cuda::stream_ref stream() const noexcept;
 
     /**
      * @brief Get the size of the buffer in bytes.
@@ -146,8 +143,10 @@ class HostBuffer {
      * or is otherwise properly synchronized before switching streams.
      *
      * @param stream The new CUDA stream.
+     *
+     * @throws std::invalid_argument if @p stream is `cuda::invalid_stream`.
      */
-    void set_stream(rmm::cuda_stream_view stream);
+    void set_stream(cuda::stream_ref stream);
 
     /**
      * @brief Construct a `HostBuffer` by copying data from a `std::vector<std::uint8_t>`.
@@ -160,10 +159,12 @@ class HostBuffer {
      * @param mr Host memory resource used to allocate the buffer.
      *
      * @return A new `HostBuffer` containing a copy of `data`.
+     *
+     * @throws std::invalid_argument if @p stream is `cuda::invalid_stream`.
      */
     static HostBuffer from_uint8_vector(
         std::vector<std::uint8_t> const& data,
-        rmm::cuda_stream_view stream,
+        cuda::stream_ref stream,
         rmm::host_async_resource_ref mr
     );
 
@@ -176,14 +177,13 @@ class HostBuffer {
      *
      * @param data Vector to take ownership of (will be moved).
      * @param stream CUDA stream to associate with this buffer.
-     * @param mr Host memory resource used to allocate the buffer.
      *
      * @return A new `HostBuffer` owning the vector's memory.
+     *
+     * @throws std::invalid_argument if @p stream is `cuda::invalid_stream`.
      */
     static HostBuffer from_owned_vector(
-        std::vector<std::uint8_t>&& data,
-        rmm::cuda_stream_view stream,
-        rmm::host_async_resource_ref mr
+        std::vector<std::uint8_t>&& data, cuda::stream_ref stream
     );
 
     /**
@@ -193,17 +193,20 @@ class HostBuffer {
      * the device buffer contains host-accessible memory (e.g., pinned host memory
      * allocated via a managed or pinned memory resource).
      *
+     * @p stream is ordered after any work pending on the device buffer's stream, and
+     * the memory is deallocated on the `HostBuffer`'s stream.
+     *
      * @warning The caller is responsible for ensuring the device buffer's memory is
      * host-accessible. Using this with non-host-accessible device memory will result
      * in a std::invalid_argument exception.
      *
      * @param pinned_host_buffer Device buffer to take ownership of.
      * @param stream CUDA stream to associate with this buffer.
-     * @param mr Pinned host memory resource used to allocate the buffer.
      *
      * @return A new `HostBuffer` owning the device buffer's memory.
      *
-     * @throws std::invalid_argument if @p pinned_host_buffer is null.
+     * @throws std::invalid_argument if @p pinned_host_buffer is null or @p stream is
+     * `cuda::invalid_stream`.
      * @throws std::logic_error if @p pinned_host_buffer is not of pinned memory host
      * memory type (see warning for details).
      *
@@ -211,9 +214,7 @@ class HostBuffer {
      * host memory type. If non-pinned host buffer leads to an irrecoverable condition.
      */
     static HostBuffer from_rmm_device_buffer(
-        std::unique_ptr<rmm::device_buffer> pinned_host_buffer,
-        rmm::cuda_stream_view stream,
-        PinnedMemoryResource& mr
+        std::unique_ptr<rmm::device_buffer> pinned_host_buffer, cuda::stream_ref stream
     );
 
   private:
@@ -222,21 +223,23 @@ class HostBuffer {
      *
      * @param span View of the owned memory.
      * @param stream CUDA stream associated with this buffer.
-     * @param mr Dummy memory resource (not used for deallocation).
-     * @param owned_storage Unique pointer managing the owned storage lifetime.
+     * @param deallocate_fn Callable invoked with the current stream to release the
+     * underlying memory. It captures all resources needed for deallocation (e.g.
+     * memory resource, raw pointer, size).
+     *
+     * @throws std::invalid_argument if @p stream is `cuda::invalid_stream`.
      */
     HostBuffer(
         std::span<std::byte> span,
-        rmm::cuda_stream_view stream,
-        rmm::host_async_resource_ref mr,
-        std::unique_ptr<void, OwnedStorageDeleter> owned_storage
+        cuda::stream_ref stream,
+        std::function<void(cuda::stream_ref)> deallocate_fn
     );
 
-    rmm::cuda_stream_view stream_;
-    rmm::host_async_resource_ref mr_;
+    cuda::stream_ref stream_{cudaStreamLegacy};
     std::span<std::byte> span_{};
-    /// @brief Optional owned storage that will be released when the buffer is destroyed.
-    std::unique_ptr<void, OwnedStorageDeleter> owned_storage_{nullptr, [](void*) {}};
+    /// @brief Callable that releases the underlying memory when invoked with the current
+    /// stream. Null when the buffer is empty.
+    std::function<void(cuda::stream_ref)> deallocate_fn_{};
 };
 
 }  // namespace rapidsmpf

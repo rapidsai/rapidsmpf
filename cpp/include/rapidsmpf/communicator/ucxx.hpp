@@ -4,9 +4,13 @@
  */
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <utility>
+#include <vector>
 
 #include <ucxx/api.h>
 
@@ -86,11 +90,11 @@ class InitializedRank {
  * @param worker The UCXX worker, or nullptr to create one internally.
  * @param nranks The number of ranks requested for the cluster.
  * @param remote_address Host/port pair or worker address identifying the remote UCXX
- *                       listener or worker. Used only by non-root ranks to connect to a
- *                       previously initialized root rank, for which the default
- *                       `std::nullopt` is specified.
+ * listener or worker. Used only by non-root ranks to connect to a previously initialized
+ * root rank, for which the default `std::nullopt` is specified.
  * @param options The options to use for the communicator, currently supports only
- *                `"ucxx_progress_mode"`.
+ * `"ucxx_progress_mode"`.
+ * @return a unique pointer to an InitializedRank object.
  *
  * @throws std::logic_error if the `remote_address` is an invalid object.
  */
@@ -126,9 +130,16 @@ class UCXX final : public Communicator {
          *
          * @param req The UCXX request handle for the operation.
          * @param data_buffer A unique pointer to the data buffer.
+         * @param graveyard The graveyard of the communicator, see `~Future()`.
          */
-        Future(std::shared_ptr<::ucxx::Request> req, std::unique_ptr<Buffer> data_buffer)
-            : req_{std::move(req)}, data_buffer_{std::move(data_buffer)} {}
+        Future(
+            std::shared_ptr<::ucxx::Request> req,
+            std::unique_ptr<Buffer> data_buffer,
+            std::shared_ptr<FutureGraveyard> graveyard
+        )
+            : req_{std::move(req)},
+              data_buffer_{std::move(data_buffer)},
+              graveyard_{std::move(graveyard)} {}
 
         /**
          * @brief Construct a Future from synchronized host data.
@@ -138,20 +149,36 @@ class UCXX final : public Communicator {
          *
          * @param req The UCXX request handle for the operation.
          * @param synced_host_data A unique pointer to a vector containing host memory.
+         * @param graveyard The graveyard of the communicator, see `~Future()`.
          */
         Future(
             std::shared_ptr<::ucxx::Request> req,
-            std::unique_ptr<std::vector<std::uint8_t>> synced_host_data
+            std::unique_ptr<std::vector<std::uint8_t>> synced_host_data,
+            std::shared_ptr<FutureGraveyard> graveyard
         )
-            : req_{std::move(req)}, synced_host_data_{std::move(synced_host_data)} {}
+            : req_{std::move(req)},
+              synced_host_data_{std::move(synced_host_data)},
+              graveyard_{std::move(graveyard)} {}
 
-        ~Future() noexcept override = default;
+        /**
+         * @brief Destructor.
+         *
+         * If the completion of the communication was not observed, e.g., by `test()`,
+         * the request and buffers are handed over to the graveyard of the
+         * communicator, which aborts it, see `FutureGraveyard`.
+         */
+        ~Future() noexcept override;
+
+        Future(Future&&) = delete;  ///< Not movable, it may own a request.
+        Future& operator=(Future&&) = delete;  ///< Not move-assignable.
 
       private:
         std::shared_ptr<::ucxx::Request> req_;
         std::unique_ptr<Buffer> data_buffer_;
         // Dedicated storage for host data that is valid at the time of construction.
         std::unique_ptr<std::vector<std::uint8_t>> synced_host_data_;
+        std::shared_ptr<FutureGraveyard> graveyard_;
+        bool completed_{false};  ///< Whether the completion was observed.
     };
 
     /**
@@ -161,13 +188,15 @@ class UCXX final : public Communicator {
      * `init()`.
      *
      * @param ucxx_initialized_rank The previously initialized UCXX rank.
-     * @param options Configuration options.
      * @param progress_thread Progress thread for this communicator
+     * @param logger Externally provided logger. Must be non-null. The
+     * communicator will overwrite the logger's rank with the rank reported by
+     * the shared resources once the bootstrap handshake has assigned one.
      */
     UCXX(
         std::unique_ptr<InitializedRank> ucxx_initialized_rank,
-        config::Options options,
-        std::shared_ptr<ProgressThread> progress_thread
+        std::shared_ptr<ProgressThread> progress_thread,
+        std::shared_ptr<Logger> logger
     );
 
     ~UCXX() noexcept override;
@@ -244,16 +273,18 @@ class UCXX final : public Communicator {
         std::vector<std::size_t>>
     test_some(std::vector<std::unique_ptr<Communicator::Future>>& future_vector) override;
 
-    // clang-format off
     /**
-     * @copydoc Communicator::test_some(std::unordered_map<std::size_t, std::unique_ptr<Communicator::Future>> const& future_map)
+     * @brief Tests for completion of multiple futures in a map.
+     *
+     * @param[inout] future_map Map of futures identified by keys. Completed futures are
+     * erased from the map.
+     * @return Map of the completed futures, identified by their keys.
      *
      * @throws ucxx::Error if any completed futures did not complete successfully.
      */
-    // clang-format on
-    std::vector<std::size_t> test_some(
-        std::unordered_map<std::size_t, std::unique_ptr<Communicator::Future>> const&
-            future_map
+    [[nodiscard]] std::unordered_map<std::size_t, std::unique_ptr<Communicator::Future>>
+    test_some(
+        std::unordered_map<std::size_t, std::unique_ptr<Communicator::Future>>& future_map
     ) override;
 
     /// @copydoc Communicator::test
@@ -289,9 +320,7 @@ class UCXX final : public Communicator {
     /**
      * @copydoc Communicator::logger
      */
-    [[nodiscard]] std::shared_ptr<Communicator::Logger> const& logger() override {
-        return logger_;
-    }
+    [[nodiscard]] std::shared_ptr<Logger> const& logger() override;
 
     /**
      * @copydoc Communicator::progress_thread
@@ -335,11 +364,41 @@ class UCXX final : public Communicator {
      */
     std::shared_ptr<UCXX> split();
 
+  protected:
+    /**
+     * @copydoc Communicator::poll_abort
+     *
+     * Abort notifications are control messages, received when the worker is
+     * progressed, so this progresses the worker every few calls, unless a progress
+     * thread does.
+     */
+    void poll_abort() override;
+
+    /**
+     * @copydoc Communicator::notify_abort
+     *
+     * Posts an abort control message to every other rank.
+     */
+    void notify_abort(std::string const& reason, bool terminate) noexcept override;
+
+    /**
+     * @copydoc Communicator::wait_abort_notifications
+     *
+     * Flushes the endpoints the notifications were posted to, and waits until the
+     * sends and the flushes completed. Neither guarantees delivery, see the
+     * implementation.
+     */
+    void wait_abort_notifications() noexcept override;
+
   private:
     std::shared_ptr<SharedResources> shared_resources_;
-    config::Options options_;
-    std::shared_ptr<Logger> logger_;
     std::shared_ptr<ProgressThread> progress_thread_;
+    std::atomic<std::uint64_t> abort_poll_count_{0};  ///< Calls to `poll_abort()`.
+    std::mutex abort_sends_mutex_;  ///< Protects `abort_sends_` and `abort_endpoints_`.
+    /// @brief The abort notifications posted by `notify_abort()`.
+    std::vector<std::shared_ptr<::ucxx::Request>> abort_sends_;
+    /// @brief The endpoints the abort notifications were posted to.
+    std::vector<std::shared_ptr<::ucxx::Endpoint>> abort_endpoints_;
 
     std::shared_ptr<::ucxx::Endpoint> get_endpoint(Rank rank);
     void progress_worker();

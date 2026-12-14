@@ -23,6 +23,10 @@ repos:
         entry: ./cpp/scripts/run-cmake-format.sh cmake-format
         language: python
         types: [cmake]
+        # TODO: Remove vendored FindCUDAToolkit once we require CMake 4.0
+        exclude: |
+          (?x)
+            ^cmake/Modules/FindCUDAToolkit[.]cmake$
         # Note that pre-commit autoupdate does not update the versions
         # of dependencies, so we'll have to update this manually.
         additional_dependencies:
@@ -34,6 +38,10 @@ repos:
         entry: ./cpp/scripts/run-cmake-format.sh cmake-lint
         language: python
         types: [cmake]
+        # TODO: Remove vendored FindCUDAToolkit once we require CMake 4.0
+        exclude: |
+          (?x)
+            ^cmake/Modules/FindCUDAToolkit[.]cmake$
         # Note that pre-commit autoupdate does not update the versions
         # of dependencies, so we'll have to update this manually.
         additional_dependencies:
@@ -68,7 +76,7 @@ repos:
       - id: ruff-format
         files: (python)|(ci)/.*$
   - repo: https://github.com/MarcoGorelli/cython-lint
-    rev: 23371f7c16014aa395d7d9569f01d07f0d5445d2  # frozen: v0.17.0
+    rev: eb2f695bb80387913b8cb1f91ba7ff6cb3026715  # frozen: v0.21.1
     hooks:
       - id: cython-lint
   - repo: https://github.com/pre-commit/mirrors-mypy
@@ -96,8 +104,9 @@ repos:
             ^CHANGELOG.md$
           )
   - repo: https://github.com/rapidsai/pre-commit-hooks
-    rev: be37aaed37d910d88ff39aff4c0de2d4c1e1568c  # frozen: v1.4.3
+    rev: 2d17aae5ba42fa480c89f0649bf87cb6dcd25ce5  # frozen: v1.7.0
     hooks:
+      - id: verify-dependencies
       - id: verify-copyright
         args: [--fix, --spdx]
         files: |
@@ -112,6 +121,10 @@ repos:
             dependencies[.]yaml$|
             Makefile$|
             make[.]bat$
+        # TODO: Remove vendored FindCUDAToolkit once we require CMake 4.0
+        exclude: |
+          (?x)
+            ^cmake/Modules/FindCUDAToolkit[.]cmake$
       - id: verify-alpha-spec
       - id: verify-codeowners
         args: [--fix, --project-prefix=rapidsmpf]
@@ -124,9 +137,9 @@ repos:
       - id: verify-hardcoded-version
       - id: verify-hardcoded-version
         name: verify-hardcoded-version-ucxx
-        args: [--fix, --version-file=UCXX_VERSION]
+        args: ["--fix", "--version-file=UCXX_VERSION", "--version-scheme=semver"]
   - repo: https://github.com/rapidsai/dependency-file-generator
-    rev: 43302d278c4215036b7fe4b4af0a85f6fad39d2c  # frozen: v1.20.2
+    rev: 8268c3bcf21f40fd7fe6a444df8a3f58e75b21ed  # frozen: v1.22.0
     hooks:
       - id: rapids-dependency-file-generator
         args: ["--clean", "--warn-all", "--strict"]
@@ -134,6 +147,22 @@ repos:
     rev: 745eface02aef23e168a8afb6b5737818efbea95  # frozen: v0.11.0.1
     hooks:
       - id: shellcheck
+  - repo: https://github.com/adrienverge/yamllint
+    rev: v1.38.0
+    hooks:
+      - id: yamllint
+        additional_dependencies: [pyyaml]
+        exclude: |
+          (?x)^(
+            [.]clang-tidy$|
+            [.]github/labeler[.]yml$|
+            conda/environments/.*|
+            cpp/[.]clang-format$
+          )
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: a4727cbbcd26d7098e96b9cb738169b59711ae51 # v1.24.1
+    hooks:
+      - id: zizmor
 
 default_language_version:
-      python: python3
+  python: python3

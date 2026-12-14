@@ -1,5 +1,5 @@
 /**
- * SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -20,9 +20,24 @@ void MemoryReservation::clear() noexcept {
     }
 }
 
+MemoryReservation MemoryReservation::split(std::size_t size) {
+    RAPIDSMPF_EXPECTS(
+        size <= size_,
+        "MemoryReservation(" + format_nbytes(size_) + ") isn't big enough ("
+            + format_nbytes(size) + ")",
+        rapidsmpf::reservation_error
+    );
+    size_ -= size;
+    return {mem_type_, br_, size, reservation_context_, observed_session_};
+}
+
 MemoryReservation::MemoryReservation(MemoryReservation&& o)
     : MemoryReservation{
-          o.mem_type_, std::exchange(o.br_, nullptr), std::exchange(o.size_, 0)
+          o.mem_type_,
+          std::exchange(o.br_, nullptr),
+          std::exchange(o.size_, 0),
+          std::exchange(o.reservation_context_, {}),
+          std::exchange(o.observed_session_, 0)
       } {}
 
 MemoryReservation& MemoryReservation::operator=(MemoryReservation&& o) noexcept {
@@ -30,6 +45,8 @@ MemoryReservation& MemoryReservation::operator=(MemoryReservation&& o) noexcept 
     mem_type_ = o.mem_type_;
     br_ = std::exchange(o.br_, nullptr);
     size_ = std::exchange(o.size_, 0);
+    reservation_context_ = std::exchange(o.reservation_context_, {});
+    observed_session_ = std::exchange(o.observed_session_, 0);
     return *this;
 }
 }  // namespace rapidsmpf

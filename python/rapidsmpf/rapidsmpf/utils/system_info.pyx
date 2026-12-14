@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from libc.stdint cimport uint64_t
@@ -13,6 +13,9 @@ cdef extern from "<rapidsmpf/system_info.hpp>" nogil:
 
     cdef uint64_t cpp_get_numa_node_host_memory \
         "rapidsmpf::get_numa_node_host_memory"(int numa_id) noexcept
+
+    cdef uint64_t cpp_get_host_memory_per_gpu \
+        "rapidsmpf::get_host_memory_per_gpu"() except+
 
 
 def get_total_host_memory():
@@ -84,3 +87,25 @@ def get_numa_node_host_memory(numa_id = None):
     else:
         _numa_id = numa_id
     return cpp_get_numa_node_host_memory(_numa_id)
+
+
+def get_host_memory_per_gpu():
+    """
+    Get the amount of host memory per GPU.
+
+    This is calculated as the total host memory available for the current NUMA
+    node divided by the number of visible GPUs bound to that NUMA node. GPUs with
+    unknown NUMA affinity count as local. If there are no local GPUs, it is
+    divided by the number of visible GPUs across all nodes instead. The result is
+    computed once and cached.
+
+    Returns
+    -------
+    Amount of host memory per GPU in bytes.
+
+    Raises
+    ------
+    RuntimeError
+        If no GPUs are found in the topology.
+    """
+    return cpp_get_host_memory_per_gpu()

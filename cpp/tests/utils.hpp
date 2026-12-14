@@ -4,32 +4,35 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 #include <unistd.h>
 
 #include <cuda/memory_resource>
+#include <cuda/stream>
 
-#include <cudf/sorting.hpp>
-#include <cudf/table/table.hpp>
-#include <cudf/table/table_view.hpp>
-#include <cudf_test/column_wrapper.hpp>
-#include <rmm/cuda_stream_view.hpp>
+#include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
+#include <rapidsmpf/memory/cuda_memcpy_async.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
 
 /**
@@ -40,7 +43,13 @@
  */
 class TempDir {
   public:
-    TempDir() : path_(unique_path()) {
+    /**
+     * @brief Create a temporary directory.
+     *
+     * @param parent Directory to create it under. Defaults to `testing::TempDir()`.
+     */
+    explicit TempDir(std::optional<std::filesystem::path> parent = std::nullopt)
+        : path_(unique_path(parent.value_or(std::filesystem::path(testing::TempDir())))) {
         std::error_code ec;
         if (!std::filesystem::create_directories(path_, ec) || ec) {
             throw std::runtime_error(
@@ -66,15 +75,101 @@ class TempDir {
     }
 
   private:
-    static std::filesystem::path unique_path() {
+    static std::filesystem::path unique_path(std::filesystem::path const& parent) {
         static std::atomic<std::uint64_t> counter{0};
-        return std::filesystem::path(testing::TempDir())
+        return parent
                / ("tmp_" + std::to_string(::getpid()) + "_"
                   + std::to_string(counter.fetch_add(1, std::memory_order_relaxed)));
     }
 
     std::filesystem::path path_;
 };
+
+/**
+ * @brief Create a buffer resource for tests, optionally with a disk resource.
+ *
+ * Pinned memory is always disabled.
+ *
+ * @param spill_directory Directory for disk files, `std::nullopt` disables disk.
+ * @param host_mem_limit Limit in bytes of host memory, `std::nullopt` for unlimited. A
+ * limit of zero leaves no room, so the only spill target for device data is disk.
+ * @param allow_overbooking_by_default The default overbooking policy.
+ * @return The buffer resource.
+ */
+[[nodiscard]] inline std::shared_ptr<rapidsmpf::BufferResource> create_br(
+    std::optional<std::filesystem::path> spill_directory = std::nullopt,
+    std::optional<std::int64_t> host_mem_limit = std::nullopt,
+    rapidsmpf::AllowOverbooking allow_overbooking_by_default =
+        rapidsmpf::AllowOverbooking::YES
+) {
+    std::unordered_map<rapidsmpf::MemoryType, std::int64_t> memory_limits;
+    if (host_mem_limit.has_value()) {
+        memory_limits[rapidsmpf::MemoryType::HOST] = *host_mem_limit;
+    }
+    return rapidsmpf::BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(),
+        rapidsmpf::PinnedMemoryDisabled,
+        std::move(memory_limits),
+        std::nullopt,
+        std::make_shared<rapidsmpf::StreamPool>(1),
+        rapidsmpf::Statistics::disabled(),
+        std::move(spill_directory),
+        std::chrono::milliseconds{100},
+        allow_overbooking_by_default
+    );
+}
+
+/// @brief Pinned pool cap used by `create_br_with_capped_pinned_pool()`. CUDA rounds
+/// small caps up (to 32 MiB on the systems tested), so don't go lower. Tests skip if a
+/// platform rounds this to a pool that can serve `exceeds_capped_pinned_pool`.
+constexpr std::size_t capped_pinned_pool_size = 32ull << 20;
+
+/// @brief An allocation expected to exceed a pool capped at
+/// `capped_pinned_pool_size`. Tests verify that it does and skip otherwise.
+constexpr std::size_t exceeds_capped_pinned_pool = 4 * capped_pinned_pool_size;
+
+/**
+ * @brief Create a buffer resource whose pinned pool runs out before its reservations.
+ *
+ * The pinned pool is capped at @p pool_cap, but no `PINNED_HOST` limit is set, so a
+ * `PINNED_HOST` reservation larger than the cap succeeds and the allocation then fails
+ * with an out-of-memory `cuda::cuda_error`. This is how an exhausted (or fragmented)
+ * host NUMA node shows up for an uncapped pool. Requires pinned memory support.
+ *
+ * @param pool_cap The pinned pool's `max_pool_size`.
+ * @param memory_limits Limits of the other memory types.
+ * @param periodic_spill_check Pause of the periodic spill thread, `std::nullopt` for
+ * none.
+ * @return The buffer resource.
+ */
+[[nodiscard]] inline std::shared_ptr<rapidsmpf::BufferResource>
+create_br_with_capped_pinned_pool(
+    std::size_t pool_cap = capped_pinned_pool_size,
+    std::unordered_map<rapidsmpf::MemoryType, std::int64_t> memory_limits = {},
+    std::optional<rapidsmpf::Duration> periodic_spill_check = std::nullopt
+) {
+    return rapidsmpf::BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(),
+        rapidsmpf::PinnedPoolProperties{.max_pool_size = pool_cap},
+        std::move(memory_limits),
+        periodic_spill_check
+    );
+}
+
+/**
+ * @brief Move the data of a packed data object to disk.
+ *
+ * @param packed_data The packed data. Its data must not be `nullptr`.
+ * @param br Buffer resource with a disk resource.
+ * @return The packed data with its data on disk.
+ */
+[[nodiscard]] inline rapidsmpf::PackedData move_to_disk(
+    rapidsmpf::PackedData&& packed_data, rapidsmpf::BufferResource& br
+) {
+    auto res = br.reserve_or_fail(packed_data.data->size, rapidsmpf::MemoryType::DISK);
+    packed_data.data = br.move(std::move(packed_data.data), res);
+    return std::move(packed_data);
+}
 
 /// @brief User-defined literal for specifying memory sizes in KiB.
 constexpr std::size_t operator"" _KiB(unsigned long long val) {
@@ -99,15 +194,6 @@ template <typename T>
 }
 
 template <typename T>
-[[nodiscard]] inline std::unique_ptr<cudf::column> iota_column(
-    std::size_t nrows, T start = 0
-) {
-    std::vector<T> vec = iota_vector(nrows, start);
-    cudf::test::fixed_width_column_wrapper<T> ret(vec.begin(), vec.end());
-    return ret.release();
-}
-
-template <std::integral T = std::int64_t>
 [[nodiscard]] inline std::vector<T> random_vector(
     std::int64_t seed,
     std::size_t nelem,
@@ -121,51 +207,11 @@ template <std::integral T = std::int64_t>
     return ret;
 }
 
-[[nodiscard]] inline std::unique_ptr<cudf::column> random_column(
-    std::int64_t seed,
-    std::size_t nrows,
-    std::int64_t min = std::numeric_limits<std::int64_t>::min(),
-    std::int64_t max = std::numeric_limits<std::int64_t>::max()
-) {
-    std::vector<std::int64_t> vec = random_vector(seed, nrows, min, max);
-    cudf::test::fixed_width_column_wrapper<std::int64_t> ret(vec.begin(), vec.end());
-    return ret.release();
-}
-
-[[nodiscard]] inline cudf::table random_table_with_index(
-    std::int64_t seed,
-    std::size_t nrows,
-    std::int64_t min = std::numeric_limits<std::int64_t>::min(),
-    std::int64_t max = std::numeric_limits<std::int64_t>::max()
-) {
-    std::vector<std::unique_ptr<cudf::column>> cols;
-    cols.push_back(iota_column<std::int64_t>(nrows));
-    cols.push_back(random_column(seed, nrows, min, max));
-    return cudf::table(std::move(cols));
-}
-
-[[nodiscard]] inline cudf::table sort_table(
-    cudf::table_view const& table,
-    std::vector<cudf::size_type> const& /* column_indices */ = {0}
-) {
-    if (table.num_columns() == 0) {
-        return cudf::table(table);
-    }
-    return cudf::gather(table, cudf::sorted_order(table.select({0}))->view())->release();
-}
-
-[[nodiscard]] inline cudf::table sort_table(
-    std::unique_ptr<cudf::table> const& table,
-    std::vector<cudf::size_type> const& column_indices = {0}
-) {
-    return sort_table(table->view(), column_indices);
-}
-
 /// @brief Create a PackedData object from a host buffer
 [[nodiscard]] inline rapidsmpf::PackedData create_packed_data(
     std::span<std::uint8_t const> metadata,
     std::span<std::uint8_t const> data,
-    rmm::cuda_stream_view stream,
+    cuda::stream_ref stream,
     rapidsmpf::BufferResource* br
 ) {
     auto metadata_ptr =
@@ -176,6 +222,7 @@ template <std::integral T = std::int64_t>
     );
     auto data_ptr =
         std::make_unique<rmm::device_buffer>(data.data(), data.size(), stream);
+    stream.sync();
     return rapidsmpf::PackedData{
         std::move(metadata_ptr), br->move(std::move(data_ptr), stream)
     };
@@ -184,63 +231,91 @@ template <std::integral T = std::int64_t>
 /**
  * @brief Generate a packed data object with the given number of elements and offset.
  *
- * Both metadata and GPU data contain the same integer sequence.
+ * Both metadata and data contain the same integer sequence of type T.
  *
+ * @tparam T Element type stored in the buffer (default: int).
  * @param n_elements Number of elements in the sequence.
  * @param offset Starting value of the sequence.
  * @param stream CUDA stream for device allocation.
  * @param br Buffer resource used for allocations.
- * @return A packed data object containing metadata and GPU data.
+ * @param mem_type Memory type of the data buffer. `MemoryType::DISK` requires a disk
+ * resource in @p br.
+ * @param allow_overbooking Whether the reservation of the data buffer may overbook.
+ * @return A packed data object containing metadata and data.
  */
+template <typename T = int>
 [[nodiscard]] inline rapidsmpf::PackedData generate_packed_data(
-    int n_elements,
-    int offset,
-    rmm::cuda_stream_view stream,
-    rapidsmpf::BufferResource& br
+    std::size_t n_elements,
+    T offset,
+    cuda::stream_ref stream,
+    rapidsmpf::BufferResource& br,
+    rapidsmpf::MemoryType mem_type = rapidsmpf::MemoryType::DEVICE,
+    rapidsmpf::AllowOverbooking allow_overbooking = rapidsmpf::AllowOverbooking::YES
 ) {
-    auto values = iota_vector<int>(n_elements, offset);
+    auto const values = iota_vector<T>(n_elements, offset);
+    auto const* bytes = reinterpret_cast<std::uint8_t const*>(values.data());
 
-    auto metadata = std::make_unique<std::vector<std::uint8_t>>(n_elements * sizeof(int));
-    std::memcpy(metadata->data(), values.data(), n_elements * sizeof(int));
-
-    auto data = std::make_unique<rmm::device_buffer>(
-        values.data(), n_elements * sizeof(int), stream, br.device_mr()
+    auto metadata = std::make_unique<std::vector<std::uint8_t>>(
+        bytes, bytes + values.size() * sizeof(T)
     );
+    // Disk buffers are not addressable, so fill a host buffer and move it to disk.
+    auto const fill_type =
+        mem_type == rapidsmpf::MemoryType::DISK ? rapidsmpf::MemoryType::HOST : mem_type;
+    auto [reservation, _] = br.reserve(fill_type, metadata->size(), allow_overbooking);
+    auto data = br.make_buffer(stream, std::move(reservation));
 
-    return {std::move(metadata), br.move(std::move(data), stream)};
+    data->write_access([d_ptr = metadata->data(), m_size = metadata->size()](
+                           std::byte* ptr, cuda::stream_ref op_stream
+                       ) {
+        RAPIDSMPF_CUDA_TRY(rapidsmpf::cuda_memcpy_async(ptr, d_ptr, m_size, op_stream));
+    });
+    data->latest_write_event().host_wait();
+
+    if (mem_type == rapidsmpf::MemoryType::DISK) {
+        auto disk_res = br.reserve_or_fail(data->size, rapidsmpf::MemoryType::DISK);
+        data = br.move(std::move(data), disk_res);
+    }
+    return {std::move(metadata), std::move(data)};
 }
 
 /**
  * @brief Validate a packed data object by checking metadata and GPU data contents.
  *
+ * @tparam T Element type stored in the buffer (default: int).
  * @param packed_data Packed data object to validate.
  * @param n_elements Expected number of elements.
  * @param offset Expected starting value of the sequence.
  * @param stream CUDA stream used for device-host transfers.
  * @param br Buffer resource used for host allocation.
  */
+template <typename T = int>
 inline void validate_packed_data(
     rapidsmpf::PackedData&& packed_data,
-    int n_elements,
-    int offset,
-    rmm::cuda_stream_view stream,
+    std::size_t n_elements,
+    T offset,
+    cuda::stream_ref stream,
     rapidsmpf::BufferResource& br
 ) {
     auto const& metadata = *packed_data.metadata;
-    EXPECT_EQ(n_elements * sizeof(int), metadata.size());
+    EXPECT_EQ(n_elements * sizeof(T), metadata.size());
 
-    for (int i = 0; i < n_elements; i++) {
-        int val;
-        std::memcpy(&val, metadata.data() + i * sizeof(int), sizeof(int));
-        EXPECT_EQ(offset + i, val);
+    for (std::size_t i = 0; i < n_elements; i++) {
+        T val;
+        std::memcpy(&val, metadata.data() + i * sizeof(T), sizeof(T));
+        EXPECT_EQ(offset + static_cast<T>(i), val);
     }
 
-    EXPECT_EQ(n_elements * sizeof(int), packed_data.data->size);
+    auto const size = packed_data.data->size;
+    EXPECT_EQ(n_elements * sizeof(T), size);
 
-    auto res = br.reserve_or_fail(packed_data.data->size, rapidsmpf::MemoryType::HOST);
-    auto data_on_host = br.move_to_host_buffer(std::move(packed_data.data), res);
-    RAPIDSMPF_CUDA_TRY(cudaStreamSynchronize(stream));
-    EXPECT_EQ(metadata, data_on_host->copy_to_uint8_vector());
+    // Copy into a host buffer with overbooking.
+    auto [res, _] =
+        br.reserve(rapidsmpf::MemoryType::HOST, size, rapidsmpf::AllowOverbooking::YES);
+    auto data_on_host = br.make_buffer(stream, std::move(res));
+    rapidsmpf::buffer_copy(br.statistics(), *data_on_host, *packed_data.data, size);
+    data_on_host->latest_write_event().host_wait();
+    auto const* host_ptr = reinterpret_cast<std::uint8_t const*>(data_on_host->data());
+    EXPECT_TRUE(std::ranges::equal(metadata, std::span{host_ptr, size}));
 }
 
 /**
@@ -268,21 +343,21 @@ class DelayedMemoryResource {
     }
 
     void* allocate(
-        rmm::cuda_stream_view stream,
+        cuda::stream_ref stream,
         std::size_t size,
         std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT
     ) {
         void* ptr = upstream_.allocate(stream, size, alignment);
         if (size > 0) {
             RAPIDSMPF_CUDA_TRY(cudaLaunchHostFunc(
-                stream.value(), sleep_on_stream, new std::chrono::milliseconds(delay_)
+                stream.get(), sleep_on_stream, new std::chrono::milliseconds(delay_)
             ));
         }
         return ptr;
     }
 
     void deallocate(
-        rmm::cuda_stream_view stream,
+        cuda::stream_ref stream,
         void* ptr,
         std::size_t size,
         std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT

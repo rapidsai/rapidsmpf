@@ -1,53 +1,93 @@
 /**
- * SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+
+#include <cuda/stream>
 
 #include <rmm/aligned.hpp>
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <rapidsmpf/config.hpp>
+#include <rapidsmpf/detail/rmm_resource_adaptor_impl.hpp>
 #include <rapidsmpf/error.hpp>
+#include <rapidsmpf/memory/back_ref_mixin.hpp>
+#include <rapidsmpf/memory/scoped_memory_record.hpp>
 
 namespace rapidsmpf {
 
+class BufferResource;
+
+namespace detail {
+
+/// @brief Private primary allocator for `HostMemoryResource`. See that class for API
+/// docs.
+struct HostMemoryResourceImpl {
+    /// @brief Enables the `cuda::mr::host_accessible` property.
+    friend void get_property(
+        HostMemoryResourceImpl const&, cuda::mr::host_accessible
+    ) noexcept {}
+
+    HostMemoryResourceImpl(HostMemoryResourceImpl const&) = delete;
+    HostMemoryResourceImpl(HostMemoryResourceImpl&&) = delete;
+    HostMemoryResourceImpl& operator=(HostMemoryResourceImpl const&) = delete;
+    HostMemoryResourceImpl& operator=(HostMemoryResourceImpl&&) = delete;
+
+  private:
+    HostMemoryResourceImpl() = default;
+    ~HostMemoryResourceImpl() = default;
+
+    // See HostMemoryResource::allocate
+    void* allocate(
+        cuda::stream_ref stream,
+        std::size_t size,
+        std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT
+    );
+
+    // See HostMemoryResource::deallocate
+    void deallocate(
+        cuda::stream_ref stream,
+        void* ptr,
+        std::size_t size,
+        std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT
+    ) noexcept;
+
+    friend class RmmResourceAdaptorImpl<HostMemoryResourceImpl>;
+};
+
+}  // namespace detail
+
 /**
- * @brief Host memory resource using standard CPU allocation.
+ * @brief Shared, tracked pageable-host memory resource.
  *
- * This resource allocates pageable host memory using the ``new`` and ``delete``
- * operators. It is intended for use with `cuda::mr::resource` and related
- * facilities, and advertises the `cuda::mr::host_accessible` property.
+ * Wraps the standard CPU allocator in `RmmResourceAdaptorImpl` so live
+ * allocations and lifetime memory records are available to `BufferResource`.
+ * Copies share allocation statistics and the upstream resource. Equality is
+ * provided by `cuda::mr::shared_resource` via the adaptor's identity comparison.
  *
- * For sufficiently large allocations (>4 MiB), this resource also issues a
+ * For sufficiently large allocations (>4 MiB), the allocator issues a
  * best-effort request to enable Transparent Huge Pages (THP) on the allocated
  * region. THP can improve device-host memory transfer performance for large
  * buffers. The hint is applied via `madvise(MADV_HUGEPAGE)` and may be ignored
  * by the kernel depending on system configuration or resource availability.
  */
-class HostMemoryResource {
+class HostMemoryResource final
+    : public cuda::mr::shared_resource<
+          detail::RmmResourceAdaptorImpl<detail::HostMemoryResourceImpl>>,
+      public BackRefMixin<BufferResource> {
+    using shared_base = cuda::mr::shared_resource<
+        detail::RmmResourceAdaptorImpl<detail::HostMemoryResourceImpl>>;
+
   public:
-    /// @brief Default constructor.
-    HostMemoryResource() = default;
-
-    /// @brief Virtual destructor to allow polymorphic use.
-    virtual ~HostMemoryResource() = default;
-
-    HostMemoryResource(HostMemoryResource const&) = default;  ///< Copyable.
-    HostMemoryResource(HostMemoryResource&&) = default;  ///< Movable.
-
-    /// @brief Copy assignment.
-    /// @return Reference to this object after assignment.
-    HostMemoryResource& operator=(HostMemoryResource const&) = default;
-
-    /// @brief Move assignment.
-    /// @return Reference to this object after assignment.
-    HostMemoryResource& operator=(HostMemoryResource&&) = default;
-
     /**
      * @brief Synchronously allocates host memory is disabled.
      *
@@ -79,8 +119,6 @@ class HostMemoryResource {
     /**
      * @brief Allocates host memory associated with a CUDA stream.
      *
-     * Derived classes may override this to provide custom host allocation strategies.
-     *
      * @param stream CUDA stream associated with the allocation.
      * @param size Number of bytes to at least allocate.
      * @param alignment Required alignment.
@@ -89,78 +127,86 @@ class HostMemoryResource {
      * @throw std::bad_alloc If the allocation fails.
      * @throw std::invalid_argument If @p alignment is not a valid alignment.
      */
-    virtual void* allocate(
-        rmm::cuda_stream_view stream,
+    void* allocate(
+        cuda::stream_ref stream,
         std::size_t size,
         std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT
-    );
+    ) {
+        return get().allocate(stream, size, alignment);
+    }
 
     /**
      * @brief Deallocates host memory associated with a CUDA stream.
      *
-     * The default implementation synchronizes @p stream before deallocating the
-     * memory with the ``delete`` operator. This ensures that any in-flight CUDA
-     * operations using the memory complete before it is freed.
-     *
-     * Derived classes may override this to provide custom host deallocation strategies.
+     * Synchronizes @p stream before deallocating the memory with the ``delete``
+     * operator.
      *
      * @param stream CUDA stream associated with operations that used @p ptr.
      * @param ptr Pointer to the memory to deallocate. May be nullptr.
      * @param size Number of bytes previously allocated at @p ptr.
      * @param alignment Alignment originally used for the allocation.
      */
-    virtual void deallocate(
-        rmm::cuda_stream_view stream,
+    void deallocate(
+        cuda::stream_ref stream,
         void* ptr,
         std::size_t size,
         std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT
-    ) noexcept;
-
-    /**
-     * @brief Compares this resource to another resource.
-     *
-     * Two resources are considered equal if memory allocated by one may be
-     * deallocated by the other. The default implementation compares object identity.
-     *
-     * The base class is stateless, and all instances behave identically. Any
-     * instance can deallocate memory allocated by any other instance of this
-     * base class, so the comparison always returns true.
-     *
-     * Derived classes that use different allocation or deallocation strategies
-     * must override this function. Such classes should return true only when
-     * the other resource is compatible with their allocation and free methods.
-     *
-     * @param other The resource to compare with.
-     * @return true because all instances of this base class are considered equal.
-     */
-    [[nodiscard]] virtual bool is_equal(
-        [[maybe_unused]] HostMemoryResource const& other
-    ) const noexcept {
-        return true;
+    ) noexcept {
+        get().deallocate(stream, ptr, size, alignment);
     }
 
-    /// @copydoc is_equal()
+    /**
+     * @brief Equality comparison.
+     *
+     * @param other The other resource to compare.
+     * @return True if the two resources share the same underlying shared state.
+     */
     [[nodiscard]] bool operator==(HostMemoryResource const& other) const noexcept {
-        return is_equal(other);
+        return get() == other.get();
     }
 
-    /// @copydoc is_equal()
-    [[nodiscard]] bool operator!=(HostMemoryResource const& other) const noexcept {
-        return !is_equal(other);
+    /// @copydoc RmmResourceAdaptor::current_allocated
+    [[nodiscard]] std::int64_t current_allocated() const noexcept {
+        return get().current_allocated();
     }
 
-    /**
-     * @brief Enables the `cuda::mr::host_accessible` property
-     *
-     * This property declares that a `HostMemoryResource` provides host accessible memory
-     */
-    friend void get_property(
-        HostMemoryResource const&, cuda::mr::host_accessible
-    ) noexcept {}
+    /// @copydoc RmmResourceAdaptor::get_main_record
+    [[nodiscard]] ScopedMemoryRecord get_main_memory_record() const {
+        return get().get_main_record();
+    }
+
+  private:
+    HostMemoryResource()
+        : shared_base(
+              cuda::mr::make_shared_resource<
+                  detail::RmmResourceAdaptorImpl<detail::HostMemoryResourceImpl>>(
+                  std::in_place
+              )
+          ) {}
+
+    friend class BufferResource;
 };
 
 static_assert(cuda::mr::resource<HostMemoryResource>);
 static_assert(cuda::mr::resource_with<HostMemoryResource, cuda::mr::host_accessible>);
 static_assert(!cuda::mr::resource_with<HostMemoryResource, cuda::mr::device_accessible>);
+
+/**
+ * @brief Parse the `spill_host_limit` parameter from configuration options.
+ *
+ * The limit is a byte count (e.g. "10GiB") or a percentage of
+ * `get_host_memory_per_gpu()` (e.g. "40%"), the same base used by
+ * `pinned_max_pool_size`. The result is aligned down to
+ * `rmm::CUDA_ALLOCATION_ALIGNMENT`. Disabled values leave the limit unset
+ * (unbounded). This limit is independent of `pinned_max_pool_size` and is not
+ * validated against it.
+ *
+ * @param options Configuration options.
+ * @return The pageable-host limit in bytes, or `std::nullopt` when disabled
+ * (unbounded).
+ *
+ * @throws std::invalid_argument if the limit resolves to zero (e.g. "0" or "0%").
+ */
+std::optional<std::int64_t> host_limit_from_options(config::Options options);
 
 }  // namespace rapidsmpf

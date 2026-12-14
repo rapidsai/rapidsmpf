@@ -8,7 +8,8 @@
 #include <memory>
 #include <vector>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
+
 #include <rmm/device_buffer.hpp>
 
 #include <rapidsmpf/error.hpp>
@@ -64,10 +65,13 @@ struct PackedData {
     /**
      * @brief Check if the packed data is empty.
      *
+     * A moved-from `PackedData` is empty.
+     *
      * @return True if the packed data is empty, false otherwise.
      */
-    [[nodiscard]] bool empty() const {
-        return metadata->empty() && data->size == 0;
+    [[nodiscard]] bool empty() const noexcept {
+        return (metadata == nullptr || metadata->empty())
+               && (data == nullptr || data->size == 0);
     }
 
     /**
@@ -75,7 +79,7 @@ struct PackedData {
      *
      * @return The CUDA stream.
      */
-    [[nodiscard]] rmm::cuda_stream_view stream() const {
+    [[nodiscard]] cuda::stream_ref stream() const {
         return data->stream();
     }
 
@@ -88,7 +92,7 @@ struct PackedData {
      * the data buffer and metadata.
      */
     PackedData copy(MemoryReservation& reservation) const {
-        auto dst = reservation.br()->allocate(data->size, data->stream(), reservation);
+        auto dst = reservation.br()->make_buffer(data->size, data->stream(), reservation);
         buffer_copy(reservation.br()->statistics(), *dst, *data, data->size);
         return PackedData{
             std::make_unique<std::vector<std::uint8_t>>(*metadata), std::move(dst)

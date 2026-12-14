@@ -1,10 +1,11 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from libcpp.memory cimport dynamic_pointer_cast, shared_ptr
+from libcpp.memory cimport dynamic_pointer_cast, make_shared, shared_ptr
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
-from rapidsmpf.communicator.communicator cimport Communicator, cpp_Communicator
+from rapidsmpf.communicator.communicator cimport (Communicator,
+                                                  cpp_Communicator, cpp_Logger)
 from rapidsmpf.config cimport Options, cpp_Options
 from rapidsmpf.progress_thread cimport ProgressThread, cpp_ProgressThread
 
@@ -41,6 +42,7 @@ cdef extern from "<rapidsmpf/bootstrap/ucxx.hpp>" nogil:
             shared_ptr[cpp_ProgressThread],
             BackendType type,
             cpp_Options options,
+            shared_ptr[cpp_Logger] logger,
         ) except +ex_handler
 
 
@@ -56,6 +58,11 @@ def create_ucxx_comm(
     coordination backend (currently file-based), relying on environment
     variables such as ``RRUN_RANK``, ``RRUN_NRANKS``, and
     ``RRUN_COORD_DIR``.
+
+    The call is collective over all ranks. Under ``rrun`` it may be called
+    several times per process, as long as all ranks make the calls in the same
+    order and the calls within a process do not overlap. An overlapping call
+    raises an error.
 
     Parameters
     ----------
@@ -89,7 +96,10 @@ def create_ucxx_comm(
 
     with nogil:
         ucxx_comm = cpp_create_ucxx_comm(
-            progress_thread._handle, type, cpp_options._handle
+            progress_thread._handle,
+            type,
+            cpp_options._handle,
+            cpp_Logger.from_options(cpp_options._handle),
         )
         base_comm = dynamic_pointer_cast[cpp_Communicator, cpp_UCXX_Communicator](
             ucxx_comm

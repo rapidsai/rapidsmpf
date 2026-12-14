@@ -1,5 +1,5 @@
 /**
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -10,6 +10,7 @@
 #include <utility>
 
 #include <rapidsmpf/coll/allreduce.hpp>
+#include <rapidsmpf/detail/progress_error.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/progress_thread.hpp>
@@ -59,7 +60,12 @@ AllReduce::AllReduce(
     out_buffer_->rebind_stream(in_buffer_->stream());
     // Note: after this copy, we must check out_buffer's write event before receiving into
     // in_buffer. See StartPreRemainder in the event loop.
-    buffer_copy(Statistics::disabled(), *out_buffer_, *in_buffer_, in_buffer_->size);
+    buffer_copy(
+        comm_->progress_thread()->statistics(),
+        *out_buffer_,
+        *in_buffer_,
+        in_buffer_->size
+    );
 
     auto const rank = comm_->rank();
     if (rank < 2 * non_pow2_remainder_) {
@@ -73,27 +79,49 @@ AllReduce::AllReduce(
         logical_rank_ = rank - non_pow2_remainder_;
         phase_ = Phase::StartButterfly;
     }
-    function_id_ =
-        comm_->progress_thread()->add_function([this]() { return event_loop(); });
+    function_id_ = comm_->progress_thread()->add_function(
+        [this]() { return event_loop(); },
+        [this](std::exception_ptr error) {
+            rapidsmpf::detail::report_progress_error(
+                std::move(error),
+                mutex_,
+                cv_,
+                [this] {
+                    return phase_.load(std::memory_order_acquire)
+                           == Phase::ResultAvailable;
+                },
+                error_,
+                finished_callback_,
+                *comm_->logger(),
+                "allreduce"
+            );
+        }
+    );
 }
 
 AllReduce::~AllReduce() noexcept {
     if (function_id_.is_valid()) {
-        auto const phase = phase_.load(std::memory_order_acquire);
-        // If we get here and we hadn't finished the event loop then there are in flight
-        // messages that will be lost forever and potentially be matched incorrectly so
-        // there's really nothing we can do.
-        RAPIDSMPF_EXPECTS_FATAL(
-            phase == Phase::ResultAvailable || phase == Phase::Done,
-            "Destroying AllReduce before waiting for extraction"
-        );
+        {
+            auto const phase = phase_.load(std::memory_order_acquire);
+            // If we get here and we hadn't finished the event loop then there are in
+            // flight messages that will be lost forever and potentially be matched
+            // incorrectly so there's really nothing we can do. Unless the event loop
+            // failed: the error has been reported to the caller already, and destroying
+            // in-flight communication aborts the communicator.
+            std::lock_guard lock(mutex_);
+            RAPIDSMPF_EXPECTS_FATAL(
+                phase == Phase::ResultAvailable || phase == Phase::Done
+                    || error_ != nullptr,
+                "Destroying AllReduce before waiting for extraction"
+            );
+        }
         active_.store(false, std::memory_order_release);
         comm_->progress_thread()->remove_function(function_id_);
     }
 }
 
-bool AllReduce::finished() const noexcept {
-    return phase_.load(std::memory_order_acquire) == Phase::ResultAvailable;
+bool AllReduce::finished() const {
+    return is_ready();
 }
 
 std::pair<std::unique_ptr<Buffer>, std::unique_ptr<Buffer>> AllReduce::wait_and_extract(
@@ -101,14 +129,14 @@ std::pair<std::unique_ptr<Buffer>, std::unique_ptr<Buffer>> AllReduce::wait_and_
 ) {
     std::unique_lock lock(mutex_);
 
+    auto const ready = [this] {
+        return phase_.load(std::memory_order_acquire) == Phase::ResultAvailable
+               || error_ != nullptr;
+    };
     if (timeout.count() < 0) {
-        cv_.wait(lock, [this] {
-            return phase_.load(std::memory_order_acquire) == Phase::ResultAvailable;
-        });
+        cv_.wait(lock, ready);
     } else {
-        bool completed = cv_.wait_for(lock, timeout, [this] {
-            return phase_.load(std::memory_order_acquire) == Phase::ResultAvailable;
-        });
+        bool completed = cv_.wait_for(lock, timeout, ready);
         if (!completed) {
             RAPIDSMPF_FAIL(
                 "AllReduce::wait_and_extract timed out waiting for reduction to "
@@ -118,6 +146,9 @@ std::pair<std::unique_ptr<Buffer>, std::unique_ptr<Buffer>> AllReduce::wait_and_
         }
     }
 
+    if (error_) {
+        std::rethrow_exception(error_);
+    }
     RAPIDSMPF_EXPECTS(
         in_buffer_ != nullptr && out_buffer_ != nullptr,
         "AllReduce::wait_and_extract can only be called once",
@@ -126,13 +157,22 @@ std::pair<std::unique_ptr<Buffer>, std::unique_ptr<Buffer>> AllReduce::wait_and_
     return {std::move(in_buffer_), std::move(out_buffer_)};
 }
 
-bool AllReduce::is_ready() const noexcept {
+bool AllReduce::is_ready() const {
+    {
+        std::lock_guard lock(mutex_);
+        if (error_) {
+            std::rethrow_exception(error_);
+        }
+    }
     return phase_.load(std::memory_order_acquire) == Phase::ResultAvailable;
 }
 
 ProgressThread::ProgressState AllReduce::event_loop() {
+    // Fail even without pending communication once the communicator is aborted.
+    comm_->throw_if_aborted();
     Rank const rank = comm_->rank();
     bool const is_even = rank % 2 == 0;
+    auto const& statistics = comm_->progress_thread()->statistics();
     // We only need a single stage ID because of no-message-overtaking guarantees in the
     // communicator. We could use multiple stage IDs for each round of the exchange, but
     // that would break once we have more than 256 participating ranks: there are only
@@ -172,6 +212,7 @@ ProgressThread::ProgressState AllReduce::event_loop() {
                 if (!out_buffer_->is_latest_write_done()) {
                     break;
                 }
+                statistics->add_bytes_stat("allreduce-payload-send", out_buffer_->size);
                 send_future_ = comm_->send(std::move(out_buffer_), rank + 1, tag);
             } else {
                 // The constructor copies in_buffer_ to out_buffer_ on in_buffer's
@@ -185,6 +226,7 @@ ProgressThread::ProgressState AllReduce::event_loop() {
                 {
                     break;
                 }
+                statistics->add_bytes_stat("allreduce-payload-recv", in_buffer_->size);
                 recv_future_ = comm_->recv(rank - 1, tag, std::move(in_buffer_));
             }
             phase_.store(Phase::CompletePreRemainder, std::memory_order_release);
@@ -236,7 +278,9 @@ ProgressThread::ProgressState AllReduce::event_loop() {
             {
                 break;
             }
+            statistics->add_bytes_stat("allreduce-payload-recv", in_buffer_->size);
             recv_future_ = comm_->recv(stage_partner_, tag, std::move(in_buffer_));
+            statistics->add_bytes_stat("allreduce-payload-send", out_buffer_->size);
             send_future_ = comm_->send(std::move(out_buffer_), stage_partner_, tag);
             phase_.store(Phase::CompleteButterfly, std::memory_order_release);
             break;
@@ -268,11 +312,13 @@ ProgressThread::ProgressState AllReduce::event_loop() {
                 if (!out_buffer_->is_latest_write_done()) {
                     break;
                 }
+                statistics->add_bytes_stat("allreduce-payload-recv", out_buffer_->size);
                 recv_future_ = comm_->recv(rank + 1, tag, std::move(out_buffer_));
             } else {
                 if (!out_buffer_->is_latest_write_done()) {
                     break;
                 }
+                statistics->add_bytes_stat("allreduce-payload-send", out_buffer_->size);
                 send_future_ = comm_->send(std::move(out_buffer_), rank - 1, tag);
             }
             phase_.store(Phase::CompletePostRemainder, std::memory_order_release);

@@ -1,5 +1,5 @@
 /**
- * SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -8,7 +8,7 @@
 
 #include <cuda_runtime.h>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 
 #include <rapidsmpf/error.hpp>
 
@@ -57,7 +57,7 @@ class CudaEvent {
      * @throws rapidsmpf::cuda_error if event creation or recording fails.
      */
     static std::shared_ptr<CudaEvent> make_shared_record(
-        rmm::cuda_stream_view stream, unsigned flags = cudaEventDisableTiming
+        cuda::stream_ref stream, unsigned flags = cudaEventDisableTiming
     );
 
     /**
@@ -80,8 +80,14 @@ class CudaEvent {
     /**
      * @brief Move assignment operator.
      *
+     * The destination must be empty, for example because it has previously been
+     * moved from. Move-assigning into a `CudaEvent` that already owns an event is
+     * not allowed.
+     *
      * @param other Source CudaEvent to move from.
      * @return Reference to this object.
+     *
+     * @throws std::invalid_argument if this object already owns an event.
      */
     CudaEvent& operator=(CudaEvent&& other);
 
@@ -94,7 +100,7 @@ class CudaEvent {
      *
      * @throws rapidsmpf::cuda_error if cudaEventRecord fails.
      */
-    void record(rmm::cuda_stream_view stream);
+    void record(cuda::stream_ref stream);
 
     /**
      * @brief Check if the CUDA event has been completed.
@@ -122,7 +128,7 @@ class CudaEvent {
      *
      * @throws rapidsmpf::cuda_error if cudaStreamWaitEvent fails.
      */
-    void stream_wait(rmm::cuda_stream_view stream) const;
+    void stream_wait(cuda::stream_ref stream) const;
 
     /**
      * @brief Access the underlying CUDA event handle.

@@ -36,7 +36,10 @@ void Environment::SetUp() {
 
     options_ = rapidsmpf::config::Options(rapidsmpf::config::get_environment_variables());
     comm_ = rapidsmpf::ucxx::init_using_mpi(
-        MPI_COMM_WORLD, options_, std::make_shared<rapidsmpf::ProgressThread>()
+        MPI_COMM_WORLD,
+        options_,
+        std::make_shared<rapidsmpf::ProgressThread>(),
+        rapidsmpf::Logger::from_options(options_)
     );
 }
 
@@ -61,6 +64,15 @@ std::shared_ptr<rapidsmpf::Communicator> Environment::split_comm() {
     // Create and cache the new split communicator
     split_comm_ = std::dynamic_pointer_cast<rapidsmpf::ucxx::UCXX>(comm_)->split();
     return split_comm_;
+}
+
+std::shared_ptr<rapidsmpf::Communicator> Environment::new_comm() {
+    return rapidsmpf::ucxx::init_using_mpi(
+        MPI_COMM_WORLD,
+        options_,
+        std::make_shared<rapidsmpf::ProgressThread>(),
+        rapidsmpf::Logger::from_options(options_)
+    );
 }
 
 int main(int argc, char** argv) {

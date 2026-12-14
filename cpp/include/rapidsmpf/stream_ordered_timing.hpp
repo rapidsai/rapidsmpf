@@ -8,6 +8,8 @@
 #include <optional>
 #include <string>
 
+#include <cuda/stream>
+
 #include <rapidsmpf/statistics.hpp>
 
 namespace rapidsmpf {
@@ -21,7 +23,8 @@ namespace rapidsmpf {
  * reaches the stop marker — guaranteeing that the measurement covers exactly the
  * work enqueued between the two calls, in stream order.
  *
- * If `statistics` is `Statistics::disabled()`, the entire class is a no-op.
+ * If `statistics` is disabled (e.g. constructed with
+ * `Statistics::Mode::Disabled`), the entire class is a no-op.
  *
  * @code
  * StreamOrderedTiming timing{stream, stats};
@@ -34,15 +37,14 @@ class StreamOrderedTiming {
     /**
      * @brief Constructs a StreamOrderedTiming and marks the start position in the stream.
      *
-     * If `statistics` is `Statistics::disabled()`, this is a no-op and subsequent
-     * calls to `stop_and_record` will also be no-ops.
+     * If `statistics` is disabled (e.g. constructed with
+     * `Statistics::Mode::Disabled`), this is a no-op and subsequent calls to
+     * `stop_and_record` will also be no-ops.
      *
      * @param stream The CUDA stream to time.
      * @param statistics The Statistics object that will receive the duration entry.
      */
-    StreamOrderedTiming(
-        rmm::cuda_stream_view stream, std::shared_ptr<Statistics> statistics
-    );
+    StreamOrderedTiming(cuda::stream_ref stream, std::shared_ptr<Statistics> statistics);
 
     /**
      * @brief Marks the stop position in the stream and schedules recording of the
@@ -89,7 +91,7 @@ class StreamOrderedTiming {
 
   private:
     std::uintptr_t uid_{0};
-    rmm::cuda_stream_view stream_;
+    cuda::stream_ref stream_{cudaStreamLegacy};
     std::shared_ptr<Statistics> statistics_;
 };
 

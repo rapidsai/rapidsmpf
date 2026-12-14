@@ -7,10 +7,13 @@
 #include <numeric>
 
 #include <driver_types.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <cudf/utilities/default_stream.hpp>
-#include <cudf/utilities/memory_resource.hpp>
+#include <cuda/stream>
+
+#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
@@ -24,12 +27,12 @@ using namespace rapidsmpf::shuffler::detail;
 class ChunkTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        br = std::make_unique<BufferResource>(cudf::get_current_device_resource_ref());
-        stream = cudf::get_default_stream();
+        br = BufferResource::create(rmm::mr::get_current_device_resource_ref());
+        stream = cuda::stream_ref{cudaStreamLegacy};
     }
 
-    std::unique_ptr<BufferResource> br;
-    rmm::cuda_stream_view stream;
+    std::shared_ptr<BufferResource> br;
+    cuda::stream_ref stream{cudaStreamLegacy};
 };
 
 TEST_F(ChunkTest, FromFinishedPartition) {
@@ -66,8 +69,9 @@ TEST_P(ChunkFromPackedDataTest, RoundTrip) {
         std::vector<std::uint8_t>{1, 2, 3, 4}
     );
 
-    auto data =
-        std::make_unique<rmm::device_buffer>(data_size, cudf::get_default_stream());
+    auto data = std::make_unique<rmm::device_buffer>(
+        data_size, cuda::stream_ref{cudaStreamLegacy}
+    );
     if (data_size > 0) {
         std::vector<std::uint8_t> host_data(data_size);
         std::iota(host_data.begin(), host_data.end(), std::uint8_t{5});
@@ -99,3 +103,15 @@ TEST_P(ChunkFromPackedDataTest, RoundTrip) {
 INSTANTIATE_TEST_SUITE_P(
     ChunkFromPackedData, ChunkFromPackedDataTest, ::testing::Values(0, 4)
 );
+
+TEST_F(ChunkTest, StrReportsDataMemoryType) {
+    auto control = Chunk::from_finished_partition(0, 0, 1);
+    EXPECT_THAT(control.str(), ::testing::HasSubstr("data_memory_type=n/a"));
+
+    auto metadata = std::make_unique<std::vector<std::uint8_t>>(1, 0);
+    auto data = std::make_unique<rmm::device_buffer>(4, stream);
+    auto chunk = Chunk::from_packed_data(
+        0, 0, PackedData{std::move(metadata), br->move(std::move(data), stream)}
+    );
+    EXPECT_THAT(chunk.str(), ::testing::HasSubstr("data_memory_type=DEVICE"));
+}

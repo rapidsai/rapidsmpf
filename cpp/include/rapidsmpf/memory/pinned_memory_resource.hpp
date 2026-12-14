@@ -5,23 +5,23 @@
 #pragma once
 
 #include <cstddef>
-#include <functional>
 #include <memory>
+#include <optional>
 
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 
 #include <cuda/memory_resource>
+#include <cuda/stream>
 
 #include <rmm/aligned.hpp>
 #include <rmm/cuda_device.hpp>
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 
 #include <rapidsmpf/config.hpp>
+#include <rapidsmpf/detail/rmm_resource_adaptor_impl.hpp>
 #include <rapidsmpf/error.hpp>
-#include <rapidsmpf/memory/host_memory_resource.hpp>
-#include <rapidsmpf/rmm_resource_adaptor.hpp>
+#include <rapidsmpf/memory/back_ref_mixin.hpp>
 #include <rapidsmpf/system_info.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -33,6 +33,8 @@
 // NOLINTEND(modernize-macro-to-enum)
 
 namespace rapidsmpf {
+
+class BufferResource;
 
 /**
  * @brief Checks if the PinnedMemoryResource is supported for the current CUDA version.
@@ -75,66 +77,67 @@ struct PinnedPoolProperties {
     /// `BM_PinnedFirstAlloc_InitialPoolSize` benchmark.)
     std::size_t initial_pool_size = 0;
 
-    /// @brief Maximum size of the pool. `std::nullopt` means no limit.
+    /// @brief Maximum size of the pool in bytes. Must be greater than zero when set;
+    /// `std::nullopt` means no explicit cap (CUDA's system-dependent default).
     std::optional<std::size_t> max_pool_size = std::nullopt;
+
+    /// @brief NUMA node from which pinned memory should be allocated. Defaults to
+    /// the NUMA node of the calling thread.
+    int numa_id = get_current_numa_node();
 };
 
 /**
+ * @brief Sentinel used to disable pinned host memory.
+ *
+ * Pass this in place of a `PinnedPoolProperties` (e.g. to `BufferResource::create()`)
+ * to disable pinned host memory allocations.
+ */
+inline constexpr std::optional<PinnedPoolProperties> PinnedMemoryDisabled{};
+
+/**
+ * @brief Parse pinned memory pool properties from configuration options.
+ *
+ * Recognized options:
+ * - "pinned_memory": enable pinned memory.
+ * - "pinned_initial_pool_size" (bytes or percentage): initial pool size.
+ *   - Byte values (e.g. "1 MiB") are applied literally.
+ *   - Percentages (e.g. "10%") are relative to `get_host_memory_per_gpu()`.
+ * - "pinned_max_pool_size" (bytes, percentage, or disabled): maximum pool size.
+ *   - Byte and percentages uses the same parsing rules as "pinned_initial_pool_size".
+ *   - A disabled value (e.g. "off") leaves `max_pool_size` unset (no explicit cap).
+ *   - The value must be greater than zero (e.g. "0" or "0%" are rejected).
+ *   - The value cannot exceed the host memory of the current NUMA node.
+ *
+ * @param options Configuration options.
+ * @return The parsed `PinnedPoolProperties` when "pinned_memory" is enabled,
+ * otherwise `std::nullopt` (pinned host memory disabled).
+ * @throws std::invalid_argument if "pinned_max_pool_size" resolves to zero or exceeds
+ * the host memory of the current NUMA node.
+ */
+std::optional<PinnedPoolProperties> pinned_pool_properties_from_options(
+    config::Options options
+);
+
+/**
  * @brief Memory resource that provides pinned (page-locked) host memory using a pool.
+ *
+ * Inherits from
+ * `cuda::mr::shared_resource<RmmResourceAdaptorImpl<cuda::pinned_memory_pool>>`, which
+ * holds the pool directly inside the shared control block — no extra heap allocation for
+ * the pool itself. Copies share the same underlying pool and memory statistics.
  *
  * This resource allocates and deallocates pinned host memory asynchronously through
  * CUDA streams. It offers higher bandwidth and lower latency for device transfers
  * compared to regular pageable host memory.
  */
-class PinnedMemoryResource final : public HostMemoryResource {
+class PinnedMemoryResource final
+    : public cuda::mr::shared_resource<
+          detail::RmmResourceAdaptorImpl<cuda::pinned_memory_pool>>,
+      public BackRefMixin<BufferResource> {
+    using shared_base = cuda::mr::shared_resource<
+        detail::RmmResourceAdaptorImpl<cuda::pinned_memory_pool>>;
+
   public:
-    /// @brief Sentinel value used to disable pinned host memory.
-    static constexpr auto Disabled = nullptr;
-
-    /**
-     * @brief Construct a pinned (page-locked) host memory resource.
-     *
-     * The pool has no maximum size. To restrict its growth, use
-     * `BufferResource::LimitAvailableMemory` or a similar mechanism.
-     *
-     * @param numa_id NUMA node from which memory should be allocated. By default,
-     * the resource uses the NUMA node of the calling thread.
-     * @param pool_properties Properties for configuring the pinned memory pool.
-     *
-     * @throws rapidsmpf::cuda_error If pinned host memory pools are not supported by
-     * the current CUDA version or if CUDA initialization fails.
-     */
-    PinnedMemoryResource(
-        int numa_id = get_current_numa_node(), PinnedPoolProperties pool_properties = {}
-    );
-
-    /**
-     * @brief Create a pinned memory resource if the system supports pinned memory.
-     *
-     * @param numa_id The NUMA node to associate with the resource. Defaults to the
-     * current NUMA node.
-     * @param pool_properties Properties for configuring the pinned memory pool.
-     *
-     * @return A shared pointer to a new `PinnedMemoryResource` when supported,
-     * otherwise `PinnedMemoryResource::Disabled`.
-     *
-     * @see PinnedMemoryResource::PinnedMemoryResource
-     */
-    static std::shared_ptr<PinnedMemoryResource> make_if_available(
-        int numa_id = get_current_numa_node(), PinnedPoolProperties pool_properties = {}
-    );
-
-    /**
-     * @brief Construct from configuration options.
-     *
-     * @param options Configuration options.
-     *
-     * @return A shared pointer to the constructed PinnedMemoryResource instance.
-     */
-    static std::shared_ptr<PinnedMemoryResource> from_options(config::Options options);
-
-    ~PinnedMemoryResource() override;
-
     /**
      * @brief Allocates pinned host memory associated with a CUDA stream.
      *
@@ -146,11 +149,14 @@ class PinnedMemoryResource final : public HostMemoryResource {
      * @throw std::bad_alloc If the allocation fails.
      * @throw std::invalid_argument If @p alignment is not a valid alignment.
      */
-    void* allocate(
-        rmm::cuda_stream_view stream,
+
+    [[nodiscard]] void* allocate(
+        cuda::stream_ref stream,
         std::size_t size,
         std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT
-    ) override;
+    ) {
+        return get().allocate(stream, size, alignment);
+    }
 
     /**
      * @brief Deallocates pinned host memory associated with a CUDA stream.
@@ -161,22 +167,23 @@ class PinnedMemoryResource final : public HostMemoryResource {
      * @param alignment Alignment originally used for the allocation.
      */
     void deallocate(
-        rmm::cuda_stream_view stream,
+        cuda::stream_ref stream,
         void* ptr,
         std::size_t size,
         std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT
-    ) noexcept override;
+    ) noexcept {
+        get().deallocate(stream, ptr, size, alignment);
+    }
 
     /**
-     * @brief Compares this resource to another resource.
+     * @brief Equality comparison.
      *
-     * Two resources are considered equal if memory allocated by one may be
-     * deallocated by the other.
-     *
-     * @param other The resource to compare with.
-     * @return true because all instances of this base class are considered equal.
+     * @param other The other resource to compare.
+     * @return True if the two resources share the same underlying shared state.
      */
-    [[nodiscard]] bool is_equal(HostMemoryResource const& other) const noexcept override;
+    [[nodiscard]] bool operator==(PinnedMemoryResource const& other) const noexcept {
+        return get() == other.get();
+    }
 
     /**
      * @brief Returns the total number of currently allocated bytes.
@@ -184,7 +191,7 @@ class PinnedMemoryResource final : public HostMemoryResource {
      * @return The total number of currently allocated bytes.
      */
     [[nodiscard]] std::int64_t current_allocated() const noexcept {
-        return pool_tracker_->current_allocated();
+        return get().current_allocated();
     }
 
     /**
@@ -193,7 +200,7 @@ class PinnedMemoryResource final : public HostMemoryResource {
      * @return The main memory record for the pinned pool.
      */
     [[nodiscard]] ScopedMemoryRecord get_main_memory_record() const {
-        return pool_tracker_->get_main_record();
+        return get().get_main_record();
     }
 
     /**
@@ -206,34 +213,28 @@ class PinnedMemoryResource final : public HostMemoryResource {
     }
 
     /**
-     * @brief Returns a memory-availability callback for the pinned pool, if the pool has
-     * a configured maximum size.
-     *
-     * @return A callable `std::int64_t()`. If no maximum pool size is configured, returns
-     * `std::numeric_limits<std::int64_t>::%max` (unbounded).
-     */
-    [[nodiscard]] std::function<std::int64_t()> get_memory_available_cb() const;
-
-    /**
      * @brief Enables the `cuda::mr::host_accessible` property.
-     *
-     * This property declares that a `HostMemoryResource` provides host accessible memory.
      */
     friend void get_property(
-        PinnedMemoryResource const&, cuda::mr::device_accessible
+        PinnedMemoryResource const&, cuda::mr::host_accessible
     ) noexcept {}
 
   private:
-    PinnedPoolProperties pool_properties_;  ///< properties used to configure the pool
+    /**
+     * @brief Construct a pinned (page-locked) host memory resource.
+     *
+     * Private: use `BufferResource` to construct instances.
+     *
+     * @param pool_properties Properties for configuring the pinned memory pool,
+     * including the NUMA node from which memory should be allocated.
+     *
+     * @throws std::invalid_argument If pinned host memory pools are not supported.
+     */
+    explicit PinnedMemoryResource(PinnedPoolProperties pool_properties);
 
-    // cuda::pinned_memory_pool and RmmResourceAdaptor are non-copyable, so both are
-    // wrapped in shared_resource to give PinnedMemoryResource value semantics: copies
-    // share the same underlying pool and the same adaptor state (memory statistics,
-    // fallback allocations). Copies are equal iff they share the same pool (is_equal
-    // compares pool_).
-    cuda::mr::shared_resource<cuda::pinned_memory_pool> pool_;
-    cuda::mr::shared_resource<RmmResourceAdaptor>
-        pool_tracker_;  ///< track the memory usage of the pool
+    friend class BufferResource;
+
+    PinnedPoolProperties pool_properties_;  ///< properties used to configure the pool
 };
 
 static_assert(cuda::mr::resource<PinnedMemoryResource>);

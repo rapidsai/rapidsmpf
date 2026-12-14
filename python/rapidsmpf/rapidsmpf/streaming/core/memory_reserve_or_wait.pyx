@@ -1,6 +1,5 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 from cpython.object cimport PyObject
 from cpython.ref cimport Py_INCREF
 from cython.operator cimport dereference as deref
@@ -14,12 +13,19 @@ from rapidsmpf.config cimport Options, cpp_Options
 from rapidsmpf.memory.buffer cimport MemoryType
 from rapidsmpf.memory.memory_reservation cimport (MemoryReservation,
                                                   cpp_MemoryReservation)
+from rapidsmpf.memory.reservation_events cimport (ReservationContext,
+                                                  cpp_ReservationContext,
+                                                  unwrap_reservation_context)
 from rapidsmpf.owning_wrapper cimport cpp_OwningWrapper
 from rapidsmpf.streaming._detail.libcoro_spawn_task cimport cpp_set_py_future
 from rapidsmpf.streaming.chunks.utils cimport py_deleter
 from rapidsmpf.streaming.core.context cimport Context, cpp_Context
 
 import asyncio
+
+import rapidsmpf.utils.string
+from rapidsmpf.streaming.core.cancellation import await_cpp_future
+from rapidsmpf.utils.memory import check_reservation_size
 
 # Sentinel indicating that net_memory_delta estimation has not yet been implemented.
 #
@@ -28,7 +34,6 @@ import asyncio
 # since providing a concrete estimate enables better spilling and scheduling
 # decisions.
 missing_net_memory_delta = cpp_missing_net_memory_delta
-
 
 cdef extern from * nogil:
     """
@@ -90,10 +95,13 @@ cdef extern from * nogil:
         std::shared_ptr<rapidsmpf::streaming::MemoryReserveOrWait> mrow,
         std::size_t size,
         std::int64_t net_memory_delta,
+        rapidsmpf::ReservationContext reservation_context,
         std::shared_ptr<std::unique_ptr<rapidsmpf::MemoryReservation>> output
     ) {
         *output = std::make_unique<rapidsmpf::MemoryReservation>(
-            co_await mrow->reserve_or_wait(size, net_memory_delta)
+            co_await mrow->reserve_or_wait(
+                size, net_memory_delta, reservation_context
+            )
         );
     }
 
@@ -101,6 +109,7 @@ cdef extern from * nogil:
         std::shared_ptr<rapidsmpf::streaming::MemoryReserveOrWait> mrow,
         std::size_t size,
         std::int64_t net_memory_delta,
+        rapidsmpf::ReservationContext reservation_context,
         void (*cpp_set_py_future)(void*, const char *),
         rapidsmpf::OwningWrapper py_future
     ) {
@@ -114,6 +123,7 @@ cdef extern from * nogil:
                         std::move(mrow),
                         size,
                         net_memory_delta,
+                        reservation_context,
                         output
                     )
                 )
@@ -128,6 +138,7 @@ cdef extern from * nogil:
         shared_ptr[cpp_MemoryReserveOrWait] mrow,
         size_t size,
         int64_t net_memory_delta,
+        cpp_ReservationContext reservation_context,
         void (*cpp_set_py_future)(void*, const char *),
         cpp_OwningWrapper py_future
     ) except +ex_handler
@@ -139,12 +150,13 @@ cdef extern from * nogil:
         std::shared_ptr<rapidsmpf::streaming::MemoryReserveOrWait> mrow,
         std::size_t size,
         std::int64_t net_memory_delta,
+        rapidsmpf::ReservationContext reservation_context,
         std::shared_ptr<
             std::pair<std::unique_ptr<rapidsmpf::MemoryReservation>, std::size_t>
         > output
     ) {
         auto [res, overbooking] = co_await mrow->reserve_or_wait_or_overbook(
-            size, net_memory_delta
+            size, net_memory_delta, reservation_context
         );
         *output = {
             std::make_unique<rapidsmpf::MemoryReservation>(std::move(res)),
@@ -156,6 +168,7 @@ cdef extern from * nogil:
         std::shared_ptr<rapidsmpf::streaming::MemoryReserveOrWait> mrow,
         std::size_t size,
         std::int64_t net_memory_delta,
+        rapidsmpf::ReservationContext reservation_context,
         void (*cpp_set_py_future)(void*, const char *),
         rapidsmpf::OwningWrapper py_future
     ) {
@@ -171,6 +184,7 @@ cdef extern from * nogil:
                         std::move(mrow),
                         size,
                         net_memory_delta,
+                        reservation_context,
                         output
                     )
                 )
@@ -186,6 +200,7 @@ cdef extern from * nogil:
         shared_ptr[cpp_MemoryReserveOrWait] mrow,
         size_t size,
         int64_t net_memory_delta,
+        cpp_ReservationContext reservation_context,
         void (*cpp_set_py_future)(void*, const char *),
         cpp_OwningWrapper py_future
     ) except +ex_handler
@@ -197,10 +212,13 @@ cdef extern from * nogil:
         std::shared_ptr<rapidsmpf::streaming::MemoryReserveOrWait> mrow,
         std::size_t size,
         std::int64_t net_memory_delta,
+        rapidsmpf::ReservationContext reservation_context,
         std::shared_ptr<std::unique_ptr<rapidsmpf::MemoryReservation>> output
     ) {
         *output = std::make_unique<rapidsmpf::MemoryReservation>(
-            co_await mrow->reserve_or_wait_or_fail(size, net_memory_delta)
+            co_await mrow->reserve_or_wait_or_fail(
+                size, net_memory_delta, reservation_context
+            )
         );
     }
 
@@ -208,6 +226,7 @@ cdef extern from * nogil:
         std::shared_ptr<rapidsmpf::streaming::MemoryReserveOrWait> mrow,
         std::size_t size,
         std::int64_t net_memory_delta,
+        rapidsmpf::ReservationContext reservation_context,
         void (*cpp_set_py_future)(void*, const char *),
         rapidsmpf::OwningWrapper py_future
     ) {
@@ -221,6 +240,7 @@ cdef extern from * nogil:
                         std::move(mrow),
                         size,
                         net_memory_delta,
+                        reservation_context,
                         output
                     )
                 )
@@ -235,6 +255,7 @@ cdef extern from * nogil:
         shared_ptr[cpp_MemoryReserveOrWait] mrow,
         size_t size,
         int64_t net_memory_delta,
+        cpp_ReservationContext reservation_context,
         void (*cpp_set_py_future)(void*, const char *),
         cpp_OwningWrapper py_future
     ) except +ex_handler
@@ -255,6 +276,12 @@ cdef class MemoryReserveOrWait:
     memory for it. This attempt may result in an empty reservation if the request still
     cannot be satisfied.
 
+    If the ``"memory_reserve_spill_on_timeout"`` option is true, a timeout first asks
+    the periodic spill thread for room for the smallest pending request and keeps
+    waiting until the spill thread has handled that request. Progress is forced if the
+    smallest pending request still doesn't fit, or after the same cap as for any spill
+    in flight.
+
     The timeout provides a global progress guarantee and does not apply to a specific
     reservation request. Instead, it bounds how long the system may go without
     satisfying any pending request.
@@ -263,7 +290,8 @@ cdef class MemoryReserveOrWait:
     ----------
     options
         Configuration options. The option ``"memory_reserve_timeout"`` controls the
-        global progress timeout.
+        global progress timeout, and ``"memory_reserve_spill_on_timeout"`` whether a
+        timeout first asks for a spill.
     mem_type
         The memory type for which reservations are requested.
     ctx
@@ -335,9 +363,15 @@ cdef class MemoryReserveOrWait:
                 cpp_set_py_future,
                 move(cpp_OwningWrapper(<void*><PyObject*>ret, py_deleter)),
             )
-        await ret
+        await await_cpp_future(ret)
 
-    async def reserve_or_wait(self, size_t size, *, int64_t net_memory_delta):
+    async def reserve_or_wait(
+        self,
+        size_t size,
+        *,
+        int64_t net_memory_delta,
+        ReservationContext reservation_context=None,
+    ):
         """
         Attempt to reserve memory, or wait until progress can be made.
 
@@ -345,12 +379,19 @@ cdef class MemoryReserveOrWait:
         memory becomes available or no reservation request, including other pending
         requests, makes progress within the configured timeout.
 
-        The timeout does not apply specifically to this request. Instead, it serves as
-        a global progress guarantee. If no pending reservation request can be satisfied
-        within the timeout, ``MemoryReserveOrWait`` forces progress by selecting the
-        smallest pending request and attempting to reserve memory for it. The forced
-        reservation attempt may result in an empty :class:`MemoryReservation` if the
-        selected request still cannot be satisfied.
+        While no pending request fits, spilling is attempted to free the memory the
+        highest-priority one needs, and again just before progress is forced. A request
+        for any addressable memory type (everything except :attr:`~.MemoryType.DISK`)
+        keeps waiting while a spill of that same memory type is in flight and still
+        freeing memory. Spills of other memory types do not extend the wait.
+
+        The timeout does not apply specifically to this request. Instead, it bounds
+        when a final recovery attempt begins, not when it completes. If no pending
+        reservation request can be satisfied within the timeout,
+        ``MemoryReserveOrWait`` forces progress by selecting the smallest pending
+        request and attempting to reserve memory without spilling queued data. The
+        forced reservation attempt may result in an empty :class:`~.MemoryReservation`
+        if the selected request still cannot be satisfied.
 
         When multiple reservation requests are eligible, ``MemoryReserveOrWait`` uses
         ``net_memory_delta`` as a heuristic to prefer requests that are expected to
@@ -358,9 +399,9 @@ cdef class MemoryReserveOrWait:
         memory usage after the reservation has been granted and the dependent operation
         completes (that is, after both reserving ``size`` bytes and completing the work
         that consumes the reservation):
-            - > 0: expected net increase in memory usage
-            - = 0: memory-neutral
-            - < 0: expected net decrease in memory usage
+        - > 0: expected net increase in memory usage
+        - = 0: memory-neutral
+        - < 0: expected net decrease in memory usage
 
         Smaller values have higher priority.
 
@@ -382,6 +423,8 @@ cdef class MemoryReserveOrWait:
         net_memory_delta
             Estimated net change in memory usage after the reservation has been granted
             and the dependent operation completes. Smaller values have higher priority.
+        reservation_context
+            Optional telemetry attribution token for the reservation.
 
         Returns
         -------
@@ -393,7 +436,11 @@ cdef class MemoryReserveOrWait:
         RuntimeError
             If shutdown occurs before the request can be processed.
         """
+        check_reservation_size(size)
         cdef shared_ptr[unique_ptr[cpp_MemoryReservation]] c_ret
+        cdef cpp_ReservationContext c_reservation_context = (
+            unwrap_reservation_context(reservation_context)
+        )
         future = asyncio.get_running_loop().create_future()
         Py_INCREF(future)
         with nogil:
@@ -401,16 +448,22 @@ cdef class MemoryReserveOrWait:
                 self._handle,
                 size,
                 net_memory_delta,
+                c_reservation_context,
                 cpp_set_py_future,
                 move(cpp_OwningWrapper(<void*><PyObject*>future, py_deleter))
             )
-        await future
+        await await_cpp_future(future, on_cancel=self.shutdown)
+
         if not c_ret:
             assert False, "something went wrong, task returned a null pointer!"
         return MemoryReservation.from_handle(move(deref(c_ret)), self._br)
 
     async def reserve_or_wait_or_overbook(
-        self, size_t size, *, int64_t net_memory_delta
+        self,
+        size_t size,
+        *,
+        int64_t net_memory_delta,
+        ReservationContext reservation_context=None,
     ):
         """
         Variant of `reserve_or_wait()` that allows overbooking on timeout.
@@ -430,6 +483,8 @@ cdef class MemoryReserveOrWait:
         net_memory_delta
             Heuristic used to prioritize eligible requests. See `reserve_or_wait()`
             for details and semantics.
+        reservation_context
+            Optional telemetry attribution token for the reservation.
 
         Returns
         -------
@@ -443,7 +498,11 @@ cdef class MemoryReserveOrWait:
         RuntimeError
             If shutdown occurs before the request can be processed.
         """
+        check_reservation_size(size)
         cdef shared_ptr[pair[unique_ptr[cpp_MemoryReservation], size_t]] c_ret
+        cdef cpp_ReservationContext c_reservation_context = (
+            unwrap_reservation_context(reservation_context)
+        )
         future = asyncio.get_running_loop().create_future()
         Py_INCREF(future)
         with nogil:
@@ -451,10 +510,12 @@ cdef class MemoryReserveOrWait:
                 self._handle,
                 size,
                 net_memory_delta,
+                c_reservation_context,
                 cpp_set_py_future,
                 move(cpp_OwningWrapper(<void*><PyObject*>future, py_deleter)),
             )
-        await future
+        await await_cpp_future(future, on_cancel=self.shutdown)
+
         if not c_ret:
             assert False, "something went wrong, task returned a null pointer!"
         return (
@@ -462,7 +523,13 @@ cdef class MemoryReserveOrWait:
             deref(c_ret).second
         )
 
-    async def reserve_or_wait_or_fail(self, size_t size, *, int64_t net_memory_delta):
+    async def reserve_or_wait_or_fail(
+        self,
+        size_t size,
+        *,
+        int64_t net_memory_delta,
+        ReservationContext reservation_context=None,
+    ):
         """
         Variant of `reserve_or_wait()` that fails if no progress is possible.
 
@@ -481,6 +548,8 @@ cdef class MemoryReserveOrWait:
         net_memory_delta
             Heuristic used to prioritize eligible requests. See `reserve_or_wait()`
             for details and semantics.
+        reservation_context
+            Optional telemetry attribution token for the reservation.
 
         Returns
         -------
@@ -496,7 +565,11 @@ cdef class MemoryReserveOrWait:
         --------
         reserve_or_wait
         """
+        check_reservation_size(size)
         cdef shared_ptr[unique_ptr[cpp_MemoryReservation]] c_ret
+        cdef cpp_ReservationContext c_reservation_context = (
+            unwrap_reservation_context(reservation_context)
+        )
         future = asyncio.get_running_loop().create_future()
         Py_INCREF(future)
         with nogil:
@@ -504,10 +577,12 @@ cdef class MemoryReserveOrWait:
                 self._handle,
                 size,
                 net_memory_delta,
+                c_reservation_context,
                 cpp_set_py_future,
                 move(cpp_OwningWrapper(<void*><PyObject*>future, py_deleter))
             )
-        await future
+        await await_cpp_future(future, on_cancel=self.shutdown)
+
         if not c_ret:
             assert False, "something went wrong, task returned a null pointer!"
         return MemoryReservation.from_handle(move(deref(c_ret)), self._br)
@@ -535,7 +610,8 @@ async def reserve_memory(
     *,
     net_memory_delta,
     mem_type = MemoryType.DEVICE,
-    allow_overbooking = None
+    allow_overbooking = None,
+    ReservationContext reservation_context = None,
 ):
     """
     Reserve memory using the context memory reservation mechanism.
@@ -570,6 +646,8 @@ async def reserve_memory(
           - If ``None`` (the default), the behavior is determined by the
             configuration option ``"allow_overbooking_by_default"``, which is
             read via ``ctx.options()``.
+    reservation_context
+        Optional telemetry attribution token for the reservation.
 
     Returns
     -------
@@ -601,18 +679,26 @@ async def reserve_memory(
     ...     allow_overbooking=False,
     ... )
     """
+    check_reservation_size(size)
+
     if allow_overbooking is None:
-        allow_overbooking = ctx.options().get_or_default(
-            "allow_overbooking_by_default", default_value=True
+        allow_overbooking = ctx.options().get(
+            "allow_overbooking_by_default",
+            return_type=bool,
+            factory=rapidsmpf.utils.string.parse_boolean,
         )
 
     memory = ctx.memory(mem_type)
     if allow_overbooking:
         ret, _ = await memory.reserve_or_wait_or_overbook(
-            size=size, net_memory_delta=net_memory_delta
+            size=size,
+            net_memory_delta=net_memory_delta,
+            reservation_context=reservation_context
         )
     else:
         ret = await memory.reserve_or_wait_or_fail(
-            size=size, net_memory_delta=net_memory_delta
+            size=size,
+            net_memory_delta=net_memory_delta,
+            reservation_context=reservation_context
         )
     return ret

@@ -1,20 +1,19 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from libc.stdint cimport int32_t, int64_t, uint64_t
 from libcpp cimport bool
+from libcpp.functional cimport function
 from libcpp.memory cimport shared_ptr, unique_ptr
 from libcpp.vector cimport vector
-from rmm.librmm.cuda_stream_view cimport cuda_stream_view
-from rmm.pylibrmm.stream cimport Stream
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
 from rapidsmpf.communicator.communicator cimport Communicator, cpp_Communicator
 from rapidsmpf.memory.buffer_resource cimport (BufferResource,
                                                cpp_BufferResource)
 from rapidsmpf.memory.packed_data cimport cpp_PackedData
+from rapidsmpf.memory.reservation_events cimport cpp_ReservationContext
 from rapidsmpf.progress_thread cimport cpp_ProgressThread
-from rapidsmpf.statistics cimport cpp_Statistics
 
 
 cdef extern from "<rapidsmpf/coll/allgather.hpp>" namespace \
@@ -31,7 +30,8 @@ cdef extern from "<rapidsmpf/coll/allgather.hpp>" nogil:
             shared_ptr[cpp_Communicator] comm,
             int32_t op_id,
             cpp_BufferResource *br,
-            shared_ptr[cpp_Statistics] statistics
+            function[void()] finished_callback,
+            cpp_ReservationContext reservation_context,
         ) except +ex_handler
         void insert(uint64_t sequence_number, cpp_PackedData packed_data) \
             except +ex_handler
@@ -47,3 +47,4 @@ cdef class AllGather:
     cdef unique_ptr[cpp_AllGather] _handle
     cdef BufferResource _br
     cdef Communicator _comm
+    cdef bint in_context

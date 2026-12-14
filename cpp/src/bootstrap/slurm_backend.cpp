@@ -3,8 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <rapidsmpf/config.hpp>
-
 #ifdef RAPIDSMPF_HAVE_SLURM
 
 #include <chrono>
@@ -15,6 +13,7 @@
 #include <utility>
 
 #include <rapidsmpf/bootstrap/slurm_backend.hpp>
+#include <rapidsmpf/bootstrap/utils.hpp>
 
 // NOTE: Do not use RAPIDSMPF_EXPECTS or RAPIDSMPF_FAIL in this file.
 // Using these macros introduces a CUDA dependency via rapidsmpf/error.hpp.
@@ -133,6 +132,7 @@ void SlurmBackend::put(std::string const& key, std::string_view value) {
             + std::to_string(ctx_.rank)
         );
     }
+    validate_key(key);
 
     // PMIx_Put stores the key-value pair in the LOCAL PMIx cache of the
     // calling rank. PMIX_GLOBAL is a scope indicator meaning "intended to
@@ -159,6 +159,7 @@ void SlurmBackend::commit() {
 }
 
 std::string SlurmBackend::get(std::string const& key, Duration timeout) {
+    validate_key(key);
     auto start = std::chrono::steady_clock::now();
     auto poll_interval = std::chrono::milliseconds{100};
 

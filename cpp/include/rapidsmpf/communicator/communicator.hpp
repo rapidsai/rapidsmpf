@@ -4,23 +4,27 @@
  */
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <mutex>
-#include <sstream>
+#include <ostream>
 #include <stdexcept>
-#include <thread>
+#include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
-#include <rapidsmpf/config.hpp>
+#include <rapidsmpf/communicator/logger.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/progress_thread.hpp>
 
 /**
  * @namespace rapidsmpf
- * @brief RAPIDS Multi-Processor interfaces.
+ * @brief Multi-Processor interfaces.
  */
 namespace rapidsmpf {
 
@@ -79,6 +83,12 @@ using StageID = std::int32_t;
  * can use (the `Tag` constructor checks for overflow but not reuse). In particular, we
  * support at most `2^20` distinct `OpIDs`, corresponding to `2^20` distinct collectives
  * running simultaneously.
+ *
+ * @note With the MPI backend, the largest MPI tag, `MPI_TAG_UB`, is reserved for abort
+ * notifications (see `Communicator::abort()`). If it lies within the range of `Tag`,
+ * e.g., with the UCX PML of Open MPI, where it is `max_value()`, that `Tag`, the last
+ * stage of the largest `OpID`, cannot be used with MPI: sends and receives on it throw
+ * `std::invalid_argument`. Other backends reserve no `Tag`.
  */
 class Tag {
   public:
@@ -170,6 +180,40 @@ class Tag {
 };
 
 /**
+ * @brief Exception thrown by the communication operations of an aborted communicator.
+ *
+ * See `Communicator::abort()` and `Communicator::is_aborted()`.
+ */
+class communicator_aborted : public std::runtime_error {
+  public:
+    /**
+     * @brief Construct the exception.
+     *
+     * @param origin The rank that aborted the communicator.
+     * @param reason The reason given by `origin`.
+     */
+    communicator_aborted(Rank origin, std::string const& reason);
+
+    /**
+     * @brief The rank that aborted the communicator.
+     *
+     * @return The rank.
+     */
+    [[nodiscard]] Rank origin() const noexcept;
+
+    /**
+     * @brief The reason given by the rank that aborted the communicator.
+     *
+     * @return The reason.
+     */
+    [[nodiscard]] std::string const& reason() const noexcept;
+
+  private:
+    Rank origin_;
+    std::string reason_;
+};
+
+/**
  * @brief Abstract base class for a communication mechanism between nodes.
  *
  * Provides an interface for sending and receiving messages between nodes, supporting
@@ -184,8 +228,23 @@ class Tag {
  *
  * Sends and receives are matched on `(rank, tag)` pairs. The concrete implementation
  * _must_ provide that there is no message overtaking.
+ *
+ * Destroying a future while its communication is in flight, e.g., because the operation
+ * it belongs to failed, aborts the communicator: the communication is kept alive (see
+ * `FutureGraveyard`), but it may still match later messages with the same tag, so later
+ * communication throws `communicator_aborted`. Create a new communicator to communicate
+ * again.
+ *
+ * Implementing a backend: to get this, backend futures hand their in-flight
+ * communication over to `graveyard()` when destroyed, the backend calls
+ * `throw_if_aborted()` before posting new communication, and releases the graveyard
+ * from its destructor, see `FutureGraveyard::release()`.
  */
 class Communicator {
+  private:
+    /// @brief The abort state of a communicator, opaque, see `is_aborted()`.
+    class AbortState;
+
   public:
     /**
      * @brief Abstract base class for asynchronous operation within the communicator.
@@ -196,6 +255,7 @@ class Communicator {
     class Future {
       public:
         Future() = default;
+        /// @brief Destructor.
         virtual ~Future() noexcept = default;
         Future(Future&&) = default;  ///< Movable.
         /**
@@ -209,201 +269,128 @@ class Communicator {
     };
 
     /**
-     * @brief A logger base class for handling different levels of log messages.
+     * @brief Keeps the in-flight communication of destroyed futures alive.
      *
-     * The logger class provides various logging methods with different verbosity levels.
-     * It ensures thread-safety using a mutex and allows filtering of log messages
-     * based on the configured verbosity level.
+     * Destroying a future does not cancel nor wait for its communication, so the
+     * communication library may still access its buffers. A backend future destroyed
+     * before its completion was observed, e.g., because the operation it belongs to
+     * failed, hands its request and buffers over to the graveyard of its communicator
+     * instead (see `graveyard()`), which keeps them alive. This aborts the communicator
+     * (see `Communicator::is_aborted()`): the abandoned communication may still match
+     * later messages with the same tag, so the communicator must not be used anymore.
      *
-     * TODO: support writing to a file.
+     * When the communicator is destroyed, its backend releases the graveyard (see
+     * `release()`): the cancellation of the buried communication is requested where
+     * possible, and what completes before a single deadline is freed. The graveyard is
+     * shared with the futures, so it may outlive the communicator: what is buried after
+     * `release()` is leaked.
+     *
+     * Burying never calls into the communication library, it only takes a lock: a future
+     * may be destroyed anywhere, e.g., in a callback of the communication library or
+     * after MPI is finalized.
      */
-    class Logger {
+    class FutureGraveyard {
       public:
         /**
-         * @brief Log verbosity levels.
-         *
-         * Defines different logging levels for filtering messages.
+         * @brief The in-flight communication of a destroyed future: its request and
+         * buffers.
          */
-        enum class LOG_LEVEL : std::uint32_t {
-            NONE = 0,  ///< No logging.
-            PRINT,  ///< General print messages.
-            WARN,  ///< Warning messages.
-            INFO,  ///< Informational messages.
-            DEBUG,  ///< Debug messages.
-            TRACE  ///< Trace messages.
+        class Grave {
+          public:
+            Grave() = default;
+            /// @brief Destructor, frees the buffers.
+            virtual ~Grave() noexcept = default;
+            Grave(Grave const&) = delete;  ///< Not copyable.
+            Grave& operator=(Grave const&) = delete;  ///< Not copy-assignable.
+
+            /**
+             * @brief Check whether the communication has completed.
+             *
+             * Must not wait for the communication to complete. It may make a progress
+             * call that returns once the pending events are processed, e.g.,
+             * `MPI_Test()`.
+             *
+             * @return True if the communication completed and its buffers may be freed.
+             */
+            [[nodiscard]] virtual bool completed() noexcept = 0;
+
+            /**
+             * @brief Request the cancellation of the communication, where possible.
+             *
+             * Called by `release()`. Must not block: whether the cancellation completed
+             * is observed through `completed()`. The default does nothing.
+             */
+            virtual void cancel() noexcept {}
         };
 
         /**
-         * @brief Log level names corresponding to the LOG_LEVEL enum.
+         * @brief Destructor, leaks the graves that were not released.
          */
-        static constexpr std::array<char const*, 6> LOG_LEVEL_NAMES{
-            "NONE", "PRINT", "WARN", "INFO", "DEBUG", "TRACE"
-        };
+        ~FutureGraveyard() noexcept;
+
+        FutureGraveyard(FutureGraveyard const&) = delete;  ///< Not copyable.
+        FutureGraveyard& operator=(FutureGraveyard const&) = delete;  ///< Not assignable.
 
         /**
-         * @brief Get the string name of a log level.
+         * @brief Keep the in-flight communication of a destroyed future alive.
          *
-         * @param level The log level.
-         * @return The corresponding log level name or "UNKNOWN" if out of range.
+         * Aborts the communicator. Only takes a lock, never calls into the communication
+         * library. Leaks `grave` if it cannot be kept, or once `release()` was called.
+         *
+         * @param grave The communication, or null if it was leaked already, which still
+         * aborts the communicator.
          */
-        static constexpr char const* level_name(LOG_LEVEL level) {
-            auto index = static_cast<std::size_t>(level);
-            return index < LOG_LEVEL_NAMES.size() ? LOG_LEVEL_NAMES[index] : "UNKNOWN";
-        }
+        void bury(std::unique_ptr<Grave> grave) noexcept;
 
         /**
-         * @brief Construct a new logger.
+         * @brief Check whether anything was buried and not released yet.
          *
-         * To control the verbosity level, set the configuration option "log" to
-         * one of following:
-         *  - NONE:  No logging.
-         *  - PRINT: General print messages.
-         *  - WARN:  Warning messages (default)
-         *  - INFO:  Informational messages.
-         *  - DEBUG: Debug messages.
-         *  - TRACE: Trace messages.
-         *
-         * @param rank The rank of the calling process.
-         * @param options Configuration options.
+         * @return True if no grave is held.
          */
-        Logger(Rank rank, config::Options options);
-        virtual ~Logger() noexcept = default;
+        [[nodiscard]] bool empty() const noexcept;
 
         /**
-         * @brief Get the verbosity level of the logger.
+         * @brief Release the graves, when the communicator is destroyed.
          *
-         * @return The verbosity level.
+         * If anything was buried, requests the cancellation of all the buried
+         * communication, then waits for it to complete against a single deadline of about
+         * one second, however much there is, and frees the buffers of what completed.
+         * What still did not complete, e.g., a send to a dead peer, is leaked rather than
+         * freed while it may still be accessed. Must be called while the communication
+         * library is usable. Graves buried afterwards are leaked.
+         *
+         * @param cancel Called once if anything was buried, before `Grave::cancel()` of
+         * every grave, e.g., to cancel all in-flight communication of the communication
+         * library at once. May be empty.
+         * @param progress Called repeatedly while waiting, e.g., to progress the
+         * communication library. May be empty.
          */
-        LOG_LEVEL verbosity_level() const {
-            return level_;
-        }
-
-        /**
-         * @brief Logs a message using the specified verbosity level.
-         *
-         * Formats and outputs a message if the verbosity level is high enough.
-         *
-         * @tparam Args Types of the message components, must support the `<<` operator.
-         * @param level The verbosity level of the message.
-         * @param args The components of the message to log.
-         */
-        template <typename... Args>
-        void log(LOG_LEVEL level, Args const&... args) {
-            if (static_cast<std::uint32_t>(level_) < static_cast<std::uint32_t>(level)) {
-                return;
-            }
-            std::ostringstream ss;
-            (ss << ... << args);
-            do_log(level, std::move(ss));
-        }
-
-        /**
-         * @brief Logs a print message.
-         *
-         * @tparam Args Types of the message components.
-         * @param args The components of the message to log.
-         */
-        template <typename... Args>
-        void print(Args const&... args) {
-            log(LOG_LEVEL::PRINT, std::forward<Args const&>(args)...);
-        }
-
-        /**
-         * @brief Logs a warning message.
-         *
-         * @tparam Args Types of the message components.
-         * @param args The components of the message to log.
-         */
-        template <typename... Args>
-        void warn(Args const&... args) {
-            log(LOG_LEVEL::WARN, std::forward<Args const&>(args)...);
-        }
-
-        /**
-         * @brief Logs an informational message.
-         *
-         * @tparam Args Types of the message components.
-         * @param args The components of the message to log.
-         */
-        template <typename... Args>
-        void info(Args const&... args) {
-            log(LOG_LEVEL::INFO, std::forward<Args const&>(args)...);
-        }
-
-        /**
-         * @brief Logs a debug message.
-         *
-         * @tparam Args Types of the message components.
-         * @param args The components of the message to log.
-         */
-        template <typename... Args>
-        void debug(Args const&... args) {
-            log(LOG_LEVEL::DEBUG, std::forward<Args const&>(args)...);
-        }
-
-        /**
-         * @brief Logs a trace message.
-         *
-         * @tparam Args Types of the message components.
-         * @param args The components of the message to log.
-         */
-        template <typename... Args>
-        void trace(Args const&... args) {
-            log(LOG_LEVEL::TRACE, std::forward<Args const&>(args)...);
-        }
-
-      protected:
-        /**
-         * @brief Returns a unique thread ID for the current thread.
-         *
-         * @return A unique ID for the current thread.
-         */
-        virtual std::uint32_t get_thread_id() {
-            auto const tid = std::this_thread::get_id();
-
-            // To avoid large IDs, we map the thread ID to an unique counter.
-            auto const [name, inserted] =
-                thread_id_names.insert({tid, thread_id_names_counter});
-            if (inserted) {
-                ++thread_id_names_counter;
-            }
-            return name->second;
-        }
-
-        /**
-         * @brief Handles the logging of a messages.
-         *
-         * This base implementation prepend the rank and thread id to the message
-         * and print it to `std::cout`.
-         *
-         * Override this method in a derived classes to customize logging behavior.
-         *
-         * @param level The verbosity level of the message.
-         * @param ss The formatted message as a string stream.
-         */
-        virtual void do_log(LOG_LEVEL level, std::ostringstream&& ss) {
-            std::ostringstream full_log_msg;
-            full_log_msg << "[" << level_name(level) << ":" << rank_ << ":"
-                         << get_thread_id() << ":" << Clock::now() << "] " << ss.str();
-            std::lock_guard<std::mutex> lock(mutex_);
-            std::cout << full_log_msg.str() << std::endl;
-        }
+        void release(
+            std::function<void()> const& cancel = nullptr,
+            std::function<void()> const& progress = nullptr
+        ) noexcept;
 
       private:
-        std::mutex mutex_;
-        Rank rank_;
-        LOG_LEVEL const level_;
+        friend class Communicator;
 
-        /// Counter used by `std::this_thread::get_id()` to abbreviate the large
-        /// number returned by `std::this_thread::get_id()`.
-        std::uint32_t thread_id_names_counter{0};
+        /**
+         * @brief Construct the graveyard of a communicator.
+         *
+         * @param abort_state The abort state of the communicator.
+         */
+        explicit FutureGraveyard(std::shared_ptr<AbortState> abort_state);
 
-        /// Thread record mapping thread IDs to their shorten names.
-        std::unordered_map<std::thread::id, std::uint32_t> thread_id_names;
+        std::shared_ptr<AbortState> const abort_state_;
+        mutable std::mutex mutex_;  ///< Protects `graves_` and `released_`.
+        std::vector<std::unique_ptr<Grave>> graves_;
+        bool released_{false};
     };
 
   protected:
-    Communicator() = default;
+    /**
+     * @brief Construct a communicator, with its abort state and graveyard.
+     */
+    Communicator();
 
   public:
     virtual ~Communicator() noexcept = default;
@@ -541,13 +528,12 @@ class Communicator {
     /**
      * @brief Tests for completion of multiple futures in a map.
      *
-     * @param future_map Map of futures identified by keys.
-     * @return Keys of completed futures.
+     * @param[inout] future_map Map of futures identified by keys. Completed futures are
+     * erased from the map.
+     * @return Map of the completed futures, identified by their keys.
      */
-    std::vector<std::size_t> virtual test_some(
-        std::unordered_map<std::size_t, std::unique_ptr<Communicator::Future>> const&
-            future_map
-    ) = 0;
+    [[nodiscard]] virtual std::unordered_map<std::size_t, std::unique_ptr<Future>>
+    test_some(std::unordered_map<std::size_t, std::unique_ptr<Future>>& future_map) = 0;
 
     /**
      * @brief Test for completion of a single future.
@@ -563,6 +549,9 @@ class Communicator {
      *
      * @param futures Futures to wait for completion of, consumed.
      * @return A vector of the contained data buffers.
+     *
+     * @throws communicator_aborted If the communicator is aborted, also while waiting.
+     * The futures are then left in @p futures.
      */
     [[nodiscard]] virtual std::vector<std::unique_ptr<Buffer>> wait_all(
         std::vector<std::unique_ptr<Communicator::Future>>&& futures
@@ -574,6 +563,9 @@ class Communicator {
      * @param future The future to wait for completion of.
      * @return A unique pointer to the GPU data buffer (or `nullptr` if the future had no
      * data).
+     *
+     * @throws communicator_aborted If the communicator is aborted, also while waiting.
+     * The future is then destroyed, see `FutureGraveyard`.
      */
     [[nodiscard]] virtual std::unique_ptr<Buffer> wait(
         std::unique_ptr<Future> future
@@ -610,7 +602,7 @@ class Communicator {
      * @brief Retrieves the logger associated with this communicator.
      * @return Shared pointer to the logger.
      */
-    [[nodiscard]] virtual std::shared_ptr<Communicator::Logger> const& logger() = 0;
+    [[nodiscard]] virtual std::shared_ptr<Logger> const& logger() = 0;
 
     /**
      * @brief Retrieves the progress thread associated with this communicator.
@@ -624,6 +616,158 @@ class Communicator {
      * @return A string describing the communicator.
      */
     [[nodiscard]] virtual std::string str() const = 0;
+
+    /**
+     * @brief Abort the communicator on all ranks.
+     *
+     * Fail-safe for unrecoverable errors. When an operation fails on one rank, for
+     * example a collective that raised an exception, the other ranks may wait forever
+     * for messages that will never arrive. Aborting marks the communicator as aborted
+     * on this rank and notifies the other ranks, best effort, which mark it as aborted
+     * too. They are also notified if this rank already aborted the communicator, e.g.,
+     * by destroying in-flight communication (see `FutureGraveyard`), which is the usual
+     * case after a failed operation, unless another rank aborted it first, which
+     * notified them. From then on, the communication operations of the communicator throw
+     * `communicator_aborted`. Operations driven by the progress thread, such as the
+     * shuffler and the collectives, then fail and rethrow it to their waiters, so
+     * every rank gets an exception it can handle, e.g., by unwinding and exiting.
+     *
+     * The other ranks are notified by:
+     *  - MPI: a message on a reserved tag, received when polling for messages.
+     *  - UCXX: a control message, received by the UCX worker.
+     *  - Single: there are no other ranks.
+     *
+     * In-flight communication is not cancelled; an aborted communicator must not be
+     * used for communication anymore, only destroyed, see `FutureGraveyard`.
+     *
+     * If `terminate` is true, the processes of all ranks are terminated instead,
+     * without unwinding: `MPI_Abort()` with MPI, and every rank terminating upon
+     * receiving the abort message with UCXX. `abort()` itself does not notify the other
+     * ranks cooperatively first, so that they don't start unwinding. They may have
+     * started already, though, if this rank aborted the communicator before and they
+     * were notified then, e.g., after destroying in-flight communication (see
+     * `throw_if_aborted()`). This is a last resort,
+     * e.g., when other ranks may not be making progress.
+     *
+     * RapidsMPF never calls this itself: errors are reported to the caller as
+     * exceptions, and it is up to the application to decide whether an error is
+     * recoverable or whether the communicator must be aborted.
+     *
+     * @param reason Human-readable reason, forwarded to the other ranks and included in
+     * the `communicator_aborted` message, best effort: each rank only records the first
+     * reason it receives. If the communicator was already aborted, e.g., by destroying
+     * in-flight communication or by another rank, the exceptions on this rank carry that
+     * earlier reason, and so may those on the other ranks, e.g., if an operation driven
+     * by the progress thread notified them first. The reason is always printed to
+     * `stderr`.
+     * @param terminate Whether to terminate the processes of all ranks.
+     *
+     * @note Blocks for a bounded time, about 5 seconds at most, until the notifications
+     * were sent, so that they are less likely to be lost if this process exits or
+     * terminates right after. That includes notifications posted earlier, e.g., by
+     * `throw_if_aborted()` after this rank destroyed in-flight communication. Delivery
+     * is not guaranteed: neither MPI nor UCX offer a way to wait for it, which would
+     * need an acknowledgement from every other rank.
+     *
+     * @note With MPI, notifications that arrive after a rank stopped polling, e.g.,
+     * because it aborted already, remain unmatched on the MPI communicator. Do not build
+     * another communicator on the same MPI communicator, on any rank, after an abort:
+     * the leftover notifications would abort it right away. Use a new MPI communicator
+     * instead, e.g., an `MPI_Comm_dup()` of the old one, see `MPI::MPI()`.
+     */
+    void abort(std::string const& reason, bool terminate = false) noexcept;
+
+    /**
+     * @brief Check whether the communicator has been aborted, by any rank.
+     *
+     * A communicator is aborted by `abort()`, on this or another rank, or when a future
+     * is destroyed while its communication is in flight, see `FutureGraveyard`.
+     * Communication through an aborted communicator throws `communicator_aborted`.
+     *
+     * @note With backends that poll for abort notifications, such as MPI, an abort by
+     * another rank is only observed once polled, e.g., by `throw_if_aborted()` or by
+     * communication.
+     *
+     * @return True if the communicator has been aborted.
+     */
+    [[nodiscard]] bool is_aborted() const noexcept;
+
+    /**
+     * @brief Throw `communicator_aborted` if the communicator has been aborted.
+     *
+     * Polls for abort notifications first, if the backend requires it. If this rank
+     * aborted the communicator by destroying in-flight communication, the other ranks
+     * are notified the first time. That notification is only posted, without waiting for
+     * it to be sent, since this is often called on the progress thread, which must not
+     * stall the other operations sharing it; it then progresses in the background, like
+     * other communication, and a later `abort()` waits for it. Communication operations
+     * call this, and so do the operations driven by the progress thread on every
+     * iteration, so that they fail even when they have no communication pending.
+     *
+     * @throws communicator_aborted If the communicator has been aborted.
+     */
+    void throw_if_aborted();
+
+  protected:
+    /**
+     * @brief Get the graveyard of the communicator.
+     *
+     * Backend futures hand their in-flight communication over to it when destroyed,
+     * see `FutureGraveyard`.
+     *
+     * @return The graveyard, shared with the futures.
+     */
+    [[nodiscard]] std::shared_ptr<FutureGraveyard> const& graveyard() const noexcept;
+
+    /**
+     * @brief Record an abort received from another rank.
+     *
+     * Only the first abort is recorded, see `abort()`.
+     *
+     * @param origin The rank that aborted the communicator.
+     * @param reason The reason given by `origin`.
+     */
+    void mark_aborted(Rank origin, std::string reason) noexcept;
+
+    /**
+     * @brief Receive pending abort notifications from other ranks.
+     *
+     * Backends that must poll for abort notifications override this and record them
+     * with `mark_aborted()`. The default does nothing.
+     */
+    virtual void poll_abort() {}
+
+    /**
+     * @brief Post the notifications that the communicator has been aborted.
+     *
+     * Must not wait for the notifications to be sent, since it may be called on the
+     * progress thread, see `throw_if_aborted()`; `wait_abort_notifications()` does.
+     * Best effort: failures to notify a rank are ignored. The default notifies nobody,
+     * for backends that cannot: the abort is then only observed on this rank.
+     *
+     * @param reason The reason for aborting.
+     * @param terminate Whether the processes of all ranks must be terminated. With
+     * `terminate`, the backend may also terminate the processes itself, e.g., with
+     * `MPI_Abort()`.
+     */
+    virtual void notify_abort(std::string const& reason, bool terminate) noexcept;
+
+    /**
+     * @brief Wait until the posted abort notifications were sent.
+     *
+     * Called by `abort()` after the notifications were posted, by `abort()` itself or
+     * earlier by `throw_if_aborted()`. Waits for a bounded time, about 5 seconds at
+     * most, and does not guarantee delivery. The default does nothing.
+     */
+    virtual void wait_abort_notifications() noexcept {}
+
+  private:
+    std::shared_ptr<AbortState> abort_state_;
+    std::shared_ptr<FutureGraveyard> graveyard_;
+    /// @brief Whether a thread claimed posting the notifications of this rank's abort.
+    std::atomic<bool> abort_notified_{false};
+    /// @brief Whether the notifications of this rank's abort were posted.
+    std::atomic<bool> abort_posted_{false};
 };
 
 /// @brief Whether RapidsMPF was built with the UCXX Communicator.
@@ -639,6 +783,14 @@ constexpr bool COMM_HAVE_MPI = true;
 #else
 constexpr bool COMM_HAVE_MPI = false;
 #endif
+
+/**
+ * @brief Get all ranks of a communicator except the calling rank.
+ *
+ * @param comm The communicator.
+ * @return The ranks in increasing order, excluding `comm.rank()`.
+ */
+[[nodiscard]] std::vector<Rank> all_remote_ranks(Communicator const& comm);
 
 /**
  * @brief Overloads the stream insertion operator for the Communicator class.

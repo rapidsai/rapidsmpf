@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -12,10 +13,12 @@
 
 #include <cuda_runtime.h>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
+
 #include <rmm/device_buffer.hpp>
 
 #include <rapidsmpf/cuda_event.hpp>
+#include <rapidsmpf/disk/disk_buffer.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/host_buffer.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
@@ -25,11 +28,11 @@
 namespace rapidsmpf {
 
 /**
- * @brief Buffer representing device or host memory.
+ * @brief Buffer representing device, host, or disk-backed storage.
  *
- * A `Buffer` holds either device memory or host memory, determined by its memory type
- * at construction. See `device_buffer_types` and `host_buffer_types` for the sets of
- * memory types that result in device-backed and host-backed storage.
+ * A `Buffer` holds device memory, host memory, or a disk-backed file handle,
+ * determined by its memory type at construction. See `device_buffer_types`,
+ * `host_buffer_types`, and `disk_buffer_types` for the supported memory types.
  *
  * Buffers are stream ordered and have an associated CUDA stream (see `stream()`). All
  * work that reads or writes the buffer must either be enqueued on that stream or be
@@ -46,6 +49,14 @@ namespace rapidsmpf {
  */
 class Buffer {
     friend class BufferResource;
+    friend void buffer_copy(
+        std::shared_ptr<Statistics> statistics,
+        Buffer& dst,
+        Buffer const& src,
+        std::size_t size,
+        std::ptrdiff_t dst_offset,
+        std::ptrdiff_t src_offset
+    );
 
   public:
     /// @brief Storage type for a device buffer.
@@ -53,6 +64,20 @@ class Buffer {
 
     /// @brief Storage type for a host buffer.
     using HostBufferT = std::unique_ptr<HostBuffer>;
+
+    /// @brief Storage type for a disk-backed buffer.
+    using DiskBufferT = std::unique_ptr<DiskBuffer>;
+
+    /**
+     * @brief Return the selected storage alternative.
+     *
+     * @tparam T One of `DeviceBufferT`, `HostBufferT`, or `DiskBufferT`.
+     * @return Const reference to the selected storage alternative.
+     */
+    template <typename T>
+    [[nodiscard]] T const& get_storage() const {
+        return std::get<T>(storage_);
+    }
 
     /**
      * @brief Memory types suitable for constructing a device backed buffer.
@@ -75,6 +100,11 @@ class Buffer {
     };
 
     /**
+     * @brief Memory types suitable for constructing a disk backed buffer.
+     */
+    static constexpr std::array<MemoryType, 1> disk_buffer_types{MemoryType::DISK};
+
+    /**
      * @brief Access the underlying memory buffer (host or device memory).
      *
      * @return A const pointer to the underlying host or device memory.
@@ -91,7 +121,7 @@ class Buffer {
      * (i.e., `this->stream()`).
      *
      * The callable must be invocable as:
-     *   - `R(std::byte*, rmm::cuda_stream_view)`.
+     *   - `R(std::byte*, cuda::stream_ref)`.
      *
      * All work performed by @p f must be stream-ordered on the buffer's stream.
      * Enqueuing work on any other stream without synchronizing with the buffer's
@@ -107,15 +137,15 @@ class Buffer {
      * outside of @p f is undefined behavior.
      *
      * @tparam F Callable type.
-     * @param f Callable that accepts `(std::byte*, rmm::cuda_stream_view)`.
+     * @param f Callable that accepts `(std::byte*, cuda::stream_ref)`.
      * @return Whatever @p f returns (`void` if none).
      *
      * @throws std::logic_error If the buffer is locked.
      *
      * @code{.cpp}
      * // Snippet: copy data from `src_ptr` into `buffer` on the buffer's stream.
-     * buffer.write_access([&](std::byte* buffer_ptr, rmm::cuda_stream_view stream) {
-     *   assert(buffer.stream().value() == stream.value());
+     * buffer.write_access([&](std::byte* buffer_ptr, cuda::stream_ref stream) {
+     *   assert(buffer.stream().get() == stream.get());
      *   RAPIDSMPF_CUDA_TRY(rapidsmpf::cuda_memcpy_async(
      *       buffer_ptr,
      *       src_ptr,
@@ -126,22 +156,21 @@ class Buffer {
      * @endcode
      */
     template <typename F>
-    auto write_access(F&& f)
-        -> std::invoke_result_t<F, std::byte*, rmm::cuda_stream_view> {
+    auto write_access(F&& f) -> std::invoke_result_t<F, std::byte*, cuda::stream_ref> {
         using Fn = std::remove_reference_t<F>;
         static_assert(
-            std::is_invocable_v<Fn, std::byte*, rmm::cuda_stream_view>,
-            "write_access() expects callable R(std::byte*, rmm::cuda_stream_view)"
+            std::is_invocable_v<Fn, std::byte*, cuda::stream_ref>,
+            "write_access() expects callable R(std::byte*, cuda::stream_ref)"
         );
-        using R = std::invoke_result_t<Fn, std::byte*, rmm::cuda_stream_view>;
+        using R = std::invoke_result_t<Fn, std::byte*, cuda::stream_ref>;
 
         auto* ptr = const_cast<std::byte*>(data());
         if constexpr (std::is_void_v<R>) {
             std::invoke(std::forward<F>(f), ptr, stream_);
-            latest_write_event_.record(stream_);
+            record_write_event();
         } else {
             auto ret = std::invoke(std::forward<F>(f), ptr, stream_);
-            latest_write_event_.record(stream_);
+            record_write_event();
             return ret;
         }
     }
@@ -201,7 +230,7 @@ class Buffer {
      *
      * @return The associated CUDA stream.
      */
-    [[nodiscard]] constexpr rmm::cuda_stream_view stream() const noexcept {
+    [[nodiscard]] constexpr cuda::stream_ref stream() const noexcept {
         return stream_;
     }
 
@@ -225,6 +254,7 @@ class Buffer {
      * @param new_stream The new CUDA stream.
      *
      * @throws std::logic_error If the buffer is locked.
+     * @throws std::invalid_argument If @p new_stream is `cuda::invalid_stream`.
      *
      * @code{.cpp}
      * // Example: merge buffers from different streams onto a single stream.
@@ -238,7 +268,7 @@ class Buffer {
      * buffer_copy(buffer_a, buffer_b, size);
      * @endcode
      */
-    void rebind_stream(rmm::cuda_stream_view new_stream);
+    void rebind_stream(cuda::stream_ref new_stream);
 
     /**
      * @brief Check whether the buffer's most recent write has completed.
@@ -269,7 +299,7 @@ class Buffer {
      *   MPI_Isend(buffer.data(), buffer.size(), MPI_BYTE, dst, tag, comm, &req);
      * } else {
      *   // Ensure completion before handing to MPI.
-     *   buffer.stream().synchronize();
+     *   buffer.stream().sync();
      *   MPI_Isend(buffer.data(), buffer.size(), MPI_BYTE, dst, tag, comm, &req);
      * }
      * @endcode
@@ -284,15 +314,18 @@ class Buffer {
 
   private:
     /**
-     * @brief Construct a stream-ordered Buffer from synchronized host buffer.
+     * @brief Construct a stream-ordered Buffer from a host buffer.
      *
      * Adopts @p host_buffer as the Buffer's storage and associates the Buffer with
      * @p stream for subsequent stream-ordered operations.
      *
-     * @note The constructor does **not** perform any synchronization. The caller must
-     * ensure that @p host_buffer is already synchronized (no pending GPU or stream work)
-     * at the time of construction. A newly constructed Buffer is therefore considered
-     * ready (i.e., `is_latest_write_done() == true`).
+     * At construction, the Buffer records an initial "latest write" on @p stream, so
+     * `is_latest_write_done()` will become `true` once all work enqueued on @p stream
+     * up to this point has completed.
+     *
+     * @note No synchronization is performed by the constructor. Any producer that
+     * initialized or modified @p host_buffer must have enqueued that work on @p stream
+     * (or established ordering with it) for correctness.
      *
      * @param host_buffer Unique pointer to a vector containing host memory.
      * @param stream CUDA stream to associate with the Buffer for future operations.
@@ -307,7 +340,7 @@ class Buffer {
      */
     Buffer(
         std::unique_ptr<HostBuffer> host_buffer,
-        rmm::cuda_stream_view stream,
+        cuda::stream_ref stream,
         MemoryType mem_type
     );
 
@@ -336,6 +369,14 @@ class Buffer {
     Buffer(std::unique_ptr<rmm::device_buffer> device_buffer, MemoryType mem_type);
 
     /**
+     * @brief Construct a stream-ordered Buffer from a disk-backed handle.
+     *
+     * @param disk_buffer Unique pointer to a disk buffer. Must be non-null.
+     * @param stream CUDA stream associated with subsequent in-memory operations.
+     */
+    Buffer(std::unique_ptr<DiskBuffer> disk_buffer, cuda::stream_ref stream);
+
+    /**
      * @brief Throws if the buffer is currently locked by `exclusive_data_access()`.
      *
      * @throws std::logic_error If the buffer is locked.
@@ -362,19 +403,36 @@ class Buffer {
      */
     [[nodiscard]] HostBufferT release_host_buffer();
 
+    /**
+     * @brief Release the underlying disk buffer.
+     *
+     * @return The underlying disk buffer.
+     *
+     * @throws std::logic_error if the buffer does not manage a disk buffer.
+     * @throws std::logic_error If the buffer is locked.
+     */
+    [[nodiscard]] DiskBufferT release_disk_buffer();
+
+    /// @brief Record a write on the buffer's associated CUDA stream.
+    void record_write_event();
+
   public:
     std::size_t const size;  ///< The size of the buffer in bytes.
 
   private:
     MemoryType const mem_type_;
-    std::variant<DeviceBufferT, HostBufferT> storage_;
-    rmm::cuda_stream_view stream_;
+    mutable std::shared_ptr<SpillTrackToken> spill_track_token_;
+    std::variant<DeviceBufferT, HostBufferT, DiskBufferT> storage_;
+    cuda::stream_ref stream_{cudaStreamLegacy};
     CudaEvent latest_write_event_;
     std::atomic<bool> lock_;
 };
 
 /**
- * @brief Asynchronously copy data between buffers.
+ * @brief Copy data between buffers.
+ *
+ * @note The copy is stream-ordered on @p dst's stream, correct cross-stream ordering
+ * between @p src's stream and @p dst's stream is provided automatically.
  *
  * Copies @p size bytes from @p src, starting at @p src_offset, into @p dst at
  * @p dst_offset.

@@ -2,21 +2,33 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Self
 
 from rapidsmpf.memory.buffer_resource import BufferResource
+from rapidsmpf.memory.packed_data import PackedData
 from rapidsmpf.streaming.core.message import Message
 
 class PartitionMapChunk:
+    @staticmethod
+    def from_packed_data_map(
+        data: Mapping[int, PackedData], br: BufferResource
+    ) -> PartitionMapChunk: ...
     @classmethod
     def from_message(
         cls: type[Self], message: Message[Self], br: BufferResource
     ) -> Self: ...
+    def to_packed_data_map(self) -> dict[int, PackedData]: ...
     def into_message(self, sequence_number: int, message: Message[Self]) -> None: ...
 
 class PartitionVectorChunk:
+    @staticmethod
+    def from_packed_data_list(
+        data: Sequence[PackedData], br: BufferResource
+    ) -> PartitionVectorChunk: ...
     @classmethod
     def from_message(
         cls: type[Self], message: Message[Self], br: BufferResource
     ) -> Self: ...
+    def to_packed_data_list(self) -> list[PackedData]: ...
     def into_message(self, sequence_number: int, message: Message[Self]) -> None: ...

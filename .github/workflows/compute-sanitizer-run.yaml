@@ -19,12 +19,20 @@ on:
           - initcheck
           - synccheck
 
+permissions: {}
+
 jobs:
   run-sanitizer-tests:
     name: Run ${{ inputs.tool_name }} on single_tests
-    secrets: inherit
-    uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@cuda-13.1.0
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      packages: read
+      pull-requests: read
+    uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
     with:
-      build_type: pull-request
-      node_type: "gpu-l4-latest-1"
-      script: "ci/test_cpp_sanitizer.sh ${{ inputs.tool_name }} single_tests"
+      build_type: nightly
+      container-options: "--cap-add CAP_SYS_PTRACE --shm-size=8g --ulimit=nofile=1000000:1000000"
+      node_type: "gpu-rtxpro6000-latest-1"
+      script: "ci/test_cpp_sanitizer.sh --use-published-packages ${{ inputs.tool_name }} single_tests"
