@@ -15,6 +15,7 @@
 
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
+#include <rapidsmpf/config.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/statistics.hpp>
@@ -87,6 +88,9 @@ class Route;
  * blocks while it runs. Without it, the payload is delivered in the forced buffer. An
  * exception thrown by it propagates out of `progress()` and is a fatal, unrecoverable
  * error, like one thrown by the allocator.
+ *
+ * The shuffler and the collectives create their exchanges with `from_options()` and the
+ * options of their communicator (`Communicator::options()`).
  */
 class RoutedMetadataPayloadExchange {
   public:
@@ -124,6 +128,44 @@ class RoutedMetadataPayloadExchange {
         ReceiveBufferPolicy receive_buffer_policy,
         Duration allocation_timeout,
         BufferResource* br
+    );
+
+    /**
+     * @brief Create an exchange with the settings read from configuration options.
+     *
+     * This is the entry point for the settings of the exchange that are configured
+     * through options, such as the routes that move payloads. No option is read yet:
+     * the exchange is the same as the one created by the constructor with the same
+     * arguments, whatever @p options contains.
+     *
+     * Pass the options of the communicator, `comm->options()`, so that the exchange is
+     * configured by the options the communicator was created with. Only `UCXX` keeps its
+     * creation options; `MPI` and `Single` return empty options, so every setting has
+     * its default value.
+     *
+     * @param comm The communicator to use for operations.
+     * @param op_id The operation ID for tagging messages.
+     * @param peers The ranks to communicate with.
+     * @param receive_buffer_policy How receive buffers for incoming data are allocated
+     * and how forced receives are handled.
+     * @param allocation_timeout Progress timeout for receive buffer allocations.
+     * @param br Buffer resource passed to the functions of @p receive_buffer_policy, and
+     * whose statistics track communication operations. Must not be `nullptr`.
+     * @param options Configuration options.
+     * @return The exchange.
+     *
+     * @throws std::out_of_range If a peer is not a rank of @p comm.
+     * @throws std::invalid_argument If @p peers contains the calling rank or duplicates,
+     * or if `allocate` of @p receive_buffer_policy is empty.
+     */
+    [[nodiscard]] static std::unique_ptr<RoutedMetadataPayloadExchange> from_options(
+        std::shared_ptr<Communicator> comm,
+        OpID op_id,
+        std::vector<Rank> peers,
+        ReceiveBufferPolicy receive_buffer_policy,
+        Duration allocation_timeout,
+        BufferResource* br,
+        config::Options options
     );
 
     RoutedMetadataPayloadExchange(RoutedMetadataPayloadExchange const&) = delete;

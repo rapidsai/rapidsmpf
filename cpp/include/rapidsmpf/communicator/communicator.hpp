@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <rapidsmpf/communicator/logger.hpp>
+#include <rapidsmpf/config.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/progress_thread.hpp>
@@ -603,6 +604,25 @@ class Communicator {
      * @return Shared pointer to the logger.
      */
     [[nodiscard]] virtual std::shared_ptr<Logger> const& logger() = 0;
+
+    /**
+     * @brief Retrieves the configuration options of this communicator.
+     *
+     * Components that create communication operations on this communicator, such as
+     * the shuffler and the collectives, read their communication settings from these
+     * options (see `RoutedMetadataPayloadExchange::from_options()`).
+     *
+     * `UCXX` returns the options it was created with. `MPI` and `Single` do not keep
+     * their creation options and use the default implementation, which returns new empty
+     * options on every call: every setting has its default value, and nothing set
+     * through the returned handle is kept.
+     *
+     * @return The options. `config::Options` is a shared handle: copies share their
+     * values.
+     */
+    [[nodiscard]] virtual config::Options options() const {
+        return config::Options{};
+    }
 
     /**
      * @brief Retrieves the progress thread associated with this communicator.
