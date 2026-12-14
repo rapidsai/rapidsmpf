@@ -603,13 +603,21 @@ def test_drain_reservation_events_preserves_spill_events(stream: Stream) -> None
 
     br.start_memory_event_recording()
     spill_partitions(partitions, br=br, reservation_context=owner)
+    # Leave the spill events buffered, but discard reservations made by spilling.
+    br.drain_reservation_events()
+    reservation, _ = br.reserve(
+        MemoryType.DEVICE, 100, allow_overbooking=False, reservation_context=owner
+    )
+    # The reservation event filled the cap, so both release events are dropped.
+    br.release(reservation, 25)
+    br.release(reservation, 75)
 
     batch = br.drain_reservation_events()
     assert isinstance(batch, ReservationEventBatch)
     (event,) = batch.reservation_events
     assert event.reservation_context == owner
-    assert event.memory_type == MemoryType.HOST
-    assert event.byte_delta > 0
+    assert event.memory_type == MemoryType.DEVICE
+    assert event.byte_delta == 100
     assert batch.dropped_reservation_event_count == 2
 
     empty = br.drain_reservation_events()
