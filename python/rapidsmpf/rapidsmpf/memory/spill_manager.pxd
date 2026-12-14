@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from libc.stddef cimport size_t
+from libc.stdint cimport uint64_t
+from libcpp cimport bool as bool_t
 from libcpp.memory cimport shared_ptr
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
@@ -23,6 +25,8 @@ cdef extern from "<rapidsmpf/memory/spill_manager.hpp>" nogil:
         size_t spill(
             size_t amount, MemoryType mem_type, cpp_SpillCause cause
         ) except +ex_handler
+        bool_t spilling_now(MemoryType mem_type) noexcept
+        uint64_t spill_generation(MemoryType mem_type) noexcept
 
 
 cdef class SpillManager:

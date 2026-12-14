@@ -99,6 +99,10 @@ def test_spill_function_outlive_buffer_resource(
         spill_manager.remove_spill_function(0)
     with pytest.raises(ValueError):
         spill_manager.spill(10)
+    with pytest.raises(ValueError):
+        spill_manager.spill_generation(MemoryType.DEVICE)
+    with pytest.raises(ValueError):
+        spill_manager.spilling_now(MemoryType.DEVICE)
 
 
 def test_periodic_spill_check(
@@ -174,3 +178,78 @@ def test_spill_rejects_unspillable_mem_type(
     br = BufferResource(device_mr, periodic_spill_check=None)
     with pytest.raises(ValueError):
         br.spill_manager.spill(10, mem_type=MemoryType.DISK)
+
+
+def test_spill_generation(
+    device_mr: rmm.mr.CudaMemoryResource,
+) -> None:
+    br = BufferResource(device_mr, periodic_spill_check=None)
+    sm = br.spill_manager
+    sm.add_spill_function(lambda amount, recorder: 0, priority=0)
+
+    start = sm.spill_generation(MemoryType.DEVICE)
+    assert sm.spill(0) == 0
+    assert sm.spill_generation(MemoryType.DEVICE) == start
+    # Incremented also when nothing could be spilled.
+    assert sm.spill(10) == 0
+    assert sm.spill_generation(MemoryType.DEVICE) == start + 1
+
+
+def test_spill_generation_per_memory_type(
+    device_mr: rmm.mr.CudaMemoryResource,
+) -> None:
+    br = BufferResource(device_mr, periodic_spill_check=None)
+    sm = br.spill_manager
+    device = sm.spill_generation(MemoryType.DEVICE)
+    host = sm.spill_generation(MemoryType.HOST)
+    sm.spill(10, mem_type=MemoryType.HOST)
+    assert sm.spill_generation(MemoryType.HOST) == host + 1
+    assert sm.spill_generation(MemoryType.DEVICE) == device
+    sm.spill(10, mem_type=MemoryType.DEVICE)
+    assert sm.spill_generation(MemoryType.HOST) == host + 1
+    assert sm.spill_generation(MemoryType.DEVICE) == device + 1
+    assert sm.spill_generation(MemoryType.DISK) == 0
+
+
+def test_spilling_now(
+    device_mr: rmm.mr.CudaMemoryResource,
+) -> None:
+    br = BufferResource(device_mr, periodic_spill_check=None)
+    sm = br.spill_manager
+    seen: list[tuple[bool, bool, int]] = []
+
+    def spill(amount: int, recorder: SpillRecorder) -> int:
+        seen.append(
+            (
+                sm.spilling_now(MemoryType.DEVICE),
+                sm.spilling_now(MemoryType.HOST),
+                sm.spill_generation(MemoryType.DEVICE),
+            )
+        )
+        return amount
+
+    sm.add_spill_function(spill, priority=0)
+    start = sm.spill_generation(MemoryType.DEVICE)
+    assert not sm.spilling_now(MemoryType.DEVICE)
+    assert sm.spill(10) == 10
+    # In flight, and not yet counted, while the spill function runs.
+    assert seen == [(True, False, start)]
+    assert not sm.spilling_now(MemoryType.DEVICE)
+    assert sm.spill_generation(MemoryType.DEVICE) == start + 1
+
+
+def test_spill_generation_when_spill_function_raises(
+    device_mr: rmm.mr.CudaMemoryResource,
+) -> None:
+    br = BufferResource(device_mr, periodic_spill_check=None)
+    sm = br.spill_manager
+
+    def spill(amount: int, recorder: SpillRecorder) -> int:
+        raise RuntimeError("spill failed")
+
+    sm.add_spill_function(spill, priority=0)
+    start = sm.spill_generation(MemoryType.DEVICE)
+    with pytest.raises(RuntimeError, match="spill failed"):
+        sm.spill(10)
+    assert sm.spill_generation(MemoryType.DEVICE) == start + 1
+    assert not sm.spilling_now(MemoryType.DEVICE)

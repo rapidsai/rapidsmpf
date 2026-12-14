@@ -3,6 +3,8 @@
 
 from cython.operator cimport dereference as deref
 from libc.stddef cimport size_t
+from libc.stdint cimport uint64_t
+from libcpp cimport bool as bool_t
 
 from rapidsmpf._detail.exception_handling cimport (
     CppExcept, ex_handler, throw_py_as_cpp_exception,
@@ -244,4 +246,61 @@ cdef class SpillManager:
         cdef size_t ret
         with nogil:
             ret = deref(self._handle).spill(amount, mt, cpp_cause)
+        return ret
+
+    def spilling_now(self, MemoryType mem_type):
+        """
+        Whether a spill that frees ``mem_type`` is executing right now.
+
+        Spills freeing other memory types are not counted. Does not block on any
+        lock, so it may be called from inside a spill function.
+
+        Parameters
+        ----------
+        mem_type
+            The memory type being freed.
+
+        Returns
+        -------
+        True while at least one spill of ``mem_type`` is running.
+
+        Raises
+        ------
+        ValueError
+            If the buffer resource has been deleted.
+        """
+        self._valid_buffer_resource()
+        cdef bool_t ret
+        with nogil:
+            ret = deref(self._handle).spilling_now(mem_type)
+        return ret
+
+    def spill_generation(self, MemoryType mem_type):
+        """
+        Number of spills freeing ``mem_type`` that have completed.
+
+        Increments once per spill request that asked for a non-zero amount, after
+        its spill functions have returned or raised, also when nothing was spilled.
+        Spill requests include ``spill()`` and the headroom spills of the periodic
+        spill thread. Does not block on any lock. Always ``0`` for a memory type
+        that cannot be spilled, such as ``MemoryType.DISK``.
+
+        Parameters
+        ----------
+        mem_type
+            The memory type being freed.
+
+        Returns
+        -------
+        A monotonically increasing count.
+
+        Raises
+        ------
+        ValueError
+            If the buffer resource has been deleted.
+        """
+        self._valid_buffer_resource()
+        cdef uint64_t ret
+        with nogil:
+            ret = deref(self._handle).spill_generation(mem_type)
         return ret
