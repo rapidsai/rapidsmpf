@@ -445,7 +445,8 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * Resets only the spill drop count. Recording remains active, and buffered
      * reservation events and their drop count are unchanged.
      *
-     * @returns The buffered spill events and drop count, or an empty batch if idle.
+     * @returns The buffered spill events and drop count, or an empty batch if recording
+     * is disabled.
      */
     [[nodiscard]] SpillEventBatch drain_spill_events();
 
