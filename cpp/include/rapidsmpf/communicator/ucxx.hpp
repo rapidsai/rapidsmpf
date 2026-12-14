@@ -202,9 +202,8 @@ class UCXX final : public Communicator {
     /**
      * @brief Destroy the communicator.
      *
-     * Closes the endpoints to all ranks, waiting at most 5 seconds for them. An endpoint
-     * whose close does not complete in time, e.g., because its peer is gone, is leaked,
-     * and with it the UCX worker and context.
+     * Closes the endpoints to all ranks without waiting for the closes to complete.
+     * Runs the worker's progress thread while doing so, starting it if it isn't running.
      */
     ~UCXX() noexcept override;
 

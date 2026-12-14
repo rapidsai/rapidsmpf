@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -115,14 +116,58 @@ class Watchdog {
     std::thread thread_;
 };
 
-TEST(UCXXTeardownTest, DoesNotWaitForPeerWithIncompleteSend) {
-    auto comm = GlobalEnvironment->new_comm();
-    // Two ranks are enough, and destroying the communicator on rank 0 takes the whole
-    // close timeout.
-    if (comm == nullptr || comm->nranks() != 2) {
-        GTEST_SKIP() << "Requires a dedicated communicator with 2 ranks";
+/// @brief Sets an environment variable, restoring its previous value when destroyed.
+class ScopedEnv {
+  public:
+    ScopedEnv(char const* name, char const* value) : name_{name} {
+        if (char const* old = std::getenv(name)) {
+            old_ = old;
+        }
+        ::setenv(name, value, 1);
+    }
+
+    ScopedEnv(ScopedEnv const&) = delete;
+    ScopedEnv& operator=(ScopedEnv const&) = delete;
+
+    ~ScopedEnv() {
+        if (old_.has_value()) {
+            ::setenv(name_.c_str(), old_->c_str(), 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+
+  private:
+    std::string name_;
+    std::optional<std::string> old_;
+};
+
+/// @brief Destroys `comm` and expects it to take less than `bound`.
+void expect_bounded_teardown(
+    std::shared_ptr<rapidsmpf::Communicator>& comm, std::chrono::seconds bound
+) {
+    auto const rank = comm->rank();
+    auto const t0 = std::chrono::steady_clock::now();
+    comm.reset();
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, bound)
+        << "destroying the communicator on rank " << rank << " took too long";
+}
+
+TEST(UCXXTeardownTest, DoesNotWaitForPeerThatStoppedProgressing) {
+    std::shared_ptr<rapidsmpf::Communicator> comm;
+    {
+        // Over TCP, closing an endpoint needs the peer to progress its worker, unlike
+        // over shared memory or CUDA IPC. UCX reads these when the communicator's
+        // context is created.
+        ScopedEnv tls{"UCX_TLS", "tcp,self"};
+        ScopedEnv devices{"UCX_NET_DEVICES", "lo"};
+        comm = GlobalEnvironment->new_comm();
+    }
+    if (comm == nullptr || comm->nranks() < 2) {
+        GTEST_SKIP() << "Requires a dedicated communicator with at least 2 ranks";
     }
     Watchdog watchdog{std::chrono::seconds{60}};
+    constexpr auto bound = std::chrono::seconds{3};
     auto const rank = comm->rank();
     if (rank == 1) {
         // Too large to be sent eagerly, so the send cannot complete before rank 0
@@ -132,13 +177,22 @@ TEST(UCXXTeardownTest, DoesNotWaitForPeerWithIncompleteSend) {
         );
         // Give the send time to reach rank 0.
         std::this_thread::sleep_for(std::chrono::milliseconds{200});
-        // Dropping the future in flight aborts the communicator locally.
+        // Dropping the future in flight leaks the send, which keeps this rank's worker
+        // alive without anything progressing it.
         future.reset();
         comm.reset();
     }
     GlobalEnvironment->barrier();
-    // Rank 0 closes its endpoint to rank 1, which is gone. That must not wait for it.
-    comm.reset();
+    // Rank 0 closes its endpoint to rank 1, which no longer progresses.
+    if (rank == 0) {
+        expect_bounded_teardown(comm, bound);
+    }
+    GlobalEnvironment->barrier();
+    // The other ranks close their endpoints to rank 1 and to rank 0, which must not
+    // have become a peer that no longer progresses either.
+    if (rank > 1) {
+        expect_bounded_teardown(comm, bound);
+    }
     GlobalEnvironment->barrier();
 }
 
