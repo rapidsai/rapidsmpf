@@ -3,6 +3,8 @@
 
 from rmm.librmm.memory_resource cimport any_device_resource
 
+from rapidsmpf._detail.exception_handling cimport ex_handler
+
 
 cdef extern from * nogil:
     """
@@ -33,4 +35,4 @@ cdef extern from * nogil:
         device_resource_ref() noexcept
 
     any_device_resource make_any_device_resource \
-        "rapidsmpf_make_any_device_resource"(device_resource_ref) except +
+        "rapidsmpf_make_any_device_resource"(device_resource_ref) except +ex_handler

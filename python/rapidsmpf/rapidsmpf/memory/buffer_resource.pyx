@@ -40,7 +40,7 @@ cdef extern from *:
 
     // Construct a device_async_resource_ref from an owning any_resource.
     // The free template in RMM only declares overloads for concrete RMM
-    // types, this overload covers `cuda::mr::any_resource<device_accessible>`.
+    // types, this overload covers `cuda::mr::any_device_resource`.
     std::optional<cython_device_async_resource_ref>
     cpp_make_device_async_resource_ref_from_any(
         cuda::mr::any_device_resource& mr
@@ -594,7 +594,7 @@ cdef class BufferResource:
 
         # Keep the original Python memory resources alive while the C++
         # BufferResource holds resources derived from them. These anchors are
-        # likely redundant: `any_resource[device_accessible](...)` deep-copies
+        # likely redundant: `any_device_resource(...)` deep-copies
         # the device MR into a self-sufficient owning any_resource, and
         # `cpp_PinnedMemoryResource` is copied by value into the C++ BR. Kept
         # defensively for now.
