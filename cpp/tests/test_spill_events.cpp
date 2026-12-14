@@ -268,7 +268,7 @@ TEST(SpillEvents, DrainSpillEventsPreservesReservationEvents) {
 
     br->start_memory_event_recording();
     auto reservation = br->reserve_or_fail(10, MemoryType::DEVICE);
-    // The release is dropped because its reservation filled the cap.
+    // The release is dropped because the reservation event filled the cap.
     reservation.clear();
     record(*br, {}, 8);
     record(*br, {}, 16);
