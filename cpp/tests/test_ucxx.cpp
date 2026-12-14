@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -142,56 +143,122 @@ class ScopedEnv {
     std::optional<std::string> old_;
 };
 
+/// @brief Expects `fn` to return in less than `bound`.
+template <typename F>
+void expect_bounded(F&& fn, std::chrono::seconds bound, char const* what) {
+    auto const t0 = std::chrono::steady_clock::now();
+    std::forward<F>(fn)();
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, bound) << what << " took too long";
+}
+
 /// @brief Destroys `comm` and expects it to take less than `bound`.
 void expect_bounded_teardown(
     std::shared_ptr<rapidsmpf::Communicator>& comm, std::chrono::seconds bound
 ) {
-    auto const rank = comm->rank();
-    auto const t0 = std::chrono::steady_clock::now();
-    comm.reset();
-    EXPECT_LT(std::chrono::steady_clock::now() - t0, bound)
-        << "destroying the communicator on rank " << rank << " took too long";
+    auto const what =
+        "destroying the communicator on rank " + std::to_string(comm->rank());
+    expect_bounded([&] { comm.reset(); }, bound, what.c_str());
 }
 
-TEST(UCXXTeardownTest, DoesNotWaitForPeerThatStoppedProgressing) {
-    std::shared_ptr<rapidsmpf::Communicator> comm;
-    {
-        // Over TCP, closing an endpoint needs the peer to progress its worker, unlike
-        // over shared memory or CUDA IPC. UCX reads these when the communicator's
-        // context is created.
-        ScopedEnv tls{"UCX_TLS", "tcp,self"};
-        ScopedEnv devices{"UCX_NET_DEVICES", "lo"};
-        comm = GlobalEnvironment->new_comm();
+/**
+ * @brief Create a dedicated communicator that communicates over TCP.
+ *
+ * Over TCP, closing an endpoint needs the peer to progress its worker, unlike over
+ * shared memory or CUDA IPC.
+ */
+std::shared_ptr<rapidsmpf::Communicator> new_tcp_comm() {
+    // UCX reads these only when the communicator's context is created, on this thread.
+    // The global communicator's progress threads don't read the environment, so
+    // setting it here doesn't race with them in practice.
+    ScopedEnv tls{"UCX_TLS", "tcp,self"};
+    ScopedEnv devices{"UCX_NET_DEVICES", "lo"};
+    return GlobalEnvironment->new_comm();
+}
+
+/**
+ * @brief Make rank 1 a peer that is alive but no longer progresses `comm`'s worker.
+ *
+ * Rank 1 sends a message to rank 0 that rank 0 never receives, drops the future in
+ * flight, and destroys its communicator. The leaked send keeps rank 1's worker alive
+ * without anything progressing it.
+ */
+void stop_progressing_rank_1(
+    std::shared_ptr<rapidsmpf::Communicator>& comm, std::chrono::seconds bound
+) {
+    if (comm->rank() != 1) {
+        return;
     }
+    // Too large to be sent eagerly, so the send cannot complete before rank 0 receives
+    // it, which it never does.
+    auto future = comm->send(
+        std::make_unique<std::vector<std::uint8_t>>(64 << 20), 0, rapidsmpf::Tag{0, 0}
+    );
+    // Give the send time to reach rank 0.
+    std::this_thread::sleep_for(std::chrono::milliseconds{200});
+    future.reset();
+    expect_bounded_teardown(comm, bound);
+}
+
+constexpr auto teardown_bound = std::chrono::seconds{3};
+
+TEST(UCXXTeardownTest, DoesNotWaitForPeerThatStoppedProgressing) {
+    auto comm = new_tcp_comm();
     if (comm == nullptr || comm->nranks() < 2) {
         GTEST_SKIP() << "Requires a dedicated communicator with at least 2 ranks";
     }
     Watchdog watchdog{std::chrono::seconds{60}};
-    constexpr auto bound = std::chrono::seconds{3};
     auto const rank = comm->rank();
-    if (rank == 1) {
-        // Too large to be sent eagerly, so the send cannot complete before rank 0
-        // receives it, which it never does.
-        auto future = comm->send(
-            std::make_unique<std::vector<std::uint8_t>>(64 << 20), 0, rapidsmpf::Tag{0, 0}
-        );
-        // Give the send time to reach rank 0.
-        std::this_thread::sleep_for(std::chrono::milliseconds{200});
-        // Dropping the future in flight leaks the send, which keeps this rank's worker
-        // alive without anything progressing it.
-        future.reset();
-        comm.reset();
-    }
+    stop_progressing_rank_1(comm, teardown_bound);
     GlobalEnvironment->barrier();
     // Rank 0 closes its endpoint to rank 1, which no longer progresses.
     if (rank == 0) {
-        expect_bounded_teardown(comm, bound);
+        expect_bounded_teardown(comm, teardown_bound);
     }
     GlobalEnvironment->barrier();
     // The other ranks close their endpoints to rank 1 and to rank 0, which must not
     // have become a peer that no longer progresses either.
     if (rank > 1) {
-        expect_bounded_teardown(comm, bound);
+        expect_bounded_teardown(comm, teardown_bound);
+    }
+    GlobalEnvironment->barrier();
+}
+
+TEST(UCXXTeardownTest, CompletedFutureOutlivesCommunicator) {
+    auto comm = new_tcp_comm();
+    if (comm == nullptr || comm->nranks() < 2) {
+        GTEST_SKIP() << "Requires a dedicated communicator with at least 2 ranks";
+    }
+    Watchdog watchdog{std::chrono::seconds{60}};
+    auto const rank = comm->rank();
+    // Rank 0 completes a send to rank 1, and keeps its future.
+    std::unique_ptr<rapidsmpf::Communicator::Future> sent;
+    if (rank == 0) {
+        sent = comm->send(
+            std::make_unique<std::vector<std::uint8_t>>(64), 1, rapidsmpf::Tag{1, 0}
+        );
+        while (!comm->test(sent)) {
+        }
+    } else if (rank == 1) {
+        auto received = comm->recv_sync_host_data(
+            0, rapidsmpf::Tag{1, 0}, std::make_unique<std::vector<std::uint8_t>>(64)
+        );
+        while (!comm->test(received)) {
+        }
+    }
+    GlobalEnvironment->barrier();
+    stop_progressing_rank_1(comm, teardown_bound);
+    GlobalEnvironment->barrier();
+    if (rank == 0) {
+        expect_bounded_teardown(comm, teardown_bound);
+        // The completed future must not hold the endpoint to rank 1, whose close would
+        // then wait without the communicator's progress thread.
+        expect_bounded(
+            [&] { sent.reset(); }, teardown_bound, "destroying the completed future"
+        );
+    }
+    GlobalEnvironment->barrier();
+    if (rank > 1) {
+        expect_bounded_teardown(comm, teardown_bound);
     }
     GlobalEnvironment->barrier();
 }

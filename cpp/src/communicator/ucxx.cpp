@@ -180,6 +180,8 @@ class SharedResources {
     /// @brief Whether the abort handler was cleared, i.e., the owning `UCXX` is being
     /// destroyed.
     bool abort_handler_cleared_{false};
+    /// @brief Whether `release_endpoints()` was called, protected by `endpoints_mutex_`.
+    bool endpoints_released_{false};
 
   public:
     /**
@@ -377,13 +379,20 @@ class SharedResources {
      *
      * @param rank The rank to register the endpoint for.
      * @param endpoint The endpoint to register.
+     * @return Whether the endpoint was registered, false once `release_endpoints()`
+     * was called.
      */
-    void register_endpoint(Rank const rank, std::shared_ptr<::ucxx::Endpoint> endpoint) {
+    bool register_endpoint(Rank const rank, std::shared_ptr<::ucxx::Endpoint> endpoint) {
         std::lock_guard<std::mutex> lock(endpoints_mutex_);
+        if (endpoints_released_) {
+            // Not registered: the caller drops it, see `release_endpoints()`.
+            return false;
+        }
         RAPIDSMPF_EXPECTS(
             rank_to_endpoint_.emplace(rank, std::move(endpoint)).second,
             "endpoint for given rank already exists"
         );
+        return true;
     }
 
     /**
@@ -392,13 +401,20 @@ class SharedResources {
      * Registers an endpoint to a remote process with a still unknown rank.
      *
      * @param endpoint The endpoint to register.
+     * @return Whether the endpoint was registered, false once `release_endpoints()`
+     * was called.
      */
-    void register_endpoint(std::shared_ptr<::ucxx::Endpoint> endpoint) {
+    bool register_endpoint(std::shared_ptr<::ucxx::Endpoint> endpoint) {
         std::lock_guard<std::mutex> lock(endpoints_mutex_);
+        if (endpoints_released_) {
+            // Not registered: the caller drops it, see `release_endpoints()`.
+            return false;
+        }
         RAPIDSMPF_EXPECTS(
             endpoints_.emplace(endpoint->getHandle(), std::move(endpoint)).second,
             "endpoint handle already exists"
         );
+        return true;
     }
 
     /**
@@ -464,6 +480,8 @@ class SharedResources {
      * that only submits the close, without waiting for it to complete. Without the
      * progress thread, it waits for the close without a bound. An endpoint also held
      * elsewhere, e.g., by a request that is still in flight, is not destroyed here.
+     * Endpoints registered afterwards, e.g., by a late connection request, are dropped
+     * at once instead of being registered.
      */
     void release_endpoints() {
         EndpointsMap endpoints;
@@ -471,6 +489,7 @@ class SharedResources {
         std::vector<std::unique_ptr<HostFuture>> futures;
         {
             std::lock_guard<std::mutex> lock(endpoints_mutex_);
+            endpoints_released_ = true;
             std::swap(endpoints, endpoints_);
             std::swap(rank_to_endpoint, rank_to_endpoint_);
         }
@@ -1013,7 +1032,9 @@ void control_unpack(
                     ->endpointBuilder(worker_address)
                     .endpointErrorHandling(resources->endpoint_error_handling())
                     .build();
-            resources->register_endpoint(client_rank, endpoint);
+            if (!resources->register_endpoint(client_rank, endpoint)) {
+                return;  // The communicator is being destroyed.
+            }
 
             auto packed_client_rank =
                 control_pack(ControlMessage::AssignRank, client_rank);
@@ -1138,7 +1159,9 @@ void listener_callback(
 
     if (shared_resources->rank() == 0) {
         Rank client_rank = shared_resources->get_next_worker_rank();
-        shared_resources->register_endpoint(client_rank, endpoint);
+        if (!shared_resources->register_endpoint(client_rank, endpoint)) {
+            return;  // The communicator is being destroyed.
+        }
         auto packed_client_rank = control_pack(ControlMessage::AssignRank, client_rank);
         auto req =
             endpoint
@@ -1678,9 +1701,7 @@ UCXX::test_some(std::vector<std::unique_ptr<Communicator::Future>>& future_vecto
     for (std::size_t i = 0; i < future_vector.size(); i++) {
         auto ucxx_future = dynamic_cast<Future*>(future_vector[i].get());
         RAPIDSMPF_EXPECTS(ucxx_future != nullptr, "future isn't a UCXX::Future");
-        if (ucxx_future->req_->isCompleted()) {
-            ucxx_future->completed_ = true;
-            ucxx_future->req_->checkError();
+        if (ucxx_future->observe_completion()) {
             indices.push_back(i);
         } else {
             // We rely on this API returning completed futures in order,
@@ -1718,9 +1739,7 @@ std::unordered_map<std::size_t, std::unique_ptr<Communicator::Future>> UCXX::tes
     for (auto it = future_map.begin(); it != future_map.end();) {
         auto ucxx_future = dynamic_cast<Future*>(it->second.get());
         RAPIDSMPF_EXPECTS(ucxx_future != nullptr, "future isn't a UCXX::Future");
-        if (ucxx_future->req_->isCompleted()) {
-            ucxx_future->completed_ = true;
-            ucxx_future->req_->checkError();
+        if (ucxx_future->observe_completion()) {
             completed.insert(future_map.extract(it++));
         } else {
             ++it;
@@ -1734,10 +1753,7 @@ bool UCXX::test(std::unique_ptr<Communicator::Future>& future) {
     auto ucxx_future = dynamic_cast<Future*>(future.get());
     RAPIDSMPF_EXPECTS(ucxx_future != nullptr, "future isn't a UCXX::Future");
     progress_worker();
-    auto flag = ucxx_future->req_->isCompleted();
-    ucxx_future->completed_ = flag;
-    ucxx_future->req_->checkError();
-    return flag;
+    return ucxx_future->observe_completion();
 }
 
 std::vector<std::unique_ptr<Buffer>> UCXX::wait_all(
@@ -1752,10 +1768,7 @@ std::vector<std::unique_ptr<Buffer>> UCXX::wait_all(
         ucxx_futures.push_back(ucxx_future);
     }
     while (!std::ranges::all_of(ucxx_futures, [](Future* future) {
-        auto flag = future->req_->isCompleted();
-        future->completed_ = flag;
-        future->req_->checkError();
-        return flag;
+        return future->observe_completion();
     }))
     {
         throw_if_aborted();
@@ -1779,12 +1792,10 @@ void UCXX::barrier() {
 std::unique_ptr<Buffer> UCXX::wait(std::unique_ptr<Communicator::Future> future) {
     auto ucxx_future = dynamic_cast<Future*>(future.get());
     RAPIDSMPF_EXPECTS(ucxx_future != nullptr, "future isn't a UCXX::Future");
-    while (!ucxx_future->req_->isCompleted()) {
+    while (!ucxx_future->observe_completion()) {
         throw_if_aborted();
         progress_worker();
     }
-    ucxx_future->completed_ = true;
-    ucxx_future->req_->checkError();
     ucxx_future->data_buffer_->unlock();
     return std::move(ucxx_future->data_buffer_);
 }
@@ -1962,6 +1973,19 @@ class UcxxGrave final : public Communicator::FutureGraveyard::Grave {
 };
 }  // namespace
 
+bool UCXX::Future::observe_completion() {
+    if (req_ == nullptr) {
+        return completed_;
+    }
+    if (!req_->isCompleted()) {
+        return false;
+    }
+    completed_ = true;
+    req_->checkError();
+    req_.reset();
+    return true;
+}
+
 UCXX::Future::~Future() noexcept {
     if (completed_ || req_ == nullptr || graveyard_ == nullptr) {
         return;
@@ -2007,6 +2031,12 @@ UCXX::~UCXX() noexcept {
             worker->setProgressThreadStartCallback(create_cuda_context_callback);
             worker->startProgressThread(true);
         }
+    } catch (std::exception const& e) {
+        log->warn(
+            "failed to start the progress thread, the teardown may block: ", e.what()
+        );
+    }
+    try {
         {
             std::lock_guard lock(abort_sends_mutex_);
             abort_sends_.clear();
@@ -2014,7 +2044,7 @@ UCXX::~UCXX() noexcept {
         }
         shared_resources_->release_endpoints();
     } catch (std::exception const& e) {
-        log->warn("failed to release the endpoints: ", e.what());
+        log->warn("failed to release the endpoints, the teardown may block: ", e.what());
     }
     worker->stopProgressThread();
 }

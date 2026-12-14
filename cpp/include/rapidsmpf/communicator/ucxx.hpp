@@ -173,6 +173,18 @@ class UCXX final : public Communicator {
         Future& operator=(Future&&) = delete;  ///< Not move-assignable.
 
       private:
+        /**
+         * @brief Check whether the communication completed.
+         *
+         * Once completed, releases the request, which holds its endpoint, so that a
+         * future that outlives its communicator doesn't destroy the endpoint.
+         *
+         * @return Whether the communication completed.
+         *
+         * @throws std::runtime_error If the communication failed.
+         */
+        bool observe_completion();
+
         std::shared_ptr<::ucxx::Request> req_;
         std::unique_ptr<Buffer> data_buffer_;
         // Dedicated storage for host data that is valid at the time of construction.
