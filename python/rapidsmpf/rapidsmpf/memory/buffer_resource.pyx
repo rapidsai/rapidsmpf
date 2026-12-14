@@ -565,14 +565,13 @@ cdef class BufferResource:
         overbook memory. See the ``allow_overbooking_by_default`` configuration option.
     max_reservation_events
         Maximum number of reservation events retained between drains while
-        recording. Further events are dropped and counted in
-        ``MemoryEventBatch.dropped_reservation_event_count``. See the
+        recording. Further events are dropped and reflected in the drained batch's
+        dropped reservation event count. See the
         ``max_reservation_events`` configuration option.
     max_spill_events
         Maximum number of spill events retained between drains while recording.
-        Further events are dropped and counted in
-        ``MemoryEventBatch.dropped_spill_event_count``. See the
-        ``max_spill_events`` configuration option.
+        Further events are dropped and reflected in the drained batch's dropped
+        spill event count. See the ``max_spill_events`` configuration option.
 
     Notes
     -----

@@ -181,13 +181,12 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * @param allow_overbooking_by_default Overbooking policy for reservation requests
      * that don't specify one. See `allow_overbooking_by_default_from_options()`.
      * @param max_reservation_events Maximum number of reservation events retained
-     * between drains while recording. Further events are dropped and counted in
-     * `MemoryEventBatch::dropped_reservation_event_count`. See
+     * between drains while recording. Further events are dropped and reflected in
+     * the drained batch's dropped reservation event count. See
      * `max_reservation_events_from_options()`.
      * @param max_spill_events Maximum number of spill events retained between drains
-     * while recording. Further events are dropped and counted in
-     * `MemoryEventBatch::dropped_spill_event_count`. See
-     * `max_spill_events_from_options()`.
+     * while recording. Further events are dropped and reflected in the drained
+     * batch's dropped spill event count. See `max_spill_events_from_options()`.
      * @return A newly constructed `BufferResource` owned by `std::shared_ptr`.
      * @throws std::runtime_error if `pinned_pool_properties` has a value but pinned
      * host memory is not supported on this system.
