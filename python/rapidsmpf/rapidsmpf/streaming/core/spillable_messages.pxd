@@ -8,7 +8,8 @@ from libcpp.memory cimport shared_ptr
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
 from rapidsmpf.memory.buffer_resource cimport (BufferResource,
-                                               cpp_BufferResource)
+                                               cpp_BufferResource,
+                                               cpp_SpillRecorder)
 from rapidsmpf.memory.content_description cimport cpp_ContentDescription
 from rapidsmpf.memory.reservation_events cimport cpp_ReservationContext
 from rapidsmpf.streaming.core.message cimport Message, cpp_Message
@@ -27,8 +28,15 @@ cdef extern from "<rapidsmpf/streaming/core/spillable_messages.hpp>" nogil:
             cpp_SpillOrder spill_order, cpp_ReservationContext reservation_context
         ) except +ex_handler
         cpp_MessageId insert(cpp_Message message) except +ex_handler
+        cpp_MessageId insert(
+            cpp_Message message, cpp_ReservationContext reservation_context
+        ) except +ex_handler
         cpp_Message extract(cpp_MessageId mid) except +ex_handler
-        size_t spill(cpp_MessageId mid, cpp_BufferResource *br) except +ex_handler
+        size_t spill(
+            cpp_MessageId mid,
+            cpp_BufferResource *br,
+            const cpp_SpillRecorder& recorder,
+        ) except +ex_handler
         cpp_map[cpp_MessageId, cpp_ContentDescription] \
             get_content_descriptions() except +ex_handler
 

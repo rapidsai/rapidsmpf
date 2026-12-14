@@ -70,7 +70,8 @@ using ReduceOperator = std::function<void(Buffer const* left, Buffer* right)>;
  * reported on the rank where it happened: the other ranks are not notified. Those that
  * need data from this rank block in `wait_and_extract` until its timeout, if one is
  * given, and destroying their unfinished allreduce blocks forever, since it waits for its
- * progress function to finish.
+ * progress function to finish. Calling `Communicator::abort()` on the failed rank makes
+ * the allreduce fail on all ranks instead, which also lets them destroy it.
  *
  * @warning Behaviour of this object is undefined if it is destructed without first
  * ensuring that `wait_and_extract` completes successfully, unless the allreduce failed,
@@ -102,7 +103,8 @@ class AllReduce {
      * the other ranks are not notified. Those that need data from this rank block in
      * `wait_and_extract` until its timeout, if one is given, and destroying their
      * unfinished allreduce blocks forever, since it waits for its progress function to
-     * finish.
+     * finish. Calling `Communicator::abort()` on the failed rank makes the allreduce fail
+     * on all ranks instead, which also lets them destroy it.
      *
      * @throws std::invalid_argument If the input and output buffers do not match
      * appropriately (same size, same memory type).

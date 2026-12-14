@@ -139,12 +139,22 @@ rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables(
 - **`max_reservation_events`**
   - **Environment Variable**: `RAPIDSMPF_MAX_RESERVATION_EVENTS`
   - **Default**: `1000000`
-  - **Description**: Maximum number of reservation event records the buffer
-    resource retains while reservation event recording is active. Events are
-    held in memory until they are drained or recording is stopped. Once this many
-    are held, further events are dropped and counted in the batch's
-    `dropped_event_count`, until the next drain frees space. Must not be
-    negative; `0` drops every event.
+  - **Description**: Maximum number of reservation events the buffer resource
+    retains while memory event recording is active. Events are held in memory
+    until they are drained or recording is stopped. Once this many are held,
+    further reservation events are dropped and counted in the batch's
+    `dropped_reservation_event_count`, until the next drain frees space. Must not
+    be negative; `0` drops every reservation event.
+
+- **`max_spill_events`**
+  - **Environment Variable**: `RAPIDSMPF_MAX_SPILL_EVENTS`
+  - **Default**: `1000000`
+  - **Description**: Maximum combined number of spill and device unspill events
+    the buffer resource retains while memory event recording is active. Events
+    are held in memory until they are drained or recording is stopped. Once this
+    many are held, further events of either direction are dropped and counted in
+    the batch's `dropped_spill_event_count`, until the next drain frees space.
+    Must not be negative; `0` drops every spill and unspill event.
 
 - **`pinned_memory`**
   - **Environment Variable**: `RAPIDSMPF_PINNED_MEMORY`

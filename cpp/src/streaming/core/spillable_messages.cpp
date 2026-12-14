@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <chrono>
 #include <ranges>
 
 #include <rapidsmpf/streaming/core/spillable_messages.hpp>
@@ -81,7 +82,7 @@ Message SpillableMessages::copy(MessageId mid, MemoryReservation& reservation) {
 }
 
 std::size_t SpillableMessages::spill(
-    MessageId mid, BufferResource* br, MemoryType mem_type
+    MessageId mid, BufferResource* br, SpillRecorder const& recorder, MemoryType mem_type
 ) const {
     // Find item, if it exist.
     std::unique_lock global_lock(global_mutex_);
@@ -116,6 +117,7 @@ std::size_t SpillableMessages::spill(
     if (!res) {
         return 0;  // No target has room, leave the message where it is.
     }
+    auto const start = std::chrono::steady_clock::now();
     ContentDescription new_cd;
     try {
         item->message = msg.move(*res);
@@ -136,7 +138,27 @@ std::size_t SpillableMessages::spill(
         }
         throw;
     }
+    // Sampled before unlocking, after which the moved message can be extracted.
+    auto const end = std::chrono::steady_clock::now();
     item_lock.unlock();
+
+    // A move can release several source memory types at once, e.g. device and host
+    // content both going to disk, and its packed size may differ from the source size,
+    // so record what each other memory type gave up.
+    for (auto const source : MEMORY_TYPES) {
+        if (source != res->mem_type()
+            && old_cd.content_size(source) > new_cd.content_size(source))
+        {
+            recorder.record({
+                .owner = item->reservation_context,
+                .source_type = source,
+                .destination_type = res->mem_type(),
+                .bytes = old_cd.content_size(source) - new_cd.content_size(source),
+                .start = start,
+                .end = end,
+            });
+        }
+    }
 
     // Update the content descriptions only if `mid` still exists.
     // This handles the case where it may have been extracted while the item lock
@@ -150,7 +172,10 @@ std::size_t SpillableMessages::spill(
 }
 
 std::size_t SpillableMessages::try_spill(
-    BufferResource* br, std::size_t amount, MemoryType mem_type
+    BufferResource* br,
+    std::size_t amount,
+    MemoryType mem_type,
+    SpillRecorder const& recorder
 ) const {
     // Recall that std::map is sorted by key, so iteration follows the order in which
     // messages were inserted.
@@ -164,7 +189,7 @@ std::size_t SpillableMessages::try_spill(
                 break;
             }
             if (cd.spillable() && cd.content_size(mem_type) > 0) {
-                total_spilled += spill(id, br, mem_type);
+                total_spilled += spill(id, br, recorder, mem_type);
             }
         }
         return total_spilled;

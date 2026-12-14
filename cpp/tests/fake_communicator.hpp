@@ -61,6 +61,8 @@ class FakeCommunicator final : public rapidsmpf::Communicator {
         /// @brief Communication freed while in flight: a use-after-free with a real
         /// communication library.
         std::atomic<int> freed_in_flight{0};
+        std::atomic<int> abort_posts{0};  ///< Calls to `notify_abort()`.
+        std::atomic<int> abort_waits{0};  ///< Calls to `wait_abort_notifications()`.
     };
 
     /// @brief A posted send or receive.
@@ -255,6 +257,14 @@ class FakeCommunicator final : public rapidsmpf::Communicator {
     [[nodiscard]] std::shared_ptr<rapidsmpf::ProgressThread> const&
     progress_thread() const override {
         return comm_->progress_thread();
+    }
+
+    void notify_abort(std::string const&, bool) noexcept override {
+        ++state_->abort_posts;
+    }
+
+    void wait_abort_notifications() noexcept override {
+        ++state_->abort_waits;
     }
 
     [[nodiscard]] std::string str() const override {

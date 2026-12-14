@@ -190,7 +190,7 @@ add_library(
   src/communicator/communicator.cpp
   src/communicator/metadata_payload_exchange/core.cpp
   src/communicator/metadata_payload_exchange/routed.cpp
-  src/communicator/metadata_payload_exchange/tag.cpp
+  src/communicator/metadata_payload_exchange/routes/tag_route.cpp
   src/communicator/single.cpp
   src/config.cpp
   src/cuda_event.cpp
@@ -201,7 +201,7 @@ add_library(
   src/memory/memory_reservation.cpp
   src/memory/memory_type.cpp
   src/memory/pinned_memory_resource.cpp
-  src/memory/reservation_events.cpp
+  src/memory/memory_events.cpp
   src/memory/scoped_memory_record.cpp
   src/memory/spill.cpp
   src/memory/spill_manager.cpp

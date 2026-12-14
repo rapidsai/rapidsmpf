@@ -7,6 +7,7 @@ from typing import Self
 
 from rapidsmpf.communicator.communicator import Communicator
 from rapidsmpf.memory.packed_data import PackedData
+from rapidsmpf.memory.reservation_events import ReservationContext
 from rapidsmpf.streaming.coll.collective import Collective
 from rapidsmpf.streaming.core.context import Context
 
@@ -18,6 +19,8 @@ class SparseAlltoall(Collective):
         op_id: int,
         srcs: Iterable[int],
         dsts: Iterable[int],
+        *,
+        reservation_context: ReservationContext | None = None,
     ) -> None: ...
     @property
     def comm(self) -> Communicator: ...

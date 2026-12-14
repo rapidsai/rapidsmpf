@@ -1,8 +1,10 @@
 #!/bin/bash
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 set -xeuo pipefail
+
+SCRIPT_DIR="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 
 . /opt/conda/etc/profile.d/conda.sh
 
@@ -49,7 +51,9 @@ set +e
 cd "${INSTALL_PREFIX:-${CONDA_PREFIX:-/usr}}/bin/tests/librapidsmpf/"
 
 rapids-logger "Run librapidsmpf gtests with compute-sanitizer (Single Node)"
-compute-sanitizer --tool memcheck --track-stream-ordered-races=all ./single_tests --gtest_filter=-CuptiMonitorTest.*
+compute-sanitizer --error-exitcode=1 --tool memcheck --track-stream-ordered-races=all \
+    --suppressions "${SCRIPT_DIR}/memcheck-suppressions.xml" \
+    ./single_tests '--gtest_filter=-CuptiMonitorTest.*'
 
 rapids-logger "Test script exiting with exit code: $EXITCODE"
 exit ${EXITCODE}

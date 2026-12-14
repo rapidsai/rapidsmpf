@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from libcpp.memory cimport make_shared, shared_ptr
@@ -27,6 +27,14 @@ def new_communicator(
 ):
     """
     Create a new RapidsMPF-MPI communicator based on an existing mpi4py communicator.
+
+    The mpi4py communicator is used directly, without duplicating it. Do not
+    create a communicator on an mpi4py communicator that an aborted communicator
+    used, on any rank: notifications of that abort may still be unmatched on it,
+    and would abort the new communicator right away (see
+    :meth:`~rapidsmpf.communicator.communicator.Communicator.abort`). Use a new
+    mpi4py communicator instead, e.g., ``comm.Dup()``, and keep the old one
+    alive without freeing it.
 
     Parameters
     ----------

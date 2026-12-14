@@ -54,7 +54,7 @@ enum class FanoutPolicy : std::uint8_t {
  * @param chs_out Output channels to which messages are broadcast. Must be at least 2.
  * @param policy The fanout strategy to use (see ::FanoutPolicy).
  * @param reservation_context Opaque telemetry attribution token for copy
- * reservations.
+ * reservations and the messages sent to the output channels.
  *
  * @return Streaming actor representing the fanout operation.
  *

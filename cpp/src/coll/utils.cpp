@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -223,6 +224,7 @@ std::size_t PostBox::spill(
     std::size_t amount,
     MemoryType mem_type,
     std::span<MemoryType const> spill_target_types,
+    SpillRecorder const& recorder,
     ReservationContext reservation_context
 ) {
     if (spill_target_types.empty() || amount == 0) {
@@ -247,6 +249,7 @@ std::size_t PostBox::spill(
         // `move()` leaves `data` unchanged if it throws, so put it back to keep the
         // chunk intact, and let the caller decide what to do.
         auto data = chunk->release_data_buffer();
+        auto const start = std::chrono::steady_clock::now();
         try {
             data = br->move(std::move(data), *reservation);
         } catch (...) {
@@ -254,6 +257,13 @@ std::size_t PostBox::spill(
             throw;
         }
         chunk->attach_data_buffer(std::move(data));
+        recorder.record({
+            .owner = reservation_context,
+            .source_type = mem_type,
+            .destination_type = reservation->mem_type(),
+            .bytes = chunk->data_size(),
+            .start = start,
+        });
         return chunk->data_size();
     };
     if (max_spillable < amount) {

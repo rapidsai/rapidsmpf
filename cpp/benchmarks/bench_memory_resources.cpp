@@ -118,7 +118,7 @@ void BM_ReserveOrFailLifecycle(benchmark::State& state) {
     auto const reservation_context = rapidsmpf::ReservationContextCreator{}.create();
     auto const recording = static_cast<bool>(state.range(0));
     if (recording) {
-        br->start_reservation_event_recording();
+        br->start_memory_event_recording();
     }
 
     for (auto _ : state) {
@@ -129,9 +129,9 @@ void BM_ReserveOrFailLifecycle(benchmark::State& state) {
     }
 
     if (recording) {
-        auto events = br->stop_reservation_event_recording();
+        auto events = br->stop_memory_event_recording();
         state.counters["events_per_iteration"] =
-            static_cast<double>(events.events.size())
+            static_cast<double>(events.reservation_events.size())
             / static_cast<double>(state.iterations());
     }
 }
@@ -144,7 +144,7 @@ void BM_TryReserveLifecycle(benchmark::State& state) {
         rapidsmpf::MemoryType::PINNED_HOST, rapidsmpf::MemoryType::DEVICE
     };
     if (recording) {
-        br->start_reservation_event_recording();
+        br->start_memory_event_recording();
     }
 
     for (auto _ : state) {
@@ -154,9 +154,9 @@ void BM_TryReserveLifecycle(benchmark::State& state) {
     }
 
     if (recording) {
-        auto events = br->stop_reservation_event_recording();
+        auto events = br->stop_memory_event_recording();
         state.counters["events_per_iteration"] =
-            static_cast<double>(events.events.size())
+            static_cast<double>(events.reservation_events.size())
             / static_cast<double>(state.iterations());
     }
 }

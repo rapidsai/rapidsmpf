@@ -15,6 +15,8 @@ from rapidsmpf.streaming.core.context cimport Context, cpp_Context
 from rapidsmpf.streaming.core.message cimport Message, cpp_Message
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.buffer cimport MemoryType as cpp_MemoryType
+from rapidsmpf.memory.reservation_events cimport (cpp_ReservationContext,
+                                                  unwrap_reservation_context)
 import asyncio
 
 from rapidsmpf.streaming.core.cancellation import await_cpp_future
@@ -172,15 +174,17 @@ cdef extern from * nogil:
     coro::task<void> channel_send_task(
         std::shared_ptr<rapidsmpf::streaming::Channel> channel,
         rapidsmpf::streaming::Message msg,
+        rapidsmpf::ReservationContext reservation_context,
         std::shared_ptr<bool> sent_output
     ) {
-        *sent_output = co_await channel->send(std::move(msg));
+        *sent_output = co_await channel->send(std::move(msg), reservation_context);
     }
 
     std::shared_ptr<bool> cpp_channel_send(
         std::shared_ptr<rapidsmpf::streaming::Context> ctx,
         std::shared_ptr<rapidsmpf::streaming::Channel> channel,
         rapidsmpf::streaming::Message msg,
+        rapidsmpf::ReservationContext reservation_context,
         void (*cpp_set_py_future)(void*, const char *),
         rapidsmpf::OwningWrapper py_future
     ) {
@@ -193,6 +197,7 @@ cdef extern from * nogil:
                     channel_send_task(
                         std::move(channel),
                         std::move(msg),
+                        reservation_context,
                         sent_output
                     )
                 )
@@ -207,6 +212,7 @@ cdef extern from * nogil:
         shared_ptr[cpp_Context] ctx,
         shared_ptr[cpp_Channel] channel,
         cpp_Message msg,
+        cpp_ReservationContext reservation_context,
         void (*cpp_set_py_future)(void*, const char *),
         cpp_OwningWrapper py_future
     )
@@ -531,7 +537,7 @@ cdef class Channel:
             )
         await await_cpp_future(ret)
 
-    async def send(self, Context ctx, Message msg not None):
+    async def send(self, Context ctx, Message msg not None, reservation_context=None):
         """
         Send a message into the channel.
 
@@ -541,6 +547,11 @@ cdef class Channel:
             The current streaming context.
         msg
             Message to move into the channel.
+        reservation_context
+            Optional telemetry attribution of the message while the channel holds
+            it. Reservations made to spill the message carry it, and it is
+            reported as the owner of the message's spills. If None, the default
+            context of the context's spillable messages is used.
 
         Returns
         -------
@@ -553,6 +564,9 @@ cdef class Channel:
         --------
         ``msg`` is released and left empty after this call.
         """
+        cdef cpp_ReservationContext c_reservation_context = (
+            unwrap_reservation_context(reservation_context)
+        )
         ret = asyncio.get_running_loop().create_future()
         Py_INCREF(ret)
         cdef shared_ptr[bool] c_sent
@@ -561,6 +575,7 @@ cdef class Channel:
                 ctx._handle,
                 self._handle,
                 move(msg._handle),
+                c_reservation_context,
                 cpp_set_py_future,
                 move(cpp_OwningWrapper(<void*><PyObject*>ret, py_deleter)),
             )
