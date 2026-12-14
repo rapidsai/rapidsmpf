@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -177,11 +178,12 @@ class UCXX final : public Communicator {
          * @brief Check whether the communication completed.
          *
          * Once completed, releases the request, which holds its endpoint, so that a
-         * future that outlives its communicator doesn't destroy the endpoint.
+         * future that outlives its communicator doesn't destroy the endpoint. Also if
+         * the communication failed, in which case every call throws its error.
          *
          * @return Whether the communication completed.
          *
-         * @throws std::runtime_error If the communication failed.
+         * @throws ucxx::Error If the communication failed.
          */
         bool observe_completion();
 
@@ -190,6 +192,7 @@ class UCXX final : public Communicator {
         // Dedicated storage for host data that is valid at the time of construction.
         std::unique_ptr<std::vector<std::uint8_t>> synced_host_data_;
         std::shared_ptr<FutureGraveyard> graveyard_;
+        std::exception_ptr error_;  ///< The error of a failed communication.
         bool completed_{false};  ///< Whether the completion was observed.
     };
 

@@ -13,12 +13,14 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 #include <ucp/api/ucp.h>
 #include <ucxx/context.h>
+#include <ucxx/exception.h>
 
 #include <rapidsmpf/communicator/ucxx.hpp>
 
@@ -230,19 +232,39 @@ TEST(UCXXTeardownTest, CompletedFutureOutlivesCommunicator) {
     }
     Watchdog watchdog{std::chrono::seconds{60}};
     auto const rank = comm->rank();
-    // Rank 0 completes a send to rank 1, and keeps its future.
+    // Rank 0 completes a send to rank 1 and a receive from rank 1 that fails, because
+    // the message doesn't fit, and keeps both futures.
     std::unique_ptr<rapidsmpf::Communicator::Future> sent;
+    std::unique_ptr<rapidsmpf::Communicator::Future> failed;
     if (rank == 0) {
         sent = comm->send(
             std::make_unique<std::vector<std::uint8_t>>(64), 1, rapidsmpf::Tag{1, 0}
         );
         while (!comm->test(sent)) {
         }
+        failed = comm->recv_sync_host_data(
+            1, rapidsmpf::Tag{2, 0}, std::make_unique<std::vector<std::uint8_t>>(64)
+        );
+        bool threw = false;
+        while (!threw) {
+            try {
+                ASSERT_FALSE(comm->test(failed)) << "the truncated receive succeeded";
+            } catch (::ucxx::Error const&) {
+                threw = true;
+            }
+        }
+        // Throws again, also after the request was released.
+        EXPECT_THROW(std::ignore = comm->test(failed), ::ucxx::Error);
     } else if (rank == 1) {
         auto received = comm->recv_sync_host_data(
             0, rapidsmpf::Tag{1, 0}, std::make_unique<std::vector<std::uint8_t>>(64)
         );
         while (!comm->test(received)) {
+        }
+        auto truncated = comm->send(
+            std::make_unique<std::vector<std::uint8_t>>(128), 0, rapidsmpf::Tag{2, 0}
+        );
+        while (!comm->test(truncated)) {
         }
     }
     GlobalEnvironment->barrier();
@@ -250,10 +272,13 @@ TEST(UCXXTeardownTest, CompletedFutureOutlivesCommunicator) {
     GlobalEnvironment->barrier();
     if (rank == 0) {
         expect_bounded_teardown(comm, teardown_bound);
-        // The completed future must not hold the endpoint to rank 1, whose close would
-        // then wait without the communicator's progress thread.
+        // The futures must not hold the endpoint to rank 1, whose close would then
+        // wait without the communicator's progress thread.
         expect_bounded(
             [&] { sent.reset(); }, teardown_bound, "destroying the completed future"
+        );
+        expect_bounded(
+            [&] { failed.reset(); }, teardown_bound, "destroying the failed future"
         );
     }
     GlobalEnvironment->barrier();

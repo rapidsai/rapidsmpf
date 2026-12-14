@@ -382,7 +382,9 @@ class SharedResources {
      * @return Whether the endpoint was registered, false once `release_endpoints()`
      * was called.
      */
-    bool register_endpoint(Rank const rank, std::shared_ptr<::ucxx::Endpoint> endpoint) {
+    [[nodiscard]] bool register_endpoint(
+        Rank const rank, std::shared_ptr<::ucxx::Endpoint> endpoint
+    ) {
         std::lock_guard<std::mutex> lock(endpoints_mutex_);
         if (endpoints_released_) {
             // Not registered: the caller drops it, see `release_endpoints()`.
@@ -404,7 +406,7 @@ class SharedResources {
      * @return Whether the endpoint was registered, false once `release_endpoints()`
      * was called.
      */
-    bool register_endpoint(std::shared_ptr<::ucxx::Endpoint> endpoint) {
+    [[nodiscard]] bool register_endpoint(std::shared_ptr<::ucxx::Endpoint> endpoint) {
         std::lock_guard<std::mutex> lock(endpoints_mutex_);
         if (endpoints_released_) {
             // Not registered: the caller drops it, see `release_endpoints()`.
@@ -1178,8 +1180,8 @@ void listener_callback(
     } else {
         // We don't know the rank of the client that connected, we'll register
         // by its handle and the client will send a control message informing
-        // its rank
-        shared_resources->register_endpoint(endpoint);
+        // its rank. Not registered if the communicator is being destroyed.
+        std::ignore = shared_resources->register_endpoint(endpoint);
     }
 }
 
@@ -1319,7 +1321,9 @@ std::unique_ptr<rapidsmpf::ucxx::InitializedRank> init(
             worker.endpointBuilder(worker.addressBuilder().build())
                 .endpointErrorHandling(shared_resources.endpoint_error_handling())
                 .build();
-        shared_resources.register_endpoint(shared_resources.rank(), std::move(self_ep));
+        std::ignore = shared_resources.register_endpoint(
+            shared_resources.rank(), std::move(self_ep)
+        );
     };
 
     if (remote_address) {
@@ -1400,7 +1404,7 @@ std::unique_ptr<rapidsmpf::ucxx::InitializedRank> init(
             },
             *remote_address
         );
-        shared_resources->register_endpoint(Rank(0), endpoint);
+        std::ignore = shared_resources->register_endpoint(Rank(0), endpoint);
 
         // Get my rank
         while (shared_resources->rank() == Rank(-1)) {
@@ -1557,7 +1561,11 @@ std::shared_ptr<::ucxx::Endpoint> UCXX::get_endpoint(Rank rank) {
             },
             listener_address.address
         );
-        shared_resources_->register_endpoint(rank, endpoint);
+        RAPIDSMPF_EXPECTS(
+            shared_resources_->register_endpoint(rank, endpoint),
+            "the communicator is being destroyed",
+            std::logic_error
+        );
 
         log->trace("Endpoint for rank ", rank, " established successfully");
 
@@ -1974,6 +1982,9 @@ class UcxxGrave final : public Communicator::FutureGraveyard::Grave {
 }  // namespace
 
 bool UCXX::Future::observe_completion() {
+    if (error_ != nullptr) {
+        std::rethrow_exception(error_);
+    }
     if (req_ == nullptr) {
         return completed_;
     }
@@ -1981,8 +1992,14 @@ bool UCXX::Future::observe_completion() {
         return false;
     }
     completed_ = true;
-    req_->checkError();
-    req_.reset();
+    // Released also if the communication failed.
+    auto const req = std::move(req_);
+    try {
+        req->checkError();
+    } catch (...) {
+        error_ = std::current_exception();
+        throw;
+    }
     return true;
 }
 
