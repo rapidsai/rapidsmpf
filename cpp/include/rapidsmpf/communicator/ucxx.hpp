@@ -217,8 +217,12 @@ class UCXX final : public Communicator {
     /**
      * @brief Destroy the communicator.
      *
-     * Closes the endpoints to all ranks without waiting for the closes to complete.
-     * Runs the worker's progress thread while doing so, starting it if it isn't running.
+     * Closes the endpoints to all ranks without waiting for the closes to complete,
+     * which needs the worker's progress thread. A worker created by rapidsmpf without a
+     * progress thread gets one for the teardown. With a caller's worker without a
+     * progress thread, the teardown may wait for a peer that no longer progresses.
+     *
+     * Buffers that communication still in flight may access are leaked, not freed.
      */
     ~UCXX() noexcept override;
 

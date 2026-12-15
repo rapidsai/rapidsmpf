@@ -105,19 +105,92 @@ class HostFuture {
     )
         : req_{std::move(req)}, data_buffer_{std::move(data)} {}
 
-    ~HostFuture() noexcept = default;
+    /**
+     * @brief Destroy the future, leaking its buffer unless its completion was observed.
+     *
+     * UCX may still access the buffer of a request that is still in flight, e.g., a
+     * rendezvous send whose peer replies later.
+     */
+    ~HostFuture() noexcept {
+        if (!completed_) {
+            std::ignore = data_buffer_.release();
+        }
+    }
 
     HostFuture(HostFuture&&) = default;  ///< Movable.
     HostFuture(HostFuture&) = delete;  ///< Not copyable.
 
-    [[nodiscard]] bool completed() const {
-        return req_->isCompleted();
+    /**
+     * @brief Check whether the request completed.
+     *
+     * @return Whether the request completed.
+     */
+    [[nodiscard]] bool completed() {
+        if (!completed_) {
+            completed_ = req_->isCompleted();
+        }
+        return completed_;
     }
 
   private:
     std::shared_ptr<::ucxx::Request>
         req_;  ///< The UCXX request associated with the operation.
     std::unique_ptr<std::vector<std::uint8_t>> data_buffer_;  ///< The data buffer.
+    bool completed_{false};  ///< Whether the completion was observed.
+};
+
+/**
+ * @brief Leaks buffers that a request may still access if the scope is left by an
+ * exception.
+ */
+class LeakOnUnwind {
+  public:
+    /**
+     * @brief Guard a buffer.
+     *
+     * @param buffer The buffer to leak on unwinding.
+     */
+    explicit LeakOnUnwind(std::unique_ptr<std::vector<std::uint8_t>>& buffer)
+        : buffers_{&buffer} {}
+
+    /**
+     * @brief Guard several buffers.
+     *
+     * @param buffers The buffers to leak on unwinding.
+     */
+    explicit LeakOnUnwind(
+        std::vector<std::unique_ptr<std::vector<std::uint8_t>>>& buffers
+    )
+        : buffers_{&buffers} {}
+
+    LeakOnUnwind(LeakOnUnwind const&) = delete;
+    LeakOnUnwind& operator=(LeakOnUnwind const&) = delete;
+
+    ~LeakOnUnwind() noexcept {
+        if (std::uncaught_exceptions() <= exceptions_) {
+            return;
+        }
+        std::visit(
+            overloaded{
+                [](std::unique_ptr<std::vector<std::uint8_t>>* buffer) {
+                    std::ignore = buffer->release();
+                },
+                [](std::vector<std::unique_ptr<std::vector<std::uint8_t>>>* buffers) {
+                    for (auto& buffer : *buffers) {
+                        std::ignore = buffer.release();
+                    }
+                }
+            },
+            buffers_
+        );
+    }
+
+  private:
+    std::variant<
+        std::unique_ptr<std::vector<std::uint8_t>>*,
+        std::vector<std::unique_ptr<std::vector<std::uint8_t>>>*>
+        buffers_;
+    int exceptions_{std::uncaught_exceptions()};
 };
 
 void encode(void* dest, void const* src, std::size_t bytes, std::size_t& offset);
@@ -182,6 +255,7 @@ class SharedResources {
     bool abort_handler_cleared_{false};
     /// @brief Whether `release_endpoints()` was called, protected by `endpoints_mutex_`.
     bool endpoints_released_{false};
+    bool owns_worker_;  ///< Whether rapidsmpf created `worker_`.
 
   public:
     /**
@@ -239,13 +313,16 @@ class SharedResources {
      * Construct UCXX shared resources, assigning the proper rank 0 for root,
      * other ranks must call `set_rank()` at the appropriate time.
      *
-     * @param worker The UCXX worker, or nullptr to create one internally.
+     * @param worker The UCXX worker.
+     * @param owns_worker Whether rapidsmpf created the worker, as opposed to the
+     * caller.
      * @param root Whether the rank is the root rank.
      * @param nranks The number of ranks requested for the cluster.
      * @param options Configuration options.
      */
     SharedResources(
         std::shared_ptr<::ucxx::Worker> worker,
+        bool owns_worker,
         bool root,
         Rank nranks,
         config::Options options
@@ -253,6 +330,7 @@ class SharedResources {
         : worker_{std::move(worker)},
           rank_{Rank(root ? 0 : -1)},
           nranks_{nranks},
+          owns_worker_{owns_worker},
           logger{Logger::from_options(options)},
           options{std::move(options)} {}
 
@@ -317,6 +395,15 @@ class SharedResources {
     [[nodiscard]] Rank get_next_worker_rank() {
         RAPIDSMPF_EXPECTS(rank_ == 0, "This method can only be called by rank 0");
         return next_rank_++;
+    }
+
+    /**
+     * @brief Whether rapidsmpf created the worker, as opposed to the caller.
+     *
+     * @return Whether rapidsmpf created the worker.
+     */
+    [[nodiscard]] bool owns_worker() const noexcept {
+        return owns_worker_;
     }
 
     /**
@@ -500,7 +587,11 @@ class SharedResources {
             std::swap(futures, futures_);
         }
         // Destroyed here, outside the locks: the requests first, since they hold
-        // their endpoints.
+        // their endpoints. Observing the completion first frees the buffers of the
+        // completed ones, the others are leaked, see `~HostFuture()`.
+        for (auto& future : futures) {
+            std::ignore = future->completed();
+        }
         futures.clear();
         endpoints.clear();
         rank_to_endpoint.clear();
@@ -602,6 +693,7 @@ class SharedResources {
             );
             bufs.push_back(std::move(packed));
         }
+        LeakOnUnwind leak_on_unwind{bufs};
         while (std::ranges::any_of(reqs, [](auto const& r) { return !r->isCompleted(); }))
         {
             progress_worker();
@@ -689,7 +781,7 @@ class SharedResources {
 
     void clear_completed_futures() {
         std::lock_guard<std::mutex> lock(futures_mutex_);
-        std::erase_if(futures_, [](std::unique_ptr<HostFuture> const& element) {
+        std::erase_if(futures_, [](std::unique_ptr<HostFuture>& element) {
             return element->completed();
         });
     }
@@ -1332,7 +1424,7 @@ std::unique_ptr<rapidsmpf::ucxx::InitializedRank> init(
             worker = created_worker = create_worker();
         }
         auto shared_resources = std::make_shared<rapidsmpf::ucxx::SharedResources>(
-            worker, false, nranks, std::move(options)
+            worker, created_worker != nullptr, false, nranks, std::move(options)
         );
         // A worker passed by the caller is kept alive by it, only stop our own.
         ProgressThreadStopGuard stop_progress_thread_on_error{created_worker};
@@ -1396,6 +1488,7 @@ std::unique_ptr<rapidsmpf::ucxx::InitializedRank> init(
                                 shared_resources->get_control_callback_info()
                             )
                             .build();
+                    LeakOnUnwind leak_on_unwind{packed_listener_address_rank};
                     while (!listener_address_req->isCompleted())
                         shared_resources->progress_worker();
 
@@ -1438,6 +1531,7 @@ std::unique_ptr<rapidsmpf::ucxx::InitializedRank> init(
                     )
                     .receiverCallbackInfo(shared_resources->get_control_callback_info())
                     .build();
+            LeakOnUnwind leak_on_unwind{packed_listener_address};
             while (!req->isCompleted())
                 shared_resources->progress_worker();
         }
@@ -1449,7 +1543,7 @@ std::unique_ptr<rapidsmpf::ucxx::InitializedRank> init(
             worker = created_worker = create_worker();
         }
         auto shared_resources = std::make_shared<rapidsmpf::ucxx::SharedResources>(
-            worker, true, nranks, std::move(options)
+            worker, created_worker != nullptr, true, nranks, std::move(options)
         );
         // A worker passed by the caller is kept alive by it, only stop our own.
         ProgressThreadStopGuard stop_progress_thread_on_error{created_worker};
@@ -1661,9 +1755,12 @@ std::pair<std::unique_ptr<std::vector<std::uint8_t>>, Rank> UCXX::recv_any(Tag t
     auto req = shared_resources_->get_worker()
                    ->tagRecvWithHandleBuilder(msg->data(), probe)
                    .build();
-
-    while (!req->isCompleted()) {
-        progress_worker();
+    {
+        LeakOnUnwind leak_on_unwind{msg};
+        while (!req->isCompleted()) {
+            throw_if_aborted();
+            progress_worker();
+        }
     }
     req->checkError();
 
@@ -1688,9 +1785,12 @@ std::unique_ptr<std::vector<std::uint8_t>> UCXX::recv_from(Rank src, Tag tag) {
     auto req = shared_resources_->get_worker()
                    ->tagRecvWithHandleBuilder(msg->data(), probe)
                    .build();
-
-    while (!req->isCompleted()) {
-        progress_worker();
+    {
+        LeakOnUnwind leak_on_unwind{msg};
+        while (!req->isCompleted()) {
+            throw_if_aborted();
+            progress_worker();
+        }
     }
     req->checkError();
 
@@ -2036,15 +2136,25 @@ UCXX::~UCXX() noexcept {
         [this] { shared_resources_->cancel_inflight_requests(cancel_inflight_period); },
         [this] { shared_resources_->progress_worker(); }
     );
-    // Release every endpoint while the worker's progress thread runs, so that
-    // destroying an endpoint doesn't wait for its close. Without endpoint error handling
-    // (see #140 and #141), only a flush-mode close is possible, which over TCP needs the
-    // peer to progress its worker. A peer that is alive but no longer progresses, e.g.,
-    // because it leaked in-flight communication, would block it forever. Destroying the
-    // worker afterwards force-closes the endpoints whose close didn't complete.
+    // Release every endpoint while the worker's progress thread runs. Without endpoint
+    // error handling (see #140 and #141), only a flush-mode close is possible, which
+    // over TCP needs the peer to progress its worker, and a peer that no longer
+    // progresses, e.g., because it leaked in-flight communication, blocks it forever.
+    // `::ucxx::Endpoint::closeBlocking()`, which destroying an endpoint calls, only
+    // returns without waiting for the close when the worker runs a progress thread.
+    // Without one, it progresses the worker until the close completes, which we can't
+    // bound from here. Destroying the worker afterwards force-closes the endpoints
+    // whose close didn't complete.
+    //
+    // A worker created by rapidsmpf without a progress thread, i.e., in polling mode,
+    // gets one for the teardown. A caller's worker is left alone, since starting a
+    // thread would also replace its start callback.
+    //
+    // TODO: Drop the teardown progress thread once UCXX bounds the wait of
+    // `closeBlocking()` without a progress thread.
     auto worker = shared_resources_->get_worker();
     try {
-        if (!worker->isProgressThreadRunning()) {
+        if (shared_resources_->owns_worker() && !worker->isProgressThreadRunning()) {
             worker->setProgressThreadStartCallback(create_cuda_context_callback);
             worker->startProgressThread(true);
         }
@@ -2088,8 +2198,9 @@ std::shared_ptr<UCXX> UCXX::split() {
 
     // Create new shared resources with nranks=1. We pass the parent's options
     // along so that the new communicator can also be split later.
-    auto shared_resources =
-        std::make_shared<SharedResources>(worker, true, 1, shared_resources_->options);
+    auto shared_resources = std::make_shared<SharedResources>(
+        worker, true, true, 1, shared_resources_->options
+    );
     ProgressThreadStopGuard stop_progress_thread_on_error{worker};
 
     // Create listener
