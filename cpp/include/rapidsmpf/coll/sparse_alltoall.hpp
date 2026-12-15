@@ -17,7 +17,7 @@
 
 #include <rapidsmpf/coll/utils.hpp>
 #include <rapidsmpf/communicator/communicator.hpp>
-#include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/routed.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
 #include <rapidsmpf/memory/spill_manager.hpp>
@@ -72,6 +72,8 @@ class SparseAlltoall {
      * the other ranks are not notified. Those that need data from this rank block in
      * `wait` until its timeout, if one is given, and destroying their unfinished
      * collective blocks forever, since it waits for its progress function to finish.
+     * Calling `Communicator::abort()` on the failed rank makes the collective fail on all
+     * ranks instead, which also lets them destroy it.
      *
      * @note The caller promises that inserted buffers are stream-ordered with respect
      * to their own stream, and extracted buffers are likewise guaranteed to be stream-
@@ -186,9 +188,13 @@ class SparseAlltoall {
      * @param mem_type The memory type to spill from.
      * @param amount The amount of memory to spill, in bytes.
      *
+     * @param recorder Records each spill performed, stamped with the cause of the
+     * request.
      * @return The amount of memory actually spilled.
      */
-    std::size_t spill(std::size_t amount, MemoryType mem_type);
+    std::size_t spill(
+        std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
+    );
 
     /// @brief Send all ready messages.
     void send_ready_messages();
@@ -214,7 +220,7 @@ class SparseAlltoall {
     /// @brief Received chunks per source rank, spillable.
     std::unordered_map<Rank, detail::PostBox> received_;
     /// @brief Exchange used for communication.
-    std::unique_ptr<communicator::MetadataPayloadExchange> exchange_;
+    std::unique_ptr<communicator::RoutedMetadataPayloadExchange> exchange_;
     std::function<void()> finished_callback_;
     ProgressThread::FunctionID function_id_;
     SpillManager::SpillFunctionID spill_function_id_{};  ///< Function ID for spilling

@@ -99,7 +99,9 @@ cdef class Collective:
         :attr:`~rapidsmpf.communicator.communicator.Communicator.aborted`).
         A failure is only reported on the rank where it happened: the other
         ranks are not notified, and their ``aclose()`` may then wait forever for
-        data from this rank.
+        data from this rank. Calling
+        :meth:`~rapidsmpf.communicator.communicator.Communicator.abort` on the
+        failed rank makes the collective fail on all ranks instead.
 
         Raises
         ------

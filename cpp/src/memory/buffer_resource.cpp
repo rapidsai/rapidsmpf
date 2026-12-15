@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <optional>
 #include <ranges>
@@ -25,13 +26,14 @@
 #include <rapidsmpf/memory/host_buffer.hpp>
 #include <rapidsmpf/memory/host_memory_resource.hpp>
 #include <rapidsmpf/memory/resource_types.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/stream_ordered_timing.hpp>
 #include <rapidsmpf/utils/string.hpp>
 
 namespace rapidsmpf {
 
 BufferResource::BufferResource(
-    cuda::mr::any_resource<cuda::mr::device_accessible> device_mr,
+    cuda::mr::any_device_resource device_mr,
     std::optional<PinnedMemoryResource> pinned_mr,
     std::unordered_map<MemoryType, std::int64_t> memory_limits,
     std::optional<Duration> periodic_spill_check,
@@ -40,7 +42,8 @@ BufferResource::BufferResource(
     std::shared_ptr<DiskResource> disk_resource,
     Duration memory_reserve_timeout,
     AllowOverbooking allow_overbooking_by_default,
-    std::size_t max_reservation_events
+    std::size_t max_reservation_events,
+    std::size_t max_spill_events
 )
     : owning_mr_{std::move(device_mr)},
       pinned_mr_{std::move(pinned_mr)},
@@ -51,7 +54,8 @@ BufferResource::BufferResource(
       statistics_{std::move(statistics)},
       memory_reserve_timeout_{memory_reserve_timeout},
       allow_overbooking_by_default_{allow_overbooking_by_default},
-      max_reservation_events_{max_reservation_events} {
+      max_reservation_events_{max_reservation_events},
+      max_spill_events_{max_spill_events} {
     // Default every limit to unlimited, then apply caller overrides.
     for (auto& limit : memory_limits_) {
         limit.store(std::numeric_limits<std::int64_t>::max(), std::memory_order_relaxed);
@@ -66,7 +70,7 @@ BufferResource::BufferResource(
 }
 
 std::shared_ptr<BufferResource> BufferResource::create(
-    cuda::mr::any_resource<cuda::mr::device_accessible> device_mr,
+    cuda::mr::any_device_resource device_mr,
     std::optional<PinnedPoolProperties> pinned_pool_properties,
     std::unordered_map<MemoryType, std::int64_t> memory_limits,
     std::optional<Duration> periodic_spill_check,
@@ -75,7 +79,8 @@ std::shared_ptr<BufferResource> BufferResource::create(
     std::optional<std::filesystem::path> spill_directory,
     Duration memory_reserve_timeout,
     AllowOverbooking allow_overbooking_by_default,
-    std::size_t max_reservation_events
+    std::size_t max_reservation_events,
+    std::size_t max_spill_events
 ) {
     std::optional<PinnedMemoryResource> pinned_mr;
     if (pinned_pool_properties.has_value()) {
@@ -111,7 +116,8 @@ std::shared_ptr<BufferResource> BufferResource::create(
         std::move(disk_res),
         memory_reserve_timeout,
         allow_overbooking_by_default,
-        max_reservation_events
+        max_reservation_events,
+        max_spill_events
     }};
 
     // Install the back-reference on the owned resources *after* construction so
@@ -133,7 +139,7 @@ std::shared_ptr<BufferResource> BufferResource::create(
 }
 
 std::shared_ptr<BufferResource> BufferResource::from_options(
-    cuda::mr::any_resource<cuda::mr::device_accessible> mr,
+    cuda::mr::any_device_resource mr,
     config::Options options,
     std::shared_ptr<Statistics> statistics
 ) {
@@ -149,7 +155,8 @@ std::shared_ptr<BufferResource> BufferResource::from_options(
         spill_dir_from_options(options),
         memory_reserve_timeout_from_options(options),
         allow_overbooking_by_default_from_options(options),
-        max_reservation_events_from_options(options)
+        max_reservation_events_from_options(options),
+        max_spill_events_from_options(options)
     );
 }
 
@@ -199,15 +206,15 @@ void BufferResource::set_memory_limit(MemoryType mem_type, std::int64_t limit) n
     );
 }
 
-rmm::device_async_resource_ref BufferResource::device_mr() noexcept {
-    return rmm::device_async_resource_ref{owning_mr_};
+cuda::mr::device_resource_ref BufferResource::device_mr() noexcept {
+    return cuda::mr::device_resource_ref{owning_mr_};
 }
 
 RmmResourceAdaptor& BufferResource::device_mr_adaptor() noexcept {
     return owning_mr_;
 }
 
-rmm::host_async_resource_ref BufferResource::host_mr() noexcept {
+cuda::mr::host_resource_ref BufferResource::host_mr() noexcept {
     return host_mr_;
 }
 
@@ -215,7 +222,7 @@ HostMemoryResource& BufferResource::host_mr_adaptor() noexcept {
     return host_mr_;
 }
 
-rmm::host_device_async_resource_ref BufferResource::pinned_mr() {
+cuda::mr::host_device_resource_ref BufferResource::pinned_mr() {
     RAPIDSMPF_EXPECTS(
         pinned_mr_, "no pinned memory resource is available", std::invalid_argument
     );
@@ -306,7 +313,11 @@ MemoryReservation BufferResource::reserve_device_memory_and_spill(
         // With a headroom of zero, `deficit` is the overbooking still outstanding
         // once the spill lock is held. All of it is spilled, but this call is judged
         // only on its own share.
-        auto const [deficit, spilled] = spill_manager_.spill_to_make_headroom();
+        auto const [deficit, spilled] = spill_manager_.spill_to_make_headroom(
+            0,
+            MemoryType::DEVICE,
+            {.reason = SpillReason::DEVICE_RESERVATION, .trigger = reservation_context}
+        );
         RAPIDSMPF_EXPECTS(
             allow_overbooking == AllowOverbooking::YES
                 || spilled >= std::min(own_overbooking, deficit),
@@ -535,7 +546,20 @@ std::unique_ptr<Buffer> BufferResource::ensure_memory_type(
             )
                 .first;
     }
-    return move(std::move(buffer), *res);
+    if (res->mem_type() != MemoryType::DEVICE) {
+        return move(std::move(buffer), *res);
+    }
+
+    auto const source = buffer->mem_type();
+    auto const start = std::chrono::steady_clock::now();
+    auto staged = move(std::move(buffer), *res);
+    SpillRecorder{*this, {.trigger = reservation_context}}.record({
+        .source_type = source,
+        .destination_type = MemoryType::DEVICE,
+        .bytes = staged->size,
+        .start = start,
+    });
+    return staged;
 }
 
 std::unique_ptr<rmm::device_buffer> BufferResource::move_to_device_buffer(
@@ -639,18 +663,28 @@ AllowOverbooking allow_overbooking_by_default_from_options(config::Options optio
                : AllowOverbooking::NO;
 }
 
-std::size_t max_reservation_events_from_options(config::Options options) {
-    return options.get<std::size_t>("max_reservation_events", [](auto const& s) {
+namespace {
+std::size_t non_negative_option(config::Options& options, std::string const& key) {
+    return options.get<std::size_t>(key, [key](auto const& s) {
         // Parse as signed so that a negative value is rejected instead of wrapping
         // around to an effectively unlimited cap.
         auto const value = parse_string<std::int64_t>(s);
         RAPIDSMPF_EXPECTS(
             value >= 0,
-            "The `max_reservation_events` option must not be negative",
+            "The `" + key + "` option must not be negative",
             std::invalid_argument
         );
         return static_cast<std::size_t>(value);
     });
+}
+}  // namespace
+
+std::size_t max_reservation_events_from_options(config::Options options) {
+    return non_negative_option(options, "max_reservation_events");
+}
+
+std::size_t max_spill_events_from_options(config::Options options) {
+    return non_negative_option(options, "max_spill_events");
 }
 
 }  // namespace rapidsmpf

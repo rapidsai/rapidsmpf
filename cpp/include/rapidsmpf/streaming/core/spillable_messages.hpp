@@ -160,12 +160,17 @@ class SpillableMessages {
      *
      * @param mid Message identifier. If the message does not exist, zero is returned.
      * @param br Buffer resource used for allocations during the spill operation.
+     * @param recorder Records each spill performed, stamped with the cause of the
+     * request.
      * @param mem_type The memory type to spill from.
      * @return Number of bytes released from @p mem_type (0 if nothing was spilled, e.g.
      * when no target has room).
      */
     [[nodiscard]] std::size_t spill(
-        MessageId mid, BufferResource* br, MemoryType mem_type = MemoryType::DEVICE
+        MessageId mid,
+        BufferResource* br,
+        SpillRecorder const& recorder,
+        MemoryType mem_type = MemoryType::DEVICE
     ) const;
 
     /**
@@ -179,13 +184,18 @@ class SpillableMessages {
      * @param br Buffer resource used for spill allocations.
      * @param amount Target number of bytes to spill.
      * @param mem_type The memory type to spill from.
+     * @param recorder Records each spill performed, stamped with the cause of the
+     * request.
      * @return The total number of bytes actually spilled.
      *
      * @todo Support additional spilling strategies (e.g., size-based or
      * priority-based).
      */
     [[nodiscard]] std::size_t try_spill(
-        BufferResource* br, std::size_t amount, MemoryType mem_type
+        BufferResource* br,
+        std::size_t amount,
+        MemoryType mem_type,
+        SpillRecorder const& recorder
     ) const;
 
     /**

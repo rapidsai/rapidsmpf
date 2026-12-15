@@ -38,10 +38,13 @@ void Channel::OwnedId::reset() noexcept {
     }
 }
 
-coro::task<bool> Channel::send(Message msg) {
+coro::task<bool> Channel::send(Message msg, ReservationContext reservation_context) {
     RAPIDSMPF_EXPECTS(!msg.empty(), "message cannot be empty");
     metrics_.record_send(msg);
-    auto result = co_await rb_.produce(OwnedId{sm_.get(), sm_->insert(std::move(msg))});
+    auto const id = reservation_context.is_attributed()
+                        ? sm_->insert(std::move(msg), reservation_context)
+                        : sm_->insert(std::move(msg));
+    auto result = co_await rb_.produce(OwnedId{sm_.get(), id});
     co_return result == coro::ring_buffer_result::produce::produced;
 }
 
