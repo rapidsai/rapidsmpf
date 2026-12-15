@@ -180,13 +180,12 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * @param allow_overbooking_by_default Overbooking policy for reservation requests
      * that don't specify one. See `allow_overbooking_by_default_from_options()`.
      * @param max_reservation_events Maximum number of reservation events retained
-     * between drains while recording. Further events are dropped and counted in
-     * `MemoryEventBatch::dropped_reservation_event_count`. See
+     * between drains while recording. Further events are dropped and reflected in
+     * the drained batch's dropped reservation event count. See
      * `max_reservation_events_from_options()`.
      * @param max_spill_events Maximum number of spill events retained between drains
-     * while recording. Further events are dropped and counted in
-     * `MemoryEventBatch::dropped_spill_event_count`. See
-     * `max_spill_events_from_options()`.
+     * while recording. Further events are dropped and reflected in the drained
+     * batch's dropped spill event count. See `max_spill_events_from_options()`.
      * @return A newly constructed `BufferResource` owned by `std::shared_ptr`.
      * @throws std::runtime_error if `pinned_pool_properties` has a value but pinned
      * host memory is not supported on this system.
@@ -410,22 +409,44 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * Events are retained until they are drained or recording is stopped, but at most
      * `max_reservation_events()` reservation events and `max_spill_events()` spill
      * events are retained at a time. Once that many of a kind are held, further events
-     * of that kind are dropped and counted in `MemoryEventBatch` until the next drain
-     * frees space.
+     * of that kind are dropped and counted until a drain of that kind frees space.
      *
      * @throws std::logic_error if recording is already active.
      */
     void start_memory_event_recording();
 
     /**
-     * @brief Atomically detach and return the events recorded so far.
+     * @brief Atomically drain buffered reservation and spill events.
      *
-     * Recording remains active. Returns an empty batch if recording is disabled
-     * or no events have occurred since the previous drain.
+     * Resets both drop counts. Recording remains active. Returns an empty batch
+     * if recording is disabled.
      *
-     * @returns The events recorded since the previous drain.
+     * @returns The remaining events and drop count for each event kind.
      */
     [[nodiscard]] MemoryEventBatch drain_memory_events();
+
+    /**
+     * @brief Atomically drain buffered reservation events.
+     *
+     * Resets only the reservation drop count. Recording remains active, and
+     * buffered spill events and their drop count are unchanged. Releases may
+     * refer to reservations returned by an earlier drain in the same session.
+     *
+     * @returns The buffered reservation events and drop count, or an empty batch
+     * if recording is disabled.
+     */
+    [[nodiscard]] ReservationEventBatch drain_reservation_events();
+
+    /**
+     * @brief Atomically drain buffered spill and device unspill events.
+     *
+     * Resets only the spill drop count. Recording remains active, and buffered
+     * reservation events and their drop count are unchanged.
+     *
+     * @returns The buffered spill events and drop count, or an empty batch if recording
+     * is disabled.
+     */
+    [[nodiscard]] SpillEventBatch drain_spill_events();
 
     /**
      * @brief Disable recording and atomically return the final event batch.
