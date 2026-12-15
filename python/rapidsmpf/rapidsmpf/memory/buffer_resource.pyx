@@ -22,43 +22,14 @@ from rmm.pylibrmm.stream cimport Stream
 
 from rapidsmpf.utils.memory import check_reservation_size
 
-from rmm.librmm.memory_resource cimport any_device_resource
-from rmm.librmm.memory_resource cimport \
-    device_resource_ref as rmm_device_resource_ref
+from rmm.librmm.memory_resource cimport (any_device_resource,
+                                         device_resource_ref,
+                                         make_device_async_resource_ref)
 from rmm.pylibrmm.cuda_stream_pool cimport CudaStreamPool
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
-from rapidsmpf._detail.memory_resource cimport make_any_device_resource
-from rapidsmpf.memory.buffer cimport Buffer, cpp_Buffer
-from rapidsmpf.memory.reservation_events cimport (ReservationContext,
-                                                  cpp_ReservationContext,
-                                                  unwrap_reservation_context)
-
-
-cdef extern from *:
-    """
-    #include <cuda/memory_resource>
-
-    // Construct RMM's device_resource_ref from an owning any_resource.
-    // The free template in RMM only declares overloads for concrete RMM
-    // types, this overload covers `cuda::mr::any_device_resource`.
-    std::optional<cython_device_async_resource_ref>
-    cpp_make_device_async_resource_ref_from_any(
-        cuda::mr::any_device_resource& mr
-    ) {
-        // `cython_device_async_resource_ref` is declared inline in RMM's
-        // `librmm/memory_resource.pxd`.
-        return std::optional<cython_device_async_resource_ref>(
-            cuda::mr::device_resource_ref(mr)
-        );
-    }
-    """
-    optional[rmm_device_resource_ref] cpp_make_device_async_resource_ref_from_any(
-        any_device_resource&
-    ) except +ex_handler
-
-
 from rapidsmpf._detail.exception_handling cimport ex_handler
+from rapidsmpf.memory.buffer cimport Buffer, cpp_Buffer
 from rapidsmpf.memory.host_memory_resource cimport (HostMemoryResource,
                                                     cpp_HostMemoryResource)
 from rapidsmpf.memory.memory_reservation cimport MemoryReservation
@@ -66,13 +37,22 @@ from rapidsmpf.memory.pinned_memory_resource cimport (
     PinnedMemoryResource, cpp_PinnedMemoryResource, cpp_PinnedPoolProperties,
     create_pinned_pool_properties_from_cpp,
     pinned_pool_properties_from_options)
+from rapidsmpf.memory.reservation_events cimport (ReservationContext,
+                                                  cpp_ReservationContext,
+                                                  unwrap_reservation_context)
 from rapidsmpf.rmm_resource_adaptor cimport RmmResourceAdaptor
 from rapidsmpf.statistics cimport Statistics
 
 
 cdef extern from * nogil:
     """
+    #include <cuda/memory_resource>
+
     namespace {
+    cuda::mr::any_device_resource cpp_br_device_mr(rapidsmpf::BufferResource& br) {
+        return br.device_mr();
+    }
+
     // Copy the `HostMemoryResource` behind `br->host_mr()`. The copy promotes the
     // resource's back-reference, so the result keeps `br` alive.
     std::optional<rapidsmpf::HostMemoryResource>
@@ -127,6 +107,10 @@ cdef extern from * nogil:
 
     }  // namespace
     """
+    any_device_resource cpp_br_device_mr(cpp_BufferResource&) except +ex_handler
+    optional[device_resource_ref] make_device_async_resource_ref(
+        any_device_resource&
+    ) except +ex_handler
     optional[cpp_HostMemoryResource] cpp_br_host_mr(
         cpp_BufferResource&
     ) except +ex_handler
@@ -792,7 +776,7 @@ cdef class BufferResource:
         """
         cdef optional[any_device_resource] mr
         with nogil:
-            mr = make_any_device_resource(deref(self._handle).device_mr())
+            mr = cpp_br_device_mr(deref(self._handle))
         return OwningDeviceMemoryResource._create(mr.value())
 
     cpdef RmmResourceAdaptor device_mr_adaptor(self):
@@ -1592,5 +1576,5 @@ cdef class OwningDeviceMemoryResource(DeviceMemoryResource):
         # Owning storage for the underlying CCCL resource. The base class's
         # `c_ref` is a non-owning view into `c_obj`.
         self.c_obj = resource
-        self.c_ref = cpp_make_device_async_resource_ref_from_any(self.c_obj)
+        self.c_ref = make_device_async_resource_ref(self.c_obj)
         return self
