@@ -599,6 +599,13 @@ SpillManager& BufferResource::spill_manager() {
     return spill_manager_;
 }
 
+CopyWorker& BufferResource::copy_worker() {
+    std::call_once(copy_worker_once_, [this] {
+        copy_worker_ = std::make_unique<CopyWorker>();
+    });
+    return *copy_worker_;
+}
+
 std::shared_ptr<Statistics> BufferResource::statistics() const noexcept {
     return statistics_;
 }

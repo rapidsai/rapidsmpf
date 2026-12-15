@@ -28,6 +28,7 @@
 #include <rapidsmpf/disk/disk_resource.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
+#include <rapidsmpf/memory/copy_worker.hpp>
 #include <rapidsmpf/memory/host_memory_resource.hpp>
 #include <rapidsmpf/memory/memory_events.hpp>
 #include <rapidsmpf/memory/memory_reservation.hpp>
@@ -801,6 +802,20 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     SpillManager& spill_manager();
 
     /**
+     * @brief Get the copy worker shared by all users of this buffer resource.
+     *
+     * The worker and its thread are created on the first call, and its jobs run with the
+     * CUDA device that is current on the thread making that call. May be called from any
+     * thread.
+     *
+     * @return Reference to the copy worker.
+     *
+     * @throws rapidsmpf::cuda_error If the worker is created and the current CUDA device
+     * can't be queried.
+     */
+    CopyWorker& copy_worker();
+
+    /**
      * @brief Gets a shared pointer to the statistics associated with this buffer
      * resource.
      *
@@ -926,6 +941,9 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     std::mutex recording_mutex_;
     std::atomic<bool> recording_enabled_{false};
     std::uint64_t next_recording_session_id_{1};
+
+    std::once_flag copy_worker_once_;
+    std::unique_ptr<CopyWorker> copy_worker_;
 };
 
 static_assert(StatisticsProvider<BufferResource>);

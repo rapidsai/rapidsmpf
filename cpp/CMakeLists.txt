@@ -205,6 +205,7 @@ add_library(
   src/memory/scoped_memory_record.cpp
   src/memory/spill.cpp
   src/memory/spill_manager.cpp
+  src/memory/copy_worker.cpp
   src/disk/disk_resource.cpp
   src/disk/disk_buffer.cpp
   src/pausable_thread_loop.cpp

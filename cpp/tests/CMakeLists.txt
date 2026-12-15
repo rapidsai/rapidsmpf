@@ -105,6 +105,7 @@ target_sources(
           test_spill_events.cpp
           test_spill_manager.cpp
           test_spilling.cpp
+          test_copy_worker.cpp
           test_statistics.cpp
           test_stream_ordered_timing.cpp
           test_system_info.cpp
