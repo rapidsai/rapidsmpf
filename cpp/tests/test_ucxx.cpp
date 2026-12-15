@@ -204,11 +204,12 @@ void stop_progressing_rank_1(
 constexpr auto teardown_bound = std::chrono::seconds{3};
 
 TEST(UCXXTeardownTest, DoesNotWaitForPeerThatStoppedProgressing) {
+    // Declared first, so that it also covers destroying the communicator.
+    Watchdog watchdog{std::chrono::seconds{60}};
     auto comm = new_tcp_comm();
     if (comm == nullptr || comm->nranks() < 2) {
         GTEST_SKIP() << "Requires a dedicated communicator with at least 2 ranks";
     }
-    Watchdog watchdog{std::chrono::seconds{60}};
     auto const rank = comm->rank();
     stop_progressing_rank_1(comm, teardown_bound);
     GlobalEnvironment->barrier();
@@ -217,8 +218,8 @@ TEST(UCXXTeardownTest, DoesNotWaitForPeerThatStoppedProgressing) {
         expect_bounded_teardown(comm, teardown_bound);
     }
     GlobalEnvironment->barrier();
-    // The other ranks close their endpoints to rank 1 and to rank 0, which must not
-    // have become a peer that no longer progresses either.
+    // The other ranks close their endpoint to rank 0, which must not have become a
+    // peer that no longer progresses either.
     if (rank > 1) {
         expect_bounded_teardown(comm, teardown_bound);
     }
@@ -226,11 +227,12 @@ TEST(UCXXTeardownTest, DoesNotWaitForPeerThatStoppedProgressing) {
 }
 
 TEST(UCXXTeardownTest, CompletedFutureOutlivesCommunicator) {
+    // Declared first, so that it also covers destroying the communicator.
+    Watchdog watchdog{std::chrono::seconds{60}};
     auto comm = new_tcp_comm();
     if (comm == nullptr || comm->nranks() < 2) {
         GTEST_SKIP() << "Requires a dedicated communicator with at least 2 ranks";
     }
-    Watchdog watchdog{std::chrono::seconds{60}};
     auto const rank = comm->rank();
     // Rank 0 completes a send to rank 1 and a receive from rank 1 that fails, because
     // the message doesn't fit, and keeps both futures.

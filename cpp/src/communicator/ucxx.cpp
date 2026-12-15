@@ -16,6 +16,7 @@
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <ucxx/request.h>
@@ -255,6 +256,8 @@ class SharedResources {
     bool abort_handler_cleared_{false};
     /// @brief Whether `release_endpoints()` was called, protected by `endpoints_mutex_`.
     bool endpoints_released_{false};
+    /// @brief Whether `release_endpoints()` was called, protected by `futures_mutex_`.
+    bool futures_released_{false};
     bool owns_worker_;  ///< Whether rapidsmpf created `worker_`.
 
   public:
@@ -584,6 +587,7 @@ class SharedResources {
         }
         {
             std::lock_guard<std::mutex> lock(futures_mutex_);
+            futures_released_ = true;
             std::swap(futures, futures_);
         }
         // Destroyed here, outside the locks: the requests first, since they hold
@@ -631,8 +635,17 @@ class SharedResources {
      * @param future The future to add.
      */
     void add_future(std::unique_ptr<HostFuture> future) {
-        std::lock_guard<std::mutex> lock(futures_mutex_);
-        futures_.push_back(std::move(future));
+        {
+            std::lock_guard<std::mutex> lock(futures_mutex_);
+            if (!futures_released_) {
+                futures_.push_back(std::move(future));
+                return;
+            }
+        }
+        // After `release_endpoints()`, e.g., from a late control callback on the
+        // progress thread: destroyed here, while the progress thread still runs.
+        // Observing the completion first frees the buffer of a completed request.
+        std::ignore = future->completed();
     }
 
     /**
@@ -657,6 +670,7 @@ class SharedResources {
         // Format: [ControlMessage][count][addr1_size][addr1]...[addrN_size][addrN]
         std::vector<std::shared_ptr<::ucxx::Request>> reqs;
         std::vector<std::unique_ptr<std::vector<std::uint8_t>>> bufs;
+        LeakOnUnwind leak_on_unwind{bufs};
         for (auto& [dst, ep] : rank_to_endpoint_) {
             if (dst == 0) {
                 continue;
@@ -686,14 +700,13 @@ class SharedResources {
                 listener_address_pack_into(addr, packed->data(), off);
             }
 
-            reqs.push_back(
-                ep->amSendBuilder(packed->data(), packed->size(), UCS_MEMORY_TYPE_HOST)
-                    .receiverCallbackInfo(control_callback_info_)
-                    .build()
-            );
+            // Stored before the send is submitted, so that it's leaked on unwinding.
             bufs.push_back(std::move(packed));
+            auto const& buf = *bufs.back();
+            reqs.push_back(ep->amSendBuilder(buf.data(), buf.size(), UCS_MEMORY_TYPE_HOST)
+                               .receiverCallbackInfo(control_callback_info_)
+                               .build());
         }
-        LeakOnUnwind leak_on_unwind{bufs};
         while (std::ranges::any_of(reqs, [](auto const& r) { return !r->isCompleted(); }))
         {
             progress_worker();
@@ -2147,8 +2160,10 @@ UCXX::~UCXX() noexcept {
     // whose close didn't complete.
     //
     // A worker created by rapidsmpf without a progress thread, i.e., in polling mode,
-    // gets one for the teardown. A caller's worker is left alone, since starting a
-    // thread would also replace its start callback.
+    // gets one for the teardown. No thread is started on a caller's worker, since that
+    // would also replace its start callback. An endpoint may then also be destroyed on
+    // the progress thread, e.g., by a request completing meanwhile, where
+    // `closeBlocking()` runs its callbacks inline and doesn't wait either.
     //
     // TODO: Drop the teardown progress thread once UCXX bounds the wait of
     // `closeBlocking()` without a progress thread.
@@ -2158,10 +2173,12 @@ UCXX::~UCXX() noexcept {
             worker->setProgressThreadStartCallback(create_cuda_context_callback);
             worker->startProgressThread(true);
         }
-    } catch (std::exception const& e) {
-        log->warn(
-            "failed to start the progress thread, the teardown may block: ", e.what()
-        );
+    } catch (...) {
+        try {
+            log->warn("failed to start the progress thread, the teardown may block");
+        } catch (...) {
+            // Logging failures are ignored.
+        }
     }
     try {
         {
@@ -2170,8 +2187,12 @@ UCXX::~UCXX() noexcept {
             abort_endpoints_.clear();
         }
         shared_resources_->release_endpoints();
-    } catch (std::exception const& e) {
-        log->warn("failed to release the endpoints, the teardown may block: ", e.what());
+    } catch (...) {
+        try {
+            log->warn("failed to release the endpoints, the teardown may block");
+        } catch (...) {
+            // Logging failures are ignored.
+        }
     }
     worker->stopProgressThread();
 }

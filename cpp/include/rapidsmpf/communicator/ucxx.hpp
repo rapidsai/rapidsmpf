@@ -185,7 +185,7 @@ class UCXX final : public Communicator {
          *
          * @throws ucxx::Error If the communication failed.
          */
-        bool observe_completion();
+        [[nodiscard]] bool observe_completion();
 
         std::shared_ptr<::ucxx::Request> req_;
         std::unique_ptr<Buffer> data_buffer_;
@@ -219,8 +219,9 @@ class UCXX final : public Communicator {
      *
      * Closes the endpoints to all ranks without waiting for the closes to complete,
      * which needs the worker's progress thread. A worker created by rapidsmpf without a
-     * progress thread gets one for the teardown. With a caller's worker without a
-     * progress thread, the teardown may wait for a peer that no longer progresses.
+     * progress thread gets one for the teardown. No thread is started on a caller's
+     * worker, so with a caller's worker without a progress thread, the teardown may wait
+     * for a peer that no longer progresses.
      *
      * Buffers that communication still in flight may access are leaked, not freed.
      */
