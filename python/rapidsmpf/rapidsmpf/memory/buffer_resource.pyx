@@ -22,8 +22,9 @@ from rmm.pylibrmm.stream cimport Stream
 
 from rapidsmpf.utils.memory import check_reservation_size
 
-from rmm.librmm.memory_resource cimport (any_device_resource,
-                                         device_async_resource_ref)
+from rmm.librmm.memory_resource cimport any_device_resource
+from rmm.librmm.memory_resource cimport \
+    device_resource_ref as rmm_device_resource_ref
 from rmm.pylibrmm.cuda_stream_pool cimport CudaStreamPool
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
@@ -38,7 +39,7 @@ cdef extern from *:
     """
     #include <cuda/memory_resource>
 
-    // Construct a device_async_resource_ref from an owning any_resource.
+    // Construct RMM's device_resource_ref from an owning any_resource.
     // The free template in RMM only declares overloads for concrete RMM
     // types, this overload covers `cuda::mr::any_device_resource`.
     std::optional<cython_device_async_resource_ref>
@@ -52,7 +53,7 @@ cdef extern from *:
         );
     }
     """
-    optional[device_async_resource_ref] cpp_make_device_async_resource_ref_from_any(
+    optional[rmm_device_resource_ref] cpp_make_device_async_resource_ref_from_any(
         any_device_resource&
     ) except +ex_handler
 
