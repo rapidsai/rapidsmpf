@@ -8,8 +8,6 @@
 
 #include <cuda/memory_resource>
 
-#include <rmm/resource_ref.hpp>
-
 #include <rapidsmpf/config.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/pinned_memory_resource.hpp>
