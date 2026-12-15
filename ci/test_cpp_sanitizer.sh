@@ -5,8 +5,8 @@
 set -euo pipefail
 
 # This script sets up the test environment and runs compute-sanitizer on librapidsmpf tests
-# Usage: ./test_cpp_sanitizer.sh [--use-published-packages] TOOL_NAME TEST_NAME [additional gtest args...]
-# Example: ./test_cpp_sanitizer.sh memcheck single_tests
+# Usage: ./test_cpp_sanitizer.sh [--use-published-packages] TOOL[,TOOL...] TEST_NAME [additional gtest args...]
+# Example: ./test_cpp_sanitizer.sh memcheck,racecheck,synccheck single_tests
 # Example: ./test_cpp_sanitizer.sh --use-published-packages racecheck single_tests
 
 use_published_packages=false
@@ -15,7 +15,7 @@ if [[ "${1:-}" == "--use-published-packages" ]]; then
   shift
 fi
 if [ $# -lt 2 ]; then
-  echo "Usage: $0 [--use-published-packages] TOOL_NAME TEST_NAME [additional gtest args...]" >&2
+  echo "Usage: $0 [--use-published-packages] TOOL[,TOOL...] TEST_NAME [additional gtest args...]" >&2
   exit 1
 fi
 

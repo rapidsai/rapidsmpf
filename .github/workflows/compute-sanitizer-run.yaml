@@ -1,12 +1,6 @@
 name: Compute Sanitizer Run
 
 on:
-  workflow_call:
-    inputs:
-      tool_name:
-        required: true
-        type: string
-        description: "Compute sanitizer tool to run (memcheck, racecheck, initcheck, synccheck)"
   workflow_dispatch:
     inputs:
       tool_name:
