@@ -71,7 +71,9 @@ class Route;
  * worker of the buffer resource (`BufferResource::copy_worker()`), not on the thread
  * calling `progress()`. A message to a peer waits until all earlier messages to that
  * peer have been sent, so a staged message delays the later messages to its peer, but
- * not the messages to other peers.
+ * not the messages to other peers. The worker runs one copy at a time for all users of
+ * the buffer resource, so a slow copy, such as a large disk read, delays the staging
+ * copies of every peer and every exchange.
  *
  * Staging buffers are reserved in the least preferred memory type that fits. If none
  * fits, the exchange asks the spill manager for headroom (see
@@ -316,7 +318,7 @@ class RoutedMetadataPayloadExchange {
         /// Whether the receive buffer was allocated by forcing progress.
         bool forced_allocation{false};
         /// The allocated receive buffer, if the payload is received into a staging buffer
-        /// and copied into it afterwards.
+        /// and copied into it afterwards. Set before the staging buffer is reserved.
         std::unique_ptr<Buffer> staged_into;
         /// The buffer the route received the payload into, once the receive completed.
         std::unique_ptr<Buffer> arrived;
@@ -401,8 +403,6 @@ class RoutedMetadataPayloadExchange {
     // of the route of its payload.
     std::vector<std::unique_ptr<Route>> routes_;
     // The memory types payloads can be sent in, in decreasing order of preference.
-    std::vector<MemoryType> sendable_memory_types_;
-
     std::unordered_map<Rank, PeerState> peers_;
 
     // Receive buffer allocation state:

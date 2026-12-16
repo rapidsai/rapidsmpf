@@ -825,16 +825,13 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     /**
      * @brief Get the copy worker shared by all users of this buffer resource.
      *
-     * The worker and its thread are created on the first call, and its jobs run with the
-     * CUDA device that is current on the thread making that call. May be called from any
-     * thread.
+     * The worker is created with the buffer resource, and its jobs run with the CUDA
+     * device that was current when the buffer resource was created. May be called from
+     * any thread.
      *
      * @return Reference to the copy worker.
-     *
-     * @throws rapidsmpf::cuda_error If the worker is created and the current CUDA device
-     * can't be queried.
      */
-    CopyWorker& copy_worker();
+    CopyWorker& copy_worker() noexcept;
 
     /**
      * @brief Gets a shared pointer to the statistics associated with this buffer
@@ -963,8 +960,8 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     std::atomic<bool> recording_enabled_{false};
     std::uint64_t next_recording_session_id_{1};
 
-    std::once_flag copy_worker_once_;
-    std::unique_ptr<CopyWorker> copy_worker_;
+    /// Declared last, so its thread stops before the other members are destroyed.
+    CopyWorker copy_worker_;
 };
 
 static_assert(StatisticsProvider<BufferResource>);

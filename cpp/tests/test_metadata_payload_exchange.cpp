@@ -1800,8 +1800,9 @@ TEST_F(MetadataPayloadExchangeTest, StagesForcedReceive) {
 }
 
 // With `AllocationMode::MAY_FAIL`, a receive staging buffer that doesn't fit fails the
-// allocation. It is retried, and once the allocation timeout passes, the forced
-// allocation overbooks the staging buffer.
+// allocation. The allocated receive buffer is kept and only the staging buffer is
+// retried, and once the allocation timeout passes, the forced allocation overbooks the
+// staging buffer.
 TEST_F(MetadataPayloadExchangeTest, DefersReceiveWhenStagingDoesNotFit) {
     if (comm->nranks() < 2) {
         GTEST_SKIP() << "Test requires at least 2 ranks";
@@ -1813,12 +1814,10 @@ TEST_F(MetadataPayloadExchangeTest, DefersReceiveWhenStagingDoesNotFit) {
     TempDir temp_dir;
     auto statistics = Statistics::create();
     auto full_br = make_full_br(temp_dir, statistics);
-    std::size_t may_fail_calls = 0;
+    std::size_t allocator_calls = 0;
     reset_exchange(
-        [&](BufferResource*, std::size_t size, AllocationMode mode) {
-            if (mode == AllocationMode::MAY_FAIL) {
-                ++may_fail_calls;
-            }
+        [&](BufferResource*, std::size_t size, AllocationMode) {
+            ++allocator_calls;
             return full_br->make_buffer(
                 stream, full_br->reserve_or_fail(size, MemoryType::DISK)
             );
@@ -1835,7 +1834,7 @@ TEST_F(MetadataPayloadExchangeTest, DefersReceiveWhenStagingDoesNotFit) {
 
     auto received = receive(1);
     ASSERT_EQ(received.size(), 1);
-    EXPECT_GE(may_fail_calls, 1);
+    EXPECT_EQ(allocator_calls, 1);
     verify_disk_content(*full_br, received[0]->release_data(), data_size);
 
     EXPECT_EQ(

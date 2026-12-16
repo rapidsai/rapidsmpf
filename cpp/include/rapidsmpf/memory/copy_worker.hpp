@@ -21,7 +21,9 @@ namespace rapidsmpf {
  * Jobs run one at a time, in submission order. A job may block, for example on disk
  * I/O or a stream synchronization. The thread is paused while there are no jobs.
  *
- * Each job runs with the CUDA device that was current when the worker was created.
+ * Each job runs with the CUDA device that was current when the worker was created. The
+ * worker thread sets that device before its first job, and the process terminates if
+ * it can't.
  *
  * Owned by `BufferResource`, see `BufferResource::copy_worker()`.
  */
@@ -62,10 +64,12 @@ class CopyWorker {
     /// @brief The loop function: run the next job, or pause if there is none.
     void run_next();
 
-    int device_{0};
+    int const device_;
+    bool device_is_set_{false};  ///< Only accessed by the worker thread.
     std::mutex mutex_;
     std::deque<std::packaged_task<void()>> jobs_;
-    std::unique_ptr<detail::PausableThreadLoop> loop_;
+    /// Declared last, so its thread stops before the other members are destroyed.
+    detail::PausableThreadLoop loop_{[this] { run_next(); }};
 };
 
 }  // namespace rapidsmpf

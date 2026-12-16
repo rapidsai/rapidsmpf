@@ -79,6 +79,11 @@ Trailer pop_trailer(std::vector<std::uint8_t>& msg) {
     return ret;
 }
 
+/// @brief Check if @p f is ready, without blocking.
+bool is_ready(std::shared_future<void> const& f) {
+    return f.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+}
+
 /// @brief The memory types @p route takes as input, in decreasing preference.
 std::vector<MemoryType> inputs_of(Route const& route) {
     std::vector<MemoryType> ret;
@@ -151,9 +156,6 @@ RoutedMetadataPayloadExchange::RoutedMetadataPayloadExchange(
     statistics_ = br_->statistics();
 
     routes_.push_back(std::make_unique<TagRoute>(comm_, Tag{op_id, 1}));
-
-    // Payloads no route takes are staged, so every memory type is sendable.
-    sendable_memory_types_.assign(MEMORY_TYPES.begin(), MEMORY_TYPES.end());
 }
 
 RoutedMetadataPayloadExchange::~RoutedMetadataPayloadExchange() noexcept {
@@ -197,7 +199,8 @@ RoutedMetadataPayloadExchange::~RoutedMetadataPayloadExchange() noexcept {
 std::span<MemoryType const> RoutedMetadataPayloadExchange::sendable_memory_types(
     [[maybe_unused]] Rank dst
 ) const {
-    return sendable_memory_types_;
+    // Payloads no route takes are staged, so every memory type is sendable.
+    return MEMORY_TYPES;
 }
 
 std::uint8_t RoutedMetadataPayloadExchange::select_route(MemoryType input) const {
@@ -301,11 +304,16 @@ void RoutedMetadataPayloadExchange::send(
             auto const input = out.message->data()->mem_type();
             out.route = select_route(input);
             out.needs_staging = !contains(inputs_of(*routes_[out.route]), input);
-            total_awaiting_staging_ += out.needs_staging ? 1 : 0;
+            total_awaiting_staging_ += static_cast<std::size_t>(out.needs_staging);
         }
         auto& state = peers_.at(dst);
         state.messages_sent++;
-        state.outgoing.push_back(std::move(out));
+        // Send right away when possible, so messages are sent in the order given.
+        if (state.outgoing.empty() && !out.needs_staging) {
+            send_outgoing(dst, out);
+        } else {
+            state.outgoing.push_back(std::move(out));
+        }
     }
     start_sends();
 
@@ -330,9 +338,7 @@ void RoutedMetadataPayloadExchange::start_sends() {
                     }
                     break;
                 }
-                if (out.staging.wait_for(std::chrono::seconds{0})
-                    != std::future_status::ready)
-                {
+                if (!is_ready(out.staging)) {
                     break;
                 }
                 out.staging.get();
@@ -555,7 +561,11 @@ void RoutedMetadataPayloadExchange::receive_metadata() {
             RAPIDSMPF_EXPECTS(
                 trailer.payload_size == 0
                     || (trailer.route < routes_.size()
-                        && trailer.input < MEMORY_TYPES.size()),
+                        && trailer.input < MEMORY_TYPES.size()
+                        && contains(
+                            inputs_of(*routes_[trailer.route]),
+                            static_cast<MemoryType>(trailer.input)
+                        )),
                 "corrupt metadata trailer"
             );
             state.messages_received++;
@@ -688,9 +698,7 @@ void RoutedMetadataPayloadExchange::deliver_received() {
             }
             std::unique_ptr<Buffer> payload;
             if (msg.staged_into != nullptr) {
-                if (msg.staging.wait_for(std::chrono::seconds{0})
-                    != std::future_status::ready)
-                {
+                if (!is_ready(msg.staging)) {
                     break;
                 }
                 msg.staging.get();
@@ -753,24 +761,29 @@ bool RoutedMetadataPayloadExchange::try_attach_receive_buffer(
     RAPIDSMPF_EXPECTS(
         incoming.is_awaiting_buffer(), "message is not waiting for a buffer"
     );
-    auto buffer = receive_buffer_policy_.allocate(br_, incoming.payload_size, mode);
+    // A buffer allocated by an earlier call, which then failed to get a staging buffer.
+    auto buffer = std::move(incoming.staged_into);
     if (buffer == nullptr) {
-        RAPIDSMPF_EXPECTS(
-            mode == AllocationMode::MAY_FAIL,
-            "receive buffer allocator returned nullptr although it must succeed",
-            std::runtime_error
-        );
-        return false;
+        buffer = receive_buffer_policy_.allocate(br_, incoming.payload_size, mode);
+        if (buffer == nullptr) {
+            RAPIDSMPF_EXPECTS(
+                mode == AllocationMode::MAY_FAIL,
+                "receive buffer allocator returned nullptr although it must succeed",
+                std::runtime_error
+            );
+            return false;
+        }
     }
     // If the route can't write into the allocated buffer, receive into a staging
     // buffer and copy it into the allocated buffer once the payload has arrived.
-    // With `AllocationMode::MAY_FAIL`, a staging buffer that doesn't fit fails the
-    // whole allocation, so it is retried later.
+    // With `AllocationMode::MAY_FAIL`, the staging buffer may not fit. Then the
+    // allocated buffer is kept and only the staging buffer is retried later.
     auto const outputs = outputs_of(*routes_[incoming.route], incoming.input);
     if (!contains(outputs, buffer->mem_type())) {
         auto staging =
             allocate_staging(incoming.payload_size, outputs, mode, receive_headroom_);
         if (staging == nullptr) {
+            incoming.staged_into = std::move(buffer);
             return false;
         }
         incoming.staged_into = std::move(buffer);
