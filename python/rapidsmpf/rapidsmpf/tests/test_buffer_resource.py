@@ -22,7 +22,9 @@ from rapidsmpf.memory.buffer_resource import (
     MemoryEventBatch,
     OwningDeviceMemoryResource,
     ReservationEvent,
+    ReservationEventBatch,
     SpillEvent,
+    SpillEventBatch,
     SpillReason,
     allow_overbooking_by_default_from_options,
     max_reservation_events_from_options,
@@ -585,6 +587,52 @@ def test_max_events_are_independent(stream: Stream) -> None:
     assert_empty_batch(br.stop_memory_event_recording())
 
 
+def test_drain_reservation_events_preserves_spill_events(stream: Stream) -> None:
+    br = BufferResource(
+        rmm.mr.CudaMemoryResource(),
+        periodic_spill_check=None,
+        max_reservation_events=1,
+        max_spill_events=1,
+    )
+    partitions = [generate_packed_data(10, 0, stream, br) for _ in range(2)]
+    owner = ReservationContextCreator().create()
+
+    idle = br.drain_reservation_events()
+    assert idle.reservation_events == []
+    assert idle.dropped_reservation_event_count == 0
+
+    br.start_memory_event_recording()
+    spill_partitions(partitions, br=br, reservation_context=owner)
+    # Leave the spill events buffered, but discard reservations made by spilling.
+    br.drain_reservation_events()
+    reservation, _ = br.reserve(
+        MemoryType.DEVICE, 100, allow_overbooking=False, reservation_context=owner
+    )
+    # The reservation event filled the cap, so both release events are dropped.
+    br.release(reservation, 25)
+    br.release(reservation, 75)
+
+    batch = br.drain_reservation_events()
+    assert isinstance(batch, ReservationEventBatch)
+    (event,) = batch.reservation_events
+    assert event.reservation_context == owner
+    assert event.memory_type == MemoryType.DEVICE
+    assert event.byte_delta == 100
+    assert batch.dropped_reservation_event_count == 2
+
+    empty = br.drain_reservation_events()
+    assert empty.reservation_events == []
+    assert empty.dropped_reservation_event_count == 0
+
+    final = br.drain_memory_events()
+    assert final.reservation_events == []
+    assert final.dropped_reservation_event_count == 0
+    (spill,) = final.spill_events
+    assert spill.owner == owner
+    assert final.dropped_spill_event_count == 1
+    assert_empty_batch(br.stop_memory_event_recording())
+
+
 def test_max_events_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "3")
     monkeypatch.setenv("RAPIDSMPF_MAX_SPILL_EVENTS", "4")
@@ -621,6 +669,16 @@ def test_memory_event_types() -> None:
     assert batch.dropped_spill_event_count == 0
     assert "spill_events=<1 events>" in repr(batch)
     assert MemoryEventBatch(reservation_events=[]).spill_events == []
+
+    reservation_batch = ReservationEventBatch(reservation_events=[])
+    assert reservation_batch.reservation_events == []
+    assert reservation_batch.dropped_reservation_event_count == 0
+    assert "reservation_events=<0 events>" in repr(reservation_batch)
+
+    spill_batch = SpillEventBatch(spill_events=[])
+    assert spill_batch.spill_events == []
+    assert spill_batch.dropped_spill_event_count == 0
+    assert "spill_events=<0 events>" in repr(spill_batch)
 
 
 def test_spill_directory_from_options(tmp_path: pathlib.Path) -> None:

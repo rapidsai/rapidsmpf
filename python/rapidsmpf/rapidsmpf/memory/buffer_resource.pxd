@@ -11,12 +11,12 @@ from libcpp.unordered_map cimport unordered_map
 from libcpp.vector cimport vector
 from rmm.librmm.cuda_stream_pool cimport cuda_stream_pool
 from rmm.librmm.cuda_stream_ref cimport stream_ref
-from rmm.librmm.memory_resource cimport any_device_resource
+from rmm.librmm.memory_resource cimport (any_device_resource,
+                                         device_resource_ref)
 from rmm.pylibrmm.cuda_stream_pool cimport CudaStreamPool
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
-from rapidsmpf._detail.memory_resource cimport device_resource_ref
 from rapidsmpf.config cimport Options, cpp_Options
 from rapidsmpf.memory.buffer cimport Buffer, MemoryType, cpp_Buffer
 from rapidsmpf.memory.host_memory_resource cimport (HostMemoryResource,
@@ -78,6 +78,14 @@ cdef extern from "<rapidsmpf/memory/memory_events.hpp>" namespace "rapidsmpf":
         vector[cpp_SpillEvent] spill_events
         uint64_t dropped_spill_event_count
 
+    cdef cppclass cpp_ReservationEventBatch "rapidsmpf::ReservationEventBatch":
+        vector[cpp_ReservationEvent] reservation_events
+        uint64_t dropped_reservation_event_count
+
+    cdef cppclass cpp_SpillEventBatch "rapidsmpf::SpillEventBatch":
+        vector[cpp_SpillEvent] spill_events
+        uint64_t dropped_spill_event_count
+
 cdef extern from "<rapidsmpf/memory/buffer_resource.hpp>" nogil:
     cdef enum class AllowOverbooking"rapidsmpf::AllowOverbooking"(bool_t):
         NO
@@ -111,6 +119,8 @@ cdef extern from "<rapidsmpf/memory/buffer_resource.hpp>" nogil:
         void set_memory_limit(MemoryType mem_type, int64_t limit) except +ex_handler
         void start_memory_event_recording() except +ex_handler
         cpp_MemoryEventBatch drain_memory_events() except +ex_handler
+        cpp_ReservationEventBatch drain_reservation_events() except +ex_handler
+        cpp_SpillEventBatch drain_spill_events() except +ex_handler
         cpp_MemoryEventBatch stop_memory_event_recording() except +ex_handler
         cpp_SpillManager &spill_manager() except +ex_handler
         size_t release(cpp_MemoryReservation&, size_t) except +ex_handler
@@ -181,6 +191,16 @@ cdef class SpillRecorder:
 cdef class MemoryEventBatch:
     cdef readonly list reservation_events
     cdef readonly uint64_t dropped_reservation_event_count
+    cdef readonly list spill_events
+    cdef readonly uint64_t dropped_spill_event_count
+
+
+cdef class ReservationEventBatch:
+    cdef readonly list reservation_events
+    cdef readonly uint64_t dropped_reservation_event_count
+
+
+cdef class SpillEventBatch:
     cdef readonly list spill_events
     cdef readonly uint64_t dropped_spill_event_count
 
