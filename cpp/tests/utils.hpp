@@ -35,6 +35,40 @@
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
 
+/// @brief Block a CUDA stream until released, and synchronize it on destruction.
+class StreamBlocker {
+  public:
+    explicit StreamBlocker(cuda::stream_ref stream) : stream_{stream} {
+        RAPIDSMPF_CUDA_TRY(cudaLaunchHostFunc(stream_.get(), block, &released_));
+    }
+
+    ~StreamBlocker() {
+        release();
+        std::ignore = cudaStreamSynchronize(stream_.get());
+    }
+
+    StreamBlocker(StreamBlocker const&) = delete;
+    StreamBlocker& operator=(StreamBlocker const&) = delete;
+    StreamBlocker(StreamBlocker&&) = delete;
+    StreamBlocker& operator=(StreamBlocker&&) = delete;
+
+    /// @brief Unblock the stream without waiting for its work to complete.
+    void release() noexcept {
+        released_.store(true, std::memory_order_release);
+    }
+
+  private:
+    static void CUDART_CB block(void* flag) {
+        auto* released = static_cast<std::atomic<bool>*>(flag);
+        while (!released->load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    cuda::stream_ref stream_;
+    std::atomic<bool> released_{false};
+};
+
 /**
  * @brief RAII temporary directory created under GTest's temp directory.
  *

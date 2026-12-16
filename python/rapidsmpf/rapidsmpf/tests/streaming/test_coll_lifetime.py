@@ -49,6 +49,13 @@ def make_sparse_alltoall(
     return SparseAlltoall(ctx, comm, op_id, srcs, dsts)
 
 
+def make_sparse_alltoall_with_self(
+    ctx: Context, comm: Communicator, op_id: int
+) -> SparseAlltoall:
+    srcs, dsts = ring_peers(comm)
+    return SparseAlltoall(ctx, comm, op_id, [*srcs, comm.rank], [*dsts, comm.rank])
+
+
 def make_allgather(ctx: Context, comm: Communicator, op_id: int) -> AllGather:
     return AllGather(ctx, comm, op_id)
 
@@ -56,11 +63,13 @@ def make_allgather(ctx: Context, comm: Communicator, op_id: int) -> AllGather:
 FACTORIES = {
     "shuffler": make_shuffler,
     "sparse_alltoall": make_sparse_alltoall,
+    "sparse_alltoall_with_self": make_sparse_alltoall_with_self,
     "allgather": make_allgather,
 }
 ASYNC_WITH_FACTORIES = {
     "shuffler": make_shuffler,
     "sparse_alltoall": make_sparse_alltoall,
+    "sparse_alltoall_with_self": make_sparse_alltoall_with_self,
 }
 
 
@@ -327,7 +336,7 @@ def test_drop_while_waiting(
         # Each collective gets its own op_id, since rank 0 cannot tell when the
         # dropped collective has completed. If it has not completed when the context
         # shuts down, it leaks for the rest of the session and keeps its op_id on
-        # the session communicator, so no other test may use op_ids 10 to 12.
+        # the session communicator, so no other test may use op_ids 10 to 13.
         coll = factory(context, comm, op_id)
         if comm.rank == 0:
             with contextlib.suppress(TimeoutError):

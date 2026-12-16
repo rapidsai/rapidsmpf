@@ -67,6 +67,10 @@ cdef class SparseAlltoall(Collective):
     Release the collective with :meth:`aclose`, or use it as an async context
     manager, which calls :meth:`aclose` on exit.
 
+    The current rank may appear in both ``srcs`` and ``dsts``, or neither.
+    Data sent to the current rank stays local in its existing memory type and
+    follows the same ordering, extraction, and cleanup rules as remote data.
+
     Parameters
     ----------
     ctx

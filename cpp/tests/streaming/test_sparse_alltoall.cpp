@@ -90,7 +90,7 @@ int decode_payload(PackedData const& packed_data) {
 
 class StreamingSparseAlltoall
     : public BaseStreamingFixture,
-      public ::testing::WithParamInterface<std::tuple<int, MemoryType>> {
+      public ::testing::WithParamInterface<std::tuple<int, MemoryType, bool>> {
   public:
     void SetUp() override {
         BaseStreamingFixture::SetUpWithThreads(std::get<0>(GetParam()));
@@ -99,16 +99,27 @@ class StreamingSparseAlltoall
     void TearDown() override {
         BaseStreamingFixture::TearDown();
     }
+
+    auto peers(std::shared_ptr<Communicator> const& comm) {
+        return std::get<2>(GetParam())
+                   ? std::pair<
+                         std::vector<Rank>,
+                         std::vector<Rank>>{{comm->rank()}, {comm->rank()}}
+                   : ring_peers(comm);
+    }
 };
 
 INSTANTIATE_TEST_SUITE_P(
     StreamingSparseAlltoall,
     StreamingSparseAlltoall,
     ::testing::Combine(
-        ::testing::Values(1, 4), ::testing::Values(MemoryType::HOST, MemoryType::DEVICE)
+        ::testing::Values(1, 4),
+        ::testing::Values(MemoryType::HOST, MemoryType::DEVICE),
+        ::testing::Bool()
     ),
     [](testing::TestParamInfo<StreamingSparseAlltoall::ParamType> const& info) {
-        return "nthreads_" + std::to_string(std::get<0>(info.param)) + "_mem_type_"
+        return "nthreads_" + std::to_string(std::get<0>(info.param))
+               + (std::get<2>(info.param) ? "_self" : "_remote") + "_mem_type_"
                + (std::get<1>(info.param) == MemoryType::HOST ? "HOST" : "DEVICE");
     }
 );
@@ -116,7 +127,7 @@ INSTANTIATE_TEST_SUITE_P(
 TEST_P(StreamingSparseAlltoall, basic_ring_exchange) {
     auto const mem_type = std::get<1>(GetParam());
     auto comm = GlobalEnvironment->comm_;
-    auto [srcs, dsts] = ring_peers(comm);
+    auto [srcs, dsts] = peers(comm);
     streaming::SparseAlltoall exchange(ctx, comm, OpID{0}, srcs, dsts);
 
     constexpr int n_inserts{16};
@@ -176,7 +187,7 @@ TEST_P(StreamingSparseAlltoall, basic_ring_exchange) {
 
 TEST_P(StreamingSparseAlltoall, concurrent_wait) {
     auto comm = GlobalEnvironment->comm_;
-    auto [srcs, dsts] = ring_peers(comm);
+    auto [srcs, dsts] = peers(comm);
     streaming::SparseAlltoall exchange(ctx, comm, OpID{0}, srcs, dsts);
     std::atomic<int> num_waited{0};
 
@@ -208,7 +219,7 @@ TEST_P(StreamingSparseAlltoall, concurrent_wait) {
 
 TEST_P(StreamingSparseAlltoall, simultaneous_different_tags) {
     auto comm = GlobalEnvironment->comm_;
-    auto [srcs, dsts] = ring_peers(comm);
+    auto [srcs, dsts] = peers(comm);
 
     std::array<std::vector<int>, 2> results{};
 

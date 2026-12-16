@@ -48,7 +48,7 @@ SparseAlltoall::SparseAlltoall(
     received_.reserve(srcs_.size());
     for (auto src : srcs_) {
         RAPIDSMPF_EXPECTS(
-            src >= 0 && src < size && src != self,
+            src >= 0 && src < size,
             "SparseAlltoall invalid source rank.",
             std::out_of_range
         );
@@ -61,7 +61,7 @@ SparseAlltoall::SparseAlltoall(
     next_ordinal_per_dst_.reserve(dsts_.size());
     for (auto dst : dsts_) {
         RAPIDSMPF_EXPECTS(
-            dst >= 0 && dst < size && dst != self,
+            dst >= 0 && dst < size,
             "SparseAlltoall invalid destination rank.",
             std::out_of_range
         );
@@ -71,9 +71,15 @@ SparseAlltoall::SparseAlltoall(
             std::invalid_argument
         );
     }
-    // The peers are the union of the sources and the destinations.
+    RAPIDSMPF_EXPECTS(
+        received_.contains(self) == next_ordinal_per_dst_.contains(self),
+        "SparseAlltoall self rank must be in both source and destination lists",
+        std::invalid_argument
+    );
+    // Only remote peers participate in the transport.
     std::set<Rank> peers{srcs_.begin(), srcs_.end()};
     peers.insert(dsts_.begin(), dsts_.end());
+    peers.erase(self);
     exchange_ = std::make_unique<communicator::TagMetadataPayloadExchange>(
         comm_,
         op_id,
@@ -146,19 +152,24 @@ void SparseAlltoall::insert(Rank dst, PackedData&& packed_data) {
         ordinal_it != next_ordinal_per_dst_.end(),
         "SparseAlltoall::insert destination is not a valid destination"
     );
-    packed_data.data = br_->ensure_memory_type(
-        std::move(packed_data.data),
-        exchange_->sendable_memory_types(dst),
-        reservation_context_
+    if (dst != comm_->rank()) {
+        packed_data.data = br_->ensure_memory_type(
+            std::move(packed_data.data),
+            exchange_->sendable_memory_types(dst),
+            reservation_context_
+        );
+    }
+    auto chunk = detail::Chunk::from_packed_data(
+        ordinal_it->second.fetch_add(1, std::memory_order_acq_rel),
+        comm_->rank(),
+        dst,
+        std::move(packed_data)
     );
-    outgoing_.insert(
-        detail::Chunk::from_packed_data(
-            ordinal_it->second.fetch_add(1, std::memory_order_acq_rel),
-            comm_->rank(),
-            dst,
-            std::move(packed_data)
-        )
-    );
+    if (dst == comm_->rank()) {
+        received_.at(dst).insert(std::move(chunk));
+    } else {
+        outgoing_.insert(std::move(chunk));
+    }
 }
 
 void SparseAlltoall::insert_finished() {
@@ -214,12 +225,12 @@ std::size_t SparseAlltoall::spill(
     std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
 ) {
     std::size_t spilled{0};
-    // Only spill from the ready (fully received) chunks.
+    // Spill received chunks and locally retained chunks.
     for (auto& chunks : std::views::values(received_)) {
         if (spilled >= amount) {
             break;
         }
-        // Ready chunks are at rest, so they may spill all the way to disk.
+        // Retained chunks may spill all the way to disk.
         spilled += chunks.spill(
             br_,
             amount - spilled,
