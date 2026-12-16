@@ -134,7 +134,8 @@ Actor bounded_fanout(
  * - `n_active_channels`: the number of live output channels. New messages start with
  *   `remaining = n_active_channels`.
  *
- * Each send task keeps a local cursor, the ID of the last message it sent, and repeatedly:
+ * Each send task keeps a local cursor, the ID of the last message it sent, and
+ * repeatedly:
  * 1. Under the lock, takes all its unsent messages as a batch. Messages with
  *    `remaining == 1` are marked to be moved: every other live channel has already
  *    finished with them, so no one else will read them again. Nothing is decremented.
@@ -223,7 +224,8 @@ struct UnboundedFanout {
      * @param last_sent ID of the last message the channel sent, if any.
      */
     [[nodiscard]] bool caught_up(std::optional<MessageId> last_sent) const {
-        return staged.empty() || (last_sent.has_value() && staged.back().id <= *last_sent);
+        return staged.empty()
+               || (last_sent.has_value() && staged.back().id <= *last_sent);
     }
 
     /**
@@ -277,7 +279,8 @@ struct UnboundedFanout {
         if (batch.empty()) {
             return;
         }
-        auto it = std::ranges::lower_bound(staged, batch.front().id, {}, &StagedMessage::id);
+        auto it =
+            std::ranges::lower_bound(staged, batch.front().id, {}, &StagedMessage::id);
         for (auto const& item : batch) {
             RAPIDSMPF_EXPECTS(
                 it != staged.end() && it->id == item.id,
@@ -349,13 +352,17 @@ struct UnboundedFanout {
      * @return A coroutine representing the task.
      */
     Actor send_task(
-        Context& ctx, std::shared_ptr<Channel> ch_out, ReservationContext reservation_context
+        Context& ctx,
+        std::shared_ptr<Channel> ch_out,
+        ReservationContext reservation_context
     ) {
         ShutdownAtExit ch_shutdown{ch_out};
         // ID of the last message this channel committed. Empty until the first commit.
         std::optional<MessageId> last_sent;
         std::vector<BatchItem> batch;
-        ReleaseChannelAtExit release{.fanout = this, .last_sent = last_sent, .batch = batch};
+        ReleaseChannelAtExit release{
+            .fanout = this, .last_sent = last_sent, .batch = batch
+        };
         co_await ctx.executor()->schedule();
 
         while (true) {
@@ -488,7 +495,8 @@ struct UnboundedFanout {
                     // To make staged input messages spillable, we insert them into this
                     // fanout's LIFO spillable_messages_ container while they are in
                     // transit.
-                    auto const id = spillable_msgs.insert(std::move(msg), reservation_context);
+                    auto const id =
+                        spillable_msgs.insert(std::move(msg), reservation_context);
                     RAPIDSMPF_EXPECTS(
                         staged.empty() || id > staged.back().id,
                         "staged message IDs must be increasing",
@@ -559,9 +567,9 @@ Actor unbounded_fanout(
     std::vector<Actor> tasks;
     tasks.reserve(chs_out.size() + 1);
 
-    for (std::size_t i = 0; i < chs_out.size(); i++) {
+    for (auto& ch_out : chs_out) {
         tasks.emplace_back(executor.schedule(
-            fanout.send_task(*ctx, std::move(chs_out[i]), reservation_context)
+            fanout.send_task(*ctx, std::move(ch_out), reservation_context)
         ));
     }
     tasks.emplace_back(

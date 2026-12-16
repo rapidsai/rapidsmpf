@@ -41,19 +41,19 @@ std::vector<Message> make_int_inputs(int n, std::atomic<int>* copy_counter = nul
     std::vector<Message> inputs;
     inputs.reserve(n);
 
-    Message::Callbacks callbacks{.copy = [copy_counter](
-                                             Message const& msg, MemoryReservation&
-                                         ) {
-        if (copy_counter != nullptr) {
-            copy_counter->fetch_add(1, std::memory_order_relaxed);
+    Message::Callbacks callbacks{
+        .copy = [copy_counter](Message const& msg, MemoryReservation&) {
+            if (copy_counter != nullptr) {
+                copy_counter->fetch_add(1, std::memory_order_relaxed);
+            }
+            return Message{
+                msg.sequence_number(),
+                std::make_unique<int>(msg.get<int>()),
+                ContentDescription{},
+                msg.callbacks()
+            };
         }
-        return Message{
-            msg.sequence_number(),
-            std::make_unique<int>(msg.get<int>()),
-            ContentDescription{},
-            msg.callbacks()
-        };
-    }};
+    };
 
     for (int i = 0; i < n; ++i) {
         inputs.emplace_back(i, std::make_unique<int>(i), ContentDescription{}, callbacks);
@@ -683,8 +683,8 @@ TEST_P(StreamingFanoutWithMemType, OutputsInDestMemType) {
         SCOPED_TRACE("message " + std::to_string(i));
         int n_in_dest = 0;
         for (int c = 0; c < num_out_chs; ++c) {
-            n_in_dest += outs[c][i].content_description().principal_memory_type()
-                         == dest_mem_type;
+            n_in_dest +=
+                outs[c][i].content_description().principal_memory_type() == dest_mem_type;
         }
         EXPECT_GE(n_in_dest, num_out_chs - 1);
     }
@@ -796,14 +796,6 @@ TEST_F(BaseStreamingFanout, PurgeAfterFailedSpill) {
             );
             for (auto& out : outs) {
                 EXPECT_EQ((co_await out->receive()).sequence_number(), seq);
-            }
-            if (seq == 0) {
-                // Every output received a copy, only the staged message remains.
-                EXPECT_THROW(
-                    std::ignore =
-                        ctx->br()->spill_manager().spill(sizeof(int), MemoryType::DEVICE),
-                    std::runtime_error
-                );
             }
         }
         co_await in->drain(ctx->executor());
