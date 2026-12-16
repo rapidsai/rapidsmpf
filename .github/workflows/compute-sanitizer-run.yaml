@@ -1,0 +1,32 @@
+name: Compute Sanitizer Run
+
+on:
+  workflow_dispatch:
+    inputs:
+      tool_name:
+        required: true
+        type: choice
+        description: "Compute sanitizer tool to run"
+        options:
+          - memcheck
+          - racecheck
+          - initcheck
+          - synccheck
+
+permissions: {}
+
+jobs:
+  run-sanitizer-tests:
+    name: Run ${{ inputs.tool_name }} on single_tests
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      packages: read
+      pull-requests: read
+    uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
+    with:
+      build_type: nightly
+      container-options: "--cap-add CAP_SYS_PTRACE --shm-size=8g --ulimit=nofile=1000000:1000000"
+      node_type: "gpu-rtxpro6000-latest-1"
+      script: "ci/test_cpp_sanitizer.sh --use-published-packages ${{ inputs.tool_name }} single_tests"
