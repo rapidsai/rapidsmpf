@@ -454,6 +454,8 @@ TEST(CommunicatorAbort, AbortPropagatesToAllRanks) {
         );
     }
     EXPECT_TRUE(comm->is_aborted());
+    // No rank destroys its communicator while another may still communicate with it.
+    GlobalEnvironment->barrier();
 }
 
 TEST(CommunicatorAbort, DroppedInFlightCommunicationAbortsAllRanks) {

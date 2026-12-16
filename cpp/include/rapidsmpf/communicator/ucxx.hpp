@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -173,11 +174,25 @@ class UCXX final : public Communicator {
         Future& operator=(Future&&) = delete;  ///< Not move-assignable.
 
       private:
+        /**
+         * @brief Check whether the communication completed.
+         *
+         * Once completed, releases the request, which holds its endpoint, so that a
+         * future that outlives its communicator doesn't destroy the endpoint. Also if
+         * the communication failed, in which case every call throws its error.
+         *
+         * @return Whether the communication completed.
+         *
+         * @throws ucxx::Error If the communication failed.
+         */
+        [[nodiscard]] bool observe_completion();
+
         std::shared_ptr<::ucxx::Request> req_;
         std::unique_ptr<Buffer> data_buffer_;
         // Dedicated storage for host data that is valid at the time of construction.
         std::unique_ptr<std::vector<std::uint8_t>> synced_host_data_;
         std::shared_ptr<FutureGraveyard> graveyard_;
+        std::exception_ptr error_;  ///< The error of a failed communication.
         bool completed_{false};  ///< Whether the completion was observed.
     };
 
@@ -199,6 +214,17 @@ class UCXX final : public Communicator {
         std::shared_ptr<Logger> logger
     );
 
+    /**
+     * @brief Destroy the communicator.
+     *
+     * Closes the endpoints to all ranks without waiting for the closes to complete,
+     * which needs the worker's progress thread. A worker created by rapidsmpf without a
+     * progress thread gets one for the teardown. No thread is started on a caller's
+     * worker, so with a caller's worker without a progress thread, the teardown may wait
+     * for a peer that no longer progresses.
+     *
+     * Buffers that communication still in flight may access are leaked, not freed.
+     */
     ~UCXX() noexcept override;
 
     /**
