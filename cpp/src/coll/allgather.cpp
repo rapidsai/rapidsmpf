@@ -181,7 +181,8 @@ AllGather::AllGather(
             .allocate = communicator::HeadroomRequestingAllocator{reservation_context}
         },
         br_->memory_reserve_timeout(),
-        br_
+        br_,
+        reservation_context
     );
     spill_function_id_ = br_->spill_manager().add_spill_function(
         [this](

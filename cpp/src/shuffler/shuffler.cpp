@@ -255,7 +255,8 @@ Shuffler::Shuffler(
                   communicator::MoveForcedReceiveToDisk{reservation_context}
           },
           br->memory_reserve_timeout(),
-          br
+          br,
+          reservation_context
       )},
       local_partitions_{local_partitions(comm_, total_num_partitions, partition_owner)},
       finish_counter_{comm_->nranks(), safe_cast<PartID>(local_partitions_.size())},

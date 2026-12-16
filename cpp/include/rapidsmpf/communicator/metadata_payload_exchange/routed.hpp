@@ -82,8 +82,10 @@ class Route;
  *   oldest waiting message is forced: its staging buffer is reserved in the least
  *   preferred memory type, overbooking memory.
  * - On the receiver, the staging buffer is part of the receive buffer allocation: with
- *   `AllocationMode::MAY_FAIL`, the allocation fails if the staging buffer doesn't fit,
- *   and only a forced allocation overbooks it.
+ *   `AllocationMode::MAY_FAIL`, the allocated receive buffer is kept while the staging
+ *   buffer is retried, and only a forced allocation overbooks it. If only the staging
+ *   buffer is forced, the receive buffer doesn't count as forced for
+ *   `ReceiveBufferPolicy::on_forced_receive`.
  *
  * A forced staging buffer throws `rapidsmpf::reservation_error` from `progress()` if the
  * buffer resource doesn't allow overbooking. Like an exception from a staging copy, this
@@ -138,6 +140,8 @@ class RoutedMetadataPayloadExchange {
      * @param allocation_timeout Progress timeout for receive buffer allocations.
      * @param br Buffer resource passed to the functions of @p receive_buffer_policy, and
      * whose statistics track communication operations. Must not be `nullptr`.
+     * @param reservation_context The context of the staging buffer reservations and of
+     * the spills they request.
      *
      * @throws std::out_of_range If a peer is not a rank of @p comm.
      * @throws std::invalid_argument If @p peers contains the calling rank or duplicates,
@@ -149,7 +153,8 @@ class RoutedMetadataPayloadExchange {
         std::vector<Rank> peers,
         ReceiveBufferPolicy receive_buffer_policy,
         Duration allocation_timeout,
-        BufferResource* br
+        BufferResource* br,
+        ReservationContext reservation_context = {}
     );
 
     RoutedMetadataPayloadExchange(RoutedMetadataPayloadExchange const&) = delete;
@@ -397,6 +402,7 @@ class RoutedMetadataPayloadExchange {
     ReceiveBufferPolicy receive_buffer_policy_;
     Duration const allocation_timeout_;
     BufferResource* br_;
+    ReservationContext reservation_context_;
     std::shared_ptr<Statistics> statistics_;
 
     // The routes, in order of preference. The trailer of a message holds the index

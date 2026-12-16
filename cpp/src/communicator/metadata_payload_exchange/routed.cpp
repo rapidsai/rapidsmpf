@@ -122,13 +122,15 @@ RoutedMetadataPayloadExchange::RoutedMetadataPayloadExchange(
     std::vector<Rank> peers,
     ReceiveBufferPolicy receive_buffer_policy,
     Duration allocation_timeout,
-    BufferResource* br
+    BufferResource* br,
+    ReservationContext reservation_context
 )
     : comm_{std::move(comm)},
       metadata_tag_{op_id, 0},
       receive_buffer_policy_{std::move(receive_buffer_policy)},
       allocation_timeout_{allocation_timeout},
-      br_{br} {
+      br_{br},
+      reservation_context_{reservation_context} {
     static_assert(std::is_same_v<TransferID, Route::TransferID>);
     RAPIDSMPF_EXPECTS(br_ != nullptr, "the buffer resource pointer cannot be NULL");
     RAPIDSMPF_EXPECTS(
@@ -221,14 +223,18 @@ std::unique_ptr<Buffer> RoutedMetadataPayloadExchange::allocate_staging(
 ) {
     RAPIDSMPF_EXPECTS(!accepted.empty(), "no memory type to stage in");
     // Both the reservation and the headroom request start at the least preferred type.
-    auto res = br_->try_reserve(size, accepted | std::views::reverse);
+    auto res =
+        br_->try_reserve(size, accepted | std::views::reverse, reservation_context_);
     if (!res.has_value()) {
         if (mode == AllocationMode::MAY_FAIL) {
             std::vector<MemoryType> const least_preferred_first(
                 accepted.rbegin(), accepted.rend()
             );
             std::ignore = requester.request(
-                br_->spill_manager(), safe_cast<std::int64_t>(size), least_preferred_first
+                br_->spill_manager(),
+                safe_cast<std::int64_t>(size),
+                least_preferred_first,
+                reservation_context_
             );
             return nullptr;
         }
@@ -237,7 +243,10 @@ std::unique_ptr<Buffer> RoutedMetadataPayloadExchange::allocate_staging(
             "cannot reserve memory for a staging buffer and overbooking is not allowed",
             rapidsmpf::reservation_error
         );
-        res = br_->reserve(accepted.back(), size, AllowOverbooking::YES).first;
+        res = br_->reserve(
+                     accepted.back(), size, AllowOverbooking::YES, reservation_context_
+        )
+                  .first;
     }
     requester.reset();
     return br_->make_buffer(br_->stream_pool()->get_stream(), std::move(*res));
@@ -827,9 +836,11 @@ void RoutedMetadataPayloadExchange::force_allocation_progress_if_stalled() {
     if (try_attach_receive_buffer(*oldest, AllocationMode::MAY_FAIL)) {
         return;
     }
+    // A receive buffer kept from an earlier call wasn't forced, only its staging buffer.
+    bool const forces_receive_buffer = oldest->staged_into == nullptr;
     std::ignore = try_attach_receive_buffer(*oldest, AllocationMode::MUST_SUCCEED);
     statistics_->add_stat("metadata-payload-exchange-forced-allocations", 1);
-    oldest->forced_allocation = true;
+    oldest->forced_allocation = forces_receive_buffer;
 }
 
 }  // namespace rapidsmpf::communicator
