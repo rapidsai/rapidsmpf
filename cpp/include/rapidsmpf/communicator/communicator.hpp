@@ -496,6 +496,9 @@ class Communicator {
      * sender.
      * @note If no message is available this is indicated by returning
      * a `nullptr` in the first slot of the pair.
+     *
+     * @throws communicator_aborted If the communicator is aborted. It may also be thrown
+     * while waiting for the probed message, which is then lost.
      */
     [[nodiscard]] virtual std::pair<std::unique_ptr<std::vector<std::uint8_t>>, Rank>
     recv_any(Tag tag) = 0;
@@ -509,6 +512,9 @@ class Communicator {
      * memory).
      *
      * @note If no message is available, this function returns a nullptr.
+     *
+     * @throws communicator_aborted If the communicator is aborted. It may also be thrown
+     * while waiting for the probed message, which is then lost.
      */
     [[nodiscard]] virtual std::unique_ptr<std::vector<std::uint8_t>> recv_from(
         Rank src, Tag tag
