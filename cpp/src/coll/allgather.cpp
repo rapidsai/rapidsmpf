@@ -115,8 +115,6 @@ std::size_t AllGather::spill(
     std::size_t amount, MemoryType mem_type, SpillRecorder const& recorder
 ) {
     // Spill from ready post box then inserted postbox.
-    // NB: the inserted postbox holds chunks waiting to be sent, so it must only
-    // spill to sendable memory types.
     std::size_t spilled = for_extraction_.spill(
         br_,
         amount,
@@ -130,7 +128,7 @@ std::size_t AllGather::spill(
             br_,
             amount - spilled,
             mem_type,
-            preference_lt(mem_type, exchange_->sendable_memory_types(next_rank())),
+            preference_lt(mem_type, MEMORY_TYPES),
             recorder,
             reservation_context_
         );
