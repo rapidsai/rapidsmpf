@@ -84,7 +84,8 @@ SparseAlltoall::SparseAlltoall(
                 communicator::MoveForcedReceiveToDisk{reservation_context}
         },
         br_->memory_reserve_timeout(),
-        br_
+        br_,
+        reservation_context
     );
     // SparseAlltoall isn't movable, so the spill function can capture `this`.
     spill_function_id_ = br_->spill_manager().add_spill_function(
@@ -145,11 +146,6 @@ void SparseAlltoall::insert(Rank dst, PackedData&& packed_data) {
     RAPIDSMPF_EXPECTS(
         ordinal_it != next_ordinal_per_dst_.end(),
         "SparseAlltoall::insert destination is not a valid destination"
-    );
-    packed_data.data = br_->ensure_memory_type(
-        std::move(packed_data.data),
-        exchange_->sendable_memory_types(dst),
-        reservation_context_
     );
     outgoing_.insert(
         detail::Chunk::from_packed_data(

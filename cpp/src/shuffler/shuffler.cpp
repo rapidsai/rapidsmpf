@@ -255,7 +255,8 @@ Shuffler::Shuffler(
                   communicator::MoveForcedReceiveToDisk{reservation_context}
           },
           br->memory_reserve_timeout(),
-          br
+          br,
+          reservation_context
       )},
       local_partitions_{local_partitions(comm_, total_num_partitions, partition_owner)},
       finish_counter_{comm_->nranks(), safe_cast<PartID>(local_partitions_.size())},
@@ -388,29 +389,12 @@ void Shuffler::insert(std::unordered_map<PartID, PackedData>&& chunks) {
             continue;
         }
 
-        // Data for another rank must be in a memory type that can be sent to it.
-        Rank const dst_rank = partition_owner(comm_, pid, total_num_partitions);
-        bool const is_remote = dst_rank != comm_->rank();
-        if (is_remote) {
-            packed_data.data = br_->ensure_memory_type(
-                std::move(packed_data.data),
-                mpe_->sendable_memory_types(dst_rank),
-                reservation_context_
-            );
-        }
-
         // Check if we should spill the chunk before inserting into the inbox.
         std::int64_t const headroom = br_->memory_available(MemoryType::DEVICE);
         if (headroom < 0 && packed_data.data
             && packed_data.data->mem_type() == MemoryType::DEVICE)
         {
-            // A chunk for another rank may only spill to memory types it can be sent
-            // from. A local chunk may spill anywhere, including disk.
-            auto const spill_targets = preference_lt(
-                MemoryType::DEVICE,
-                is_remote ? mpe_->sendable_memory_types(dst_rank)
-                          : std::span<MemoryType const>{MEMORY_TYPES}
-            );
+            auto const spill_targets = preference_lt(MemoryType::DEVICE, MEMORY_TYPES);
             auto reservation = br_->try_reserve(
                 packed_data.data->size, spill_targets, reservation_context_
             );
