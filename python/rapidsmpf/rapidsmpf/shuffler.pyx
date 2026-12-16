@@ -177,6 +177,12 @@ cdef class Shuffler:
         Returns
         -------
         A list of packed data belonging to the specified partition.
+
+        Notes
+        -----
+        Under memory pressure, received partitions are spilled in descending
+        partition ID order. For best performance, extract partitions in
+        ascending partition ID order.
         """
         cdef vector[cpp_PackedData] _ret
         with nogil:

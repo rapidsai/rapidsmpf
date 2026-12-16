@@ -95,7 +95,7 @@ TEST(ReceivedChunks, spill_respects_amount) {
     }
 
     // Two partitions, one 100-byte chunk each. spill() must stop after the first
-    // partition satisfies the request; the outer loop must not continue into partition 1.
+    // partition satisfies the request; the outer loop must not continue into partition 0.
     EXPECT_EQ(
         received.spill(
             br.get(),
@@ -105,6 +105,48 @@ TEST(ReceivedChunks, spill_respects_amount) {
         ),
         chunk_size
     );
+}
+
+TEST(ReceivedChunks, spill_in_descending_partition_order) {
+    using rapidsmpf::MemoryType;
+    auto mr = rmm::mr::get_current_device_resource_ref();
+    auto br = rapidsmpf::BufferResource::create(mr);
+    auto stream = cuda::stream_ref{cudaStreamLegacy};
+
+    rapidsmpf::shuffler::detail::ReceivedChunks received;
+    constexpr std::size_t chunk_size = 100;
+    constexpr rapidsmpf::shuffler::PartID num_partitions = 4;
+
+    // Insert out of order, so the result does not follow the insertion order.
+    for (rapidsmpf::shuffler::PartID pid : {2, 0, 3, 1}) {
+        auto metadata =
+            std::make_unique<std::vector<std::uint8_t>>(std::size_t{1}, std::uint8_t{0});
+        auto res = br->reserve_or_fail(chunk_size, MemoryType::DEVICE);
+        auto data = br->make_buffer(chunk_size, stream, res);
+        received.insert(
+            rapidsmpf::shuffler::detail::Chunk::from_packed_data(
+                0, pid, rapidsmpf::PackedData{std::move(metadata), std::move(data)}
+            )
+        );
+    }
+
+    EXPECT_EQ(
+        received.spill(
+            br.get(), 2 * chunk_size, MemoryType::DEVICE, rapidsmpf::SpillRecorder{*br}
+        ),
+        2 * chunk_size
+    );
+
+    // The two highest partition IDs are spilled, the two lowest stay on device.
+    for (rapidsmpf::shuffler::PartID pid = 0; pid < num_partitions; ++pid) {
+        auto chunks = received.extract(pid);
+        ASSERT_EQ(chunks.size(), 1UL);
+        if (pid < 2) {
+            EXPECT_EQ(chunks[0].data_memory_type(), MemoryType::DEVICE) << pid;
+        } else {
+            EXPECT_NE(chunks[0].data_memory_type(), MemoryType::DEVICE) << pid;
+        }
+    }
 }
 
 TEST(ReceivedChunks, data_size_tracks_memory_types) {
