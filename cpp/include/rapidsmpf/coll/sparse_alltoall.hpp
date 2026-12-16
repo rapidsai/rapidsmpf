@@ -17,7 +17,7 @@
 
 #include <rapidsmpf/coll/utils.hpp>
 #include <rapidsmpf/communicator/communicator.hpp>
-#include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/routed.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
 #include <rapidsmpf/memory/spill_manager.hpp>
@@ -122,9 +122,6 @@ class SparseAlltoall {
      * Data sent to the current rank is retained locally in its existing memory type.
      * Local data follows the same ordering, extraction, and cleanup rules as remote data.
      *
-     * Remote data that is not in a memory type that can be sent, such as disk-backed
-     * data, is moved with `BufferResource::ensure_memory_type()` first, which may block.
-     *
      * @note Concurrent insertion by multiple threads is supported.
      *
      * @note the caller must ensure that `insert_finished()` is called _after_ all
@@ -132,9 +129,6 @@ class SparseAlltoall {
      *
      * @param dst Destination rank. Must be present in the constructor's `dsts`.
      * @param packed_data Packed payload and metadata to send.
-     *
-     * @throws rapidsmpf::reservation_error If the data must be moved, no memory is
-     * available, and overbooking is not allowed.
      */
     void insert(Rank dst, PackedData&& packed_data);
 
@@ -223,7 +217,7 @@ class SparseAlltoall {
     /// @brief Received chunks per source rank, spillable.
     std::unordered_map<Rank, detail::PostBox> received_;
     /// @brief Exchange used for communication.
-    std::unique_ptr<communicator::MetadataPayloadExchange> exchange_;
+    std::unique_ptr<communicator::RoutedMetadataPayloadExchange> exchange_;
     std::function<void()> finished_callback_;
     ProgressThread::FunctionID function_id_;
     SpillManager::SpillFunctionID spill_function_id_{};  ///< Function ID for spilling

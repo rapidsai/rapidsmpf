@@ -16,7 +16,7 @@
 
 #include <rapidsmpf/coll/utils.hpp>
 #include <rapidsmpf/communicator/communicator.hpp>
-#include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/routed.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
@@ -58,14 +58,8 @@ class AllGather {
     /**
      * @brief Insert packed data into the allgather operation.
      *
-     * Data that is not in a memory type that can be sent, such as disk-backed data,
-     * is moved with `BufferResource::ensure_memory_type()` first, which may block.
-     *
      * @param sequence_number Local ordered sequence number of the data.
      * @param packed_data The data to contribute to the allgather.
-     *
-     * @throws rapidsmpf::reservation_error If the data must be moved, no memory is
-     * available, and overbooking is not allowed.
      */
     void insert(std::uint64_t sequence_number, PackedData&& packed_data);
 
@@ -260,7 +254,7 @@ class AllGather {
     /// @brief Total data-carrying messages messages received so far.
     std::uint64_t num_received_messages_{0};
     /// @brief Exchange used for communication.
-    std::unique_ptr<communicator::MetadataPayloadExchange> exchange_;
+    std::unique_ptr<communicator::RoutedMetadataPayloadExchange> exchange_;
 };
 
 }  // namespace rapidsmpf::coll

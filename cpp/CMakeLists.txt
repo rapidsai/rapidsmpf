@@ -189,12 +189,14 @@ add_library(
   src/bootstrap/utils.cpp
   src/communicator/communicator.cpp
   src/communicator/metadata_payload_exchange/core.cpp
-  src/communicator/metadata_payload_exchange/tag.cpp
+  src/communicator/metadata_payload_exchange/routed.cpp
+  src/communicator/metadata_payload_exchange/routes/tag_route.cpp
   src/communicator/single.cpp
   src/config.cpp
   src/cuda_event.cpp
   src/memory/buffer.cpp
   src/memory/buffer_resource.cpp
+  src/memory/copy_worker.cpp
   src/memory/host_buffer.cpp
   src/memory/host_memory_resource.cpp
   src/memory/memory_reservation.cpp

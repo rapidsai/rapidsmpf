@@ -12,10 +12,10 @@
 #include <stdexcept>
 #include <utility>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <rmm/aligned.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <rapidsmpf/config.hpp>
 #include <rapidsmpf/detail/rmm_resource_adaptor_impl.hpp>

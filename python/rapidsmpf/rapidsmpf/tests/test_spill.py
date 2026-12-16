@@ -10,6 +10,7 @@ from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.buffer_resource import (
     BufferResource,
     SpillCause,
+    SpillEventBatch,
     SpillReason,
     SpillRecorder,
 )
@@ -81,6 +82,51 @@ def test_unspill_reservation_context_is_recorded(
     final = br.stop_memory_event_recording()
     assert final.reservation_events == []
     assert final.dropped_reservation_event_count == 0
+
+
+def test_drain_spill_events_preserves_reservation_events(
+    device_mr: rmm.mr.CudaMemoryResource,
+    stream: Stream,
+) -> None:
+    br = BufferResource(
+        device_mr,
+        periodic_spill_check=None,
+        max_reservation_events=1,
+        max_spill_events=1,
+    )
+    partitions = [generate_packed_data(n, 0, stream, br) for n in (10, 20)]
+    owner = ReservationContextCreator().create()
+
+    br.start_memory_event_recording()
+    for partition in partitions:
+        spill_partitions([partition], br=br, reservation_context=owner)
+    # Discard incidental spill reservations before recording a known event.
+    br.drain_reservation_events()
+    reservation, _ = br.reserve(
+        MemoryType.DEVICE, 100, allow_overbooking=False, reservation_context=owner
+    )
+    # The reservation event filled the cap, so the release is dropped.
+    br.release(reservation, 100)
+
+    batch = br.drain_spill_events()
+    assert isinstance(batch, SpillEventBatch)
+    (event,) = batch.spill_events
+    assert event.owner == owner
+    assert event.source_type == MemoryType.DEVICE
+    assert event.destination_type == MemoryType.HOST
+    assert batch.dropped_spill_event_count == 1
+
+    empty = br.drain_spill_events()
+    assert empty.spill_events == []
+    assert empty.dropped_spill_event_count == 0
+
+    reservations = br.drain_reservation_events()
+    (reservation_event,) = reservations.reservation_events
+    assert reservation_event.reservation_context == owner
+    assert reservation_event.memory_type == MemoryType.DEVICE
+    assert reservation_event.byte_delta == 100
+    assert reservations.dropped_reservation_event_count == 1
+    br.stop_memory_event_recording()
 
 
 def test_spill_and_unspill_partitions_record_both_directions(

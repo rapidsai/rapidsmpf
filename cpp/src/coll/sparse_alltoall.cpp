@@ -17,7 +17,7 @@
 #include <vector>
 
 #include <rapidsmpf/coll/sparse_alltoall.hpp>
-#include <rapidsmpf/communicator/metadata_payload_exchange/tag.hpp>
+#include <rapidsmpf/communicator/metadata_payload_exchange/routed.hpp>
 #include <rapidsmpf/detail/progress_error.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
@@ -80,17 +80,18 @@ SparseAlltoall::SparseAlltoall(
     std::set<Rank> peers{srcs_.begin(), srcs_.end()};
     peers.insert(dsts_.begin(), dsts_.end());
     peers.erase(self);
-    exchange_ = std::make_unique<communicator::TagMetadataPayloadExchange>(
+    exchange_ = std::make_unique<communicator::RoutedMetadataPayloadExchange>(
         comm_,
         op_id,
         std::vector<Rank>(peers.begin(), peers.end()),
-        communicator::MetadataPayloadExchange::ReceiveBufferPolicy{
+        communicator::RoutedMetadataPayloadExchange::ReceiveBufferPolicy{
             .allocate = communicator::HeadroomRequestingAllocator{reservation_context},
             .on_forced_receive =
                 communicator::MoveForcedReceiveToDisk{reservation_context}
         },
         br_->memory_reserve_timeout(),
-        br_
+        br_,
+        reservation_context
     );
     // SparseAlltoall isn't movable, so the spill function can capture `this`.
     spill_function_id_ = br_->spill_manager().add_spill_function(
@@ -152,13 +153,6 @@ void SparseAlltoall::insert(Rank dst, PackedData&& packed_data) {
         ordinal_it != next_ordinal_per_dst_.end(),
         "SparseAlltoall::insert destination is not a valid destination"
     );
-    if (dst != comm_->rank()) {
-        packed_data.data = br_->ensure_memory_type(
-            std::move(packed_data.data),
-            exchange_->sendable_memory_types(dst),
-            reservation_context_
-        );
-    }
     auto chunk = detail::Chunk::from_packed_data(
         ordinal_it->second.fetch_add(1, std::memory_order_acq_rel),
         comm_->rank(),

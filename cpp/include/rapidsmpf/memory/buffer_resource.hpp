@@ -28,12 +28,12 @@
 #include <rapidsmpf/disk/disk_resource.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
+#include <rapidsmpf/memory/copy_worker.hpp>
 #include <rapidsmpf/memory/host_memory_resource.hpp>
 #include <rapidsmpf/memory/memory_events.hpp>
 #include <rapidsmpf/memory/memory_reservation.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/memory/pinned_memory_resource.hpp>
-#include <rapidsmpf/memory/resource_types.hpp>
 #include <rapidsmpf/memory/spill_manager.hpp>
 #include <rapidsmpf/rmm_resource_adaptor.hpp>
 #include <rapidsmpf/statistics.hpp>
@@ -181,19 +181,18 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * @param allow_overbooking_by_default Overbooking policy for reservation requests
      * that don't specify one. See `allow_overbooking_by_default_from_options()`.
      * @param max_reservation_events Maximum number of reservation events retained
-     * between drains while recording. Further events are dropped and counted in
-     * `MemoryEventBatch::dropped_reservation_event_count`. See
+     * between drains while recording. Further events are dropped and reflected in
+     * the drained batch's dropped reservation event count. See
      * `max_reservation_events_from_options()`.
      * @param max_spill_events Maximum number of spill events retained between drains
-     * while recording. Further events are dropped and counted in
-     * `MemoryEventBatch::dropped_spill_event_count`. See
-     * `max_spill_events_from_options()`.
+     * while recording. Further events are dropped and reflected in the drained
+     * batch's dropped spill event count. See `max_spill_events_from_options()`.
      * @return A newly constructed `BufferResource` owned by `std::shared_ptr`.
      * @throws std::runtime_error if `pinned_pool_properties` has a value but pinned
      * host memory is not supported on this system.
      */
     [[nodiscard]] static std::shared_ptr<BufferResource> create(
-        cuda::mr::any_resource<cuda::mr::device_accessible> device_mr,
+        cuda::mr::any_device_resource device_mr,
         std::optional<PinnedPoolProperties> pinned_pool_properties = PinnedMemoryDisabled,
         std::unordered_map<MemoryType, std::int64_t> memory_limits = {},
         std::optional<Duration> periodic_spill_check = std::chrono::milliseconds{1},
@@ -220,7 +219,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * options.
      */
     static std::shared_ptr<BufferResource> from_options(
-        cuda::mr::any_resource<cuda::mr::device_accessible> mr,
+        cuda::mr::any_device_resource mr,
         config::Options options,
         std::shared_ptr<Statistics> statistics = Statistics::disabled()
     );
@@ -249,11 +248,11 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     /**
      * @brief Get the device memory resource.
      *
-     * @return `rmm::device_async_resource_ref` to the device memory resource.
+     * @return `cuda::mr::device_resource_ref` to the device memory resource.
      *
      * @par CCCL's lifetime semantic
      *
-     * The returned `rmm::device_async_resource_ref` is a non-owning
+     * The returned `cuda::mr::device_resource_ref` is a non-owning
      * `cuda::mr::resource_ref`, so callers must take care to avoid use-after-free issues.
      *
      * When working directly with the returned reference, the caller must ensure that this
@@ -269,7 +268,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * owning `cuda::mr::any_resource`:
      * @code
      * auto br = BufferResource::create(...);
-     * cuda::mr::any_resource<cuda::mr::device_accessible> mr = br->device_mr();
+     * cuda::mr::any_device_resource mr = br->device_mr();
      * br.reset();       // safe: `mr` keeps the BufferResource alive
      * mr.allocate(...); // safe
      * @endcode
@@ -287,7 +286,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * resource_ref points to that adaptor. See `device_mr_adaptor()` for a more
      * convenient way to access the adaptor.
      */
-    [[nodiscard]] rmm::device_async_resource_ref device_mr() noexcept;
+    [[nodiscard]] cuda::mr::device_resource_ref device_mr() noexcept;
 
     /**
      * @brief Access the concrete device memory resource adaptor.
@@ -313,12 +312,12 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      *
      * @note Lifetime semantics are identical to `device_mr()`. See its
      * `@par CCCL lifetime semantics` section for details. In brief, the returned
-     * `resource_ref` is non-owning. Promote it to a `any_host_resource` to extend the
-     * `BufferResource` lifetime. To obtain an owning `HostMemoryResource` handle, use
-     * `cuda::mr::resource_cast<rapidsmpf::HostMemoryResource>` on the returned ref and
-     * copy the result.
+     * `resource_ref` is non-owning. Promote it to a `cuda::mr::any_host_resource` to
+     * extend the `BufferResource` lifetime. To obtain an owning `HostMemoryResource`
+     * handle, use `cuda::mr::resource_cast<rapidsmpf::HostMemoryResource>` on the
+     * returned ref and copy the result.
      */
-    [[nodiscard]] rmm::host_async_resource_ref host_mr() noexcept;
+    [[nodiscard]] cuda::mr::host_resource_ref host_mr() noexcept;
 
     /**
      * @brief Access the concrete host memory resource.
@@ -340,10 +339,10 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      *
      * @note Lifetime semantics are identical to `device_mr()`. See its
      * `@par CCCL lifetime semantics` section for details. In brief, the returned
-     * `resource_ref` is non-owning. Promote it to a `any_host_device_resource` to extend
-     * the `BufferResource` lifetime.
+     * `resource_ref` is non-owning. Promote it to a `cuda::mr::any_host_device_resource`
+     * to extend the `BufferResource` lifetime.
      */
-    [[nodiscard]] rmm::host_device_async_resource_ref pinned_mr();
+    [[nodiscard]] cuda::mr::host_device_resource_ref pinned_mr();
 
     /**
      * @brief Get the pinned host memory resource if available.
@@ -411,22 +410,44 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * Events are retained until they are drained or recording is stopped, but at most
      * `max_reservation_events()` reservation events and `max_spill_events()` spill
      * events are retained at a time. Once that many of a kind are held, further events
-     * of that kind are dropped and counted in `MemoryEventBatch` until the next drain
-     * frees space.
+     * of that kind are dropped and counted until a drain of that kind frees space.
      *
      * @throws std::logic_error if recording is already active.
      */
     void start_memory_event_recording();
 
     /**
-     * @brief Atomically detach and return the events recorded so far.
+     * @brief Atomically drain buffered reservation and spill events.
      *
-     * Recording remains active. Returns an empty batch if recording is disabled
-     * or no events have occurred since the previous drain.
+     * Resets both drop counts. Recording remains active. Returns an empty batch
+     * if recording is disabled.
      *
-     * @returns The events recorded since the previous drain.
+     * @returns The remaining events and drop count for each event kind.
      */
     [[nodiscard]] MemoryEventBatch drain_memory_events();
+
+    /**
+     * @brief Atomically drain buffered reservation events.
+     *
+     * Resets only the reservation drop count. Recording remains active, and
+     * buffered spill events and their drop count are unchanged. Releases may
+     * refer to reservations returned by an earlier drain in the same session.
+     *
+     * @returns The buffered reservation events and drop count, or an empty batch
+     * if recording is disabled.
+     */
+    [[nodiscard]] ReservationEventBatch drain_reservation_events();
+
+    /**
+     * @brief Atomically drain buffered spill and device unspill events.
+     *
+     * Resets only the spill drop count. Recording remains active, and buffered
+     * reservation events and their drop count are unchanged.
+     *
+     * @returns The buffered spill events and drop count, or an empty batch if recording
+     * is disabled.
+     */
+    [[nodiscard]] SpillEventBatch drain_spill_events();
 
     /**
      * @brief Disable recording and atomically return the final event batch.
@@ -802,6 +823,17 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     SpillManager& spill_manager();
 
     /**
+     * @brief Get the copy worker shared by all users of this buffer resource.
+     *
+     * The worker is created with the buffer resource, and its jobs run with the CUDA
+     * device that was current when the buffer resource was created. May be called from
+     * any thread.
+     *
+     * @return Reference to the copy worker.
+     */
+    CopyWorker& copy_worker() noexcept;
+
+    /**
      * @brief Gets a shared pointer to the statistics associated with this buffer
      * resource.
      *
@@ -894,7 +926,7 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
 
     /** @brief Private constructor, use `create()` or `from_options()`. */
     BufferResource(
-        cuda::mr::any_resource<cuda::mr::device_accessible> device_mr,
+        cuda::mr::any_device_resource device_mr,
         std::optional<PinnedMemoryResource> pinned_mr,
         std::unordered_map<MemoryType, std::int64_t> memory_limits,
         std::optional<Duration> periodic_spill_check,
@@ -927,6 +959,9 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
     std::mutex recording_mutex_;
     std::atomic<bool> recording_enabled_{false};
     std::uint64_t next_recording_session_id_{1};
+
+    /// Declared last, so its thread stops before the other members are destroyed.
+    CopyWorker copy_worker_;
 };
 
 static_assert(StatisticsProvider<BufferResource>);
