@@ -196,6 +196,7 @@ add_library(
   src/cuda_event.cpp
   src/memory/buffer.cpp
   src/memory/buffer_resource.cpp
+  src/memory/copy_worker.cpp
   src/memory/host_buffer.cpp
   src/memory/host_memory_resource.cpp
   src/memory/memory_reservation.cpp
@@ -205,7 +206,6 @@ add_library(
   src/memory/scoped_memory_record.cpp
   src/memory/spill.cpp
   src/memory/spill_manager.cpp
-  src/memory/copy_worker.cpp
   src/disk/disk_resource.cpp
   src/disk/disk_buffer.cpp
   src/pausable_thread_loop.cpp
