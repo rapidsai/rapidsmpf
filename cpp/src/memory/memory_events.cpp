@@ -41,14 +41,15 @@ std::uint64_t BufferResource::record_reservation_event(
     // Returning zero for a dropped event tells the caller the session did not observe
     // it. A reservation stores this as `observed_session_`, and `release()` only
     // records a release event for reservations whose creation was observed.
-    if (recording_->reservation_events.size() >= max_reservation_events_) {
-        ++recording_->dropped_reservation_event_count;
+    auto& reservation = recording_->reservation;
+    if (reservation.reservation_events.size() >= max_reservation_events_) {
+        ++reservation.dropped_reservation_event_count;
         return 0;
     }
     try {
         auto const elapsed =
             clock_now_ns<std::chrono::steady_clock>() - recording_->steady_time_anchor_ns;
-        recording_->reservation_events.push_back(
+        reservation.reservation_events.push_back(
             {recording_->unix_time_anchor_ns + elapsed,
              reservation_context,
              memory_type,
@@ -56,7 +57,7 @@ std::uint64_t BufferResource::record_reservation_event(
         );
     } catch (...) {
         // Allocation failure while appending, dropped like a capped event (see above).
-        ++recording_->dropped_reservation_event_count;
+        ++reservation.dropped_reservation_event_count;
         return 0;
     }
     return recording_->id;
@@ -83,8 +84,9 @@ void BufferResource::record_spill(
     if (!recording_ || end_ns < recording_->steady_time_anchor_ns) {
         return;
     }
-    if (recording_->spill_events.size() >= max_spill_events_) {
-        ++recording_->dropped_spill_event_count;
+    auto& spill = recording_->spill;
+    if (spill.spill_events.size() >= max_spill_events_) {
+        ++spill.dropped_spill_event_count;
         return;
     }
     try {
@@ -92,7 +94,7 @@ void BufferResource::record_spill(
             return recording_->unix_time_anchor_ns
                    + (steady_ns - recording_->steady_time_anchor_ns);
         };
-        recording_->spill_events.push_back(
+        spill.spill_events.push_back(
             {.start_ns = to_unix(start_ns),
              .end_ns = to_unix(end_ns),
              .reason = cause.reason,
@@ -104,7 +106,7 @@ void BufferResource::record_spill(
         );
     } catch (...) {
         // Allocation failure while appending, dropped like a capped event.
-        ++recording_->dropped_spill_event_count;
+        ++spill.dropped_spill_event_count;
     }
 }
 
@@ -126,14 +128,31 @@ MemoryEventBatch BufferResource::drain_memory_events() {
     MemoryEventBatch result;
     std::lock_guard lock(recording_mutex_);
     if (recording_) {
-        result.reservation_events.swap(recording_->reservation_events);
+        auto reservation = std::exchange(recording_->reservation, {});
+        auto spill = std::exchange(recording_->spill, {});
+        result.reservation_events = std::move(reservation.reservation_events);
         result.dropped_reservation_event_count =
-            std::exchange(recording_->dropped_reservation_event_count, 0);
-        result.spill_events.swap(recording_->spill_events);
-        result.dropped_spill_event_count =
-            std::exchange(recording_->dropped_spill_event_count, 0);
+            reservation.dropped_reservation_event_count;
+        result.spill_events = std::move(spill.spill_events);
+        result.dropped_spill_event_count = spill.dropped_spill_event_count;
     }
     return result;
+}
+
+ReservationEventBatch BufferResource::drain_reservation_events() {
+    std::lock_guard lock(recording_mutex_);
+    if (!recording_) {
+        return {};
+    }
+    return std::exchange(recording_->reservation, {});
+}
+
+SpillEventBatch BufferResource::drain_spill_events() {
+    std::lock_guard lock(recording_mutex_);
+    if (!recording_) {
+        return {};
+    }
+    return std::exchange(recording_->spill, {});
 }
 
 MemoryEventBatch BufferResource::stop_memory_event_recording() {
@@ -141,11 +160,11 @@ MemoryEventBatch BufferResource::stop_memory_event_recording() {
     std::lock_guard lock(recording_mutex_);
     recording_enabled_.store(false, std::memory_order_release);
     if (recording_) {
-        result.reservation_events.swap(recording_->reservation_events);
+        result.reservation_events = std::move(recording_->reservation.reservation_events);
         result.dropped_reservation_event_count =
-            recording_->dropped_reservation_event_count;
-        result.spill_events.swap(recording_->spill_events);
-        result.dropped_spill_event_count = recording_->dropped_spill_event_count;
+            recording_->reservation.dropped_reservation_event_count;
+        result.spill_events = std::move(recording_->spill.spill_events);
+        result.dropped_spill_event_count = recording_->spill.dropped_spill_event_count;
         recording_.reset();
     }
     return result;

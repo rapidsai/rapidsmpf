@@ -22,39 +22,14 @@ from rmm.pylibrmm.stream cimport Stream
 
 from rapidsmpf.utils.memory import check_reservation_size
 
-from rmm.librmm.memory_resource cimport (any_resource, device_accessible,
-                                         device_async_resource_ref)
+from rmm.librmm.memory_resource cimport (any_device_resource,
+                                         device_resource_ref,
+                                         make_device_async_resource_ref)
 from rmm.pylibrmm.cuda_stream_pool cimport CudaStreamPool
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
-from rapidsmpf.memory.buffer cimport Buffer, cpp_Buffer
-from rapidsmpf.memory.reservation_events cimport (ReservationContext,
-                                                  cpp_ReservationContext,
-                                                  unwrap_reservation_context)
-
-
-cdef extern from *:
-    """
-    // Construct a device_async_resource_ref from an owning any_resource.
-    // The free template in RMM only declares overloads for concrete RMM
-    // types, this overload covers `cuda::mr::any_resource<device_accessible>`.
-    std::optional<cython_device_async_resource_ref>
-    cpp_make_device_async_resource_ref_from_any(
-        cuda::mr::any_resource<cuda::mr::device_accessible>& mr
-    ) {
-        // `cython_device_async_resource_ref` is declared inline in RMM's
-        // `librmm/memory_resource.pxd`.
-        return std::optional<cython_device_async_resource_ref>(
-            rmm::device_async_resource_ref(mr)
-        );
-    }
-    """
-    optional[device_async_resource_ref] cpp_make_device_async_resource_ref_from_any(
-        any_resource[device_accessible]&
-    ) except +ex_handler
-
-
 from rapidsmpf._detail.exception_handling cimport ex_handler
+from rapidsmpf.memory.buffer cimport Buffer, cpp_Buffer
 from rapidsmpf.memory.host_memory_resource cimport (HostMemoryResource,
                                                     cpp_HostMemoryResource)
 from rapidsmpf.memory.memory_reservation cimport MemoryReservation
@@ -62,13 +37,22 @@ from rapidsmpf.memory.pinned_memory_resource cimport (
     PinnedMemoryResource, cpp_PinnedMemoryResource, cpp_PinnedPoolProperties,
     create_pinned_pool_properties_from_cpp,
     pinned_pool_properties_from_options)
+from rapidsmpf.memory.reservation_events cimport (ReservationContext,
+                                                  cpp_ReservationContext,
+                                                  unwrap_reservation_context)
 from rapidsmpf.rmm_resource_adaptor cimport RmmResourceAdaptor
 from rapidsmpf.statistics cimport Statistics
 
 
 cdef extern from * nogil:
     """
+    #include <cuda/memory_resource>
+
     namespace {
+    cuda::mr::any_device_resource cpp_br_device_mr(rapidsmpf::BufferResource& br) {
+        return br.device_mr();
+    }
+
     // Copy the `HostMemoryResource` behind `br->host_mr()`. The copy promotes the
     // resource's back-reference, so the result keeps `br` alive.
     std::optional<rapidsmpf::HostMemoryResource>
@@ -123,6 +107,10 @@ cdef extern from * nogil:
 
     }  // namespace
     """
+    any_device_resource cpp_br_device_mr(cpp_BufferResource&) except +ex_handler
+    optional[device_resource_ref] make_device_async_resource_ref(
+        any_device_resource&
+    ) except +ex_handler
     optional[cpp_HostMemoryResource] cpp_br_host_mr(
         cpp_BufferResource&
     ) except +ex_handler
@@ -435,38 +423,78 @@ cdef class MemoryEventBatch:
         )
 
 
+cdef class ReservationEventBatch:
+    """Recorded reservation deltas, with their dropped-event count."""
+
+    def __init__(
+        self, *, list reservation_events, uint64_t dropped_reservation_event_count=0
+    ):
+        self.reservation_events = reservation_events
+        self.dropped_reservation_event_count = dropped_reservation_event_count
+
+    def __repr__(self):
+        return (
+            f"ReservationEventBatch(reservation_events=<{len(self.reservation_events)}"
+            f" events>, dropped_reservation_event_count="
+            f"{self.dropped_reservation_event_count})"
+        )
+
+
+cdef class SpillEventBatch:
+    """Recorded spills and device unspills, with their dropped-event count."""
+
+    def __init__(self, *, list spill_events, uint64_t dropped_spill_event_count=0):
+        self.spill_events = spill_events
+        self.dropped_spill_event_count = dropped_spill_event_count
+
+    def __repr__(self):
+        return (
+            f"SpillEventBatch(spill_events=<{len(self.spill_events)} events>, "
+            f"dropped_spill_event_count={self.dropped_spill_event_count})"
+        )
+
+
+cdef list _reservation_events_from_cpp(const vector[cpp_ReservationEvent]& events):
+    cdef list result = []
+    cdef ReservationEvent event
+    cdef size_t index
+    for index in range(events.size()):
+        event = ReservationEvent.__new__(ReservationEvent)
+        event.timestamp_ns = events[index].timestamp_ns
+        event.reservation_context = ReservationContext.from_cpp(
+            events[index].reservation_context
+        )
+        event._memory_type = events[index].memory_type
+        event.byte_delta = events[index].byte_delta
+        result.append(event)
+    return result
+
+
+cdef list _spill_events_from_cpp(const vector[cpp_SpillEvent]& events):
+    cdef list result = []
+    cdef SpillEvent spill
+    cdef size_t index
+    for index in range(events.size()):
+        spill = SpillEvent.__new__(SpillEvent)
+        spill.start_ns = events[index].start_ns
+        spill.end_ns = events[index].end_ns
+        spill._reason = events[index].reason
+        spill.trigger = ReservationContext.from_cpp(events[index].trigger)
+        spill.owner = ReservationContext.from_cpp(events[index].owner)
+        spill._source_type = events[index].source_type
+        spill._destination_type = events[index].destination_type
+        spill.bytes = events[index].bytes
+        result.append(spill)
+    return result
+
+
 cdef MemoryEventBatch _memory_event_batch_from_cpp(
     const cpp_MemoryEventBatch& batch
 ):
-    cdef list reservation_events = []
-    cdef ReservationEvent event
-    cdef size_t index
-    for index in range(batch.reservation_events.size()):
-        event = ReservationEvent.__new__(ReservationEvent)
-        event.timestamp_ns = batch.reservation_events[index].timestamp_ns
-        event.reservation_context = ReservationContext.from_cpp(
-            batch.reservation_events[index].reservation_context
-        )
-        event._memory_type = batch.reservation_events[index].memory_type
-        event.byte_delta = batch.reservation_events[index].byte_delta
-        reservation_events.append(event)
-    cdef list spill_events = []
-    cdef SpillEvent spill
-    for index in range(batch.spill_events.size()):
-        spill = SpillEvent.__new__(SpillEvent)
-        spill.start_ns = batch.spill_events[index].start_ns
-        spill.end_ns = batch.spill_events[index].end_ns
-        spill._reason = batch.spill_events[index].reason
-        spill.trigger = ReservationContext.from_cpp(batch.spill_events[index].trigger)
-        spill.owner = ReservationContext.from_cpp(batch.spill_events[index].owner)
-        spill._source_type = batch.spill_events[index].source_type
-        spill._destination_type = batch.spill_events[index].destination_type
-        spill.bytes = batch.spill_events[index].bytes
-        spill_events.append(spill)
     cdef MemoryEventBatch result = MemoryEventBatch.__new__(MemoryEventBatch)
-    result.reservation_events = reservation_events
+    result.reservation_events = _reservation_events_from_cpp(batch.reservation_events)
     result.dropped_reservation_event_count = batch.dropped_reservation_event_count
-    result.spill_events = spill_events
+    result.spill_events = _spill_events_from_cpp(batch.spill_events)
     result.dropped_spill_event_count = batch.dropped_spill_event_count
     return result
 
@@ -525,14 +553,13 @@ cdef class BufferResource:
         overbook memory. See the ``allow_overbooking_by_default`` configuration option.
     max_reservation_events
         Maximum number of reservation events retained between drains while
-        recording. Further events are dropped and counted in
-        ``MemoryEventBatch.dropped_reservation_event_count``. See the
+        recording. Further events are dropped and reflected in the drained batch's
+        dropped reservation event count. See the
         ``max_reservation_events`` configuration option.
     max_spill_events
         Maximum number of spill events retained between drains while recording.
-        Further events are dropped and counted in
-        ``MemoryEventBatch.dropped_spill_event_count``. See the
-        ``max_spill_events`` configuration option.
+        Further events are dropped and reflected in the drained batch's dropped
+        spill event count. See the ``max_spill_events`` configuration option.
 
     Notes
     -----
@@ -591,7 +618,7 @@ cdef class BufferResource:
 
         # Keep the original Python memory resources alive while the C++
         # BufferResource holds resources derived from them. These anchors are
-        # likely redundant: `any_resource[device_accessible](...)` deep-copies
+        # likely redundant: `any_device_resource(...)` deep-copies
         # the device MR into a self-sufficient owning any_resource, and
         # `cpp_PinnedMemoryResource` is copied by value into the C++ BR. Kept
         # defensively for now.
@@ -629,7 +656,7 @@ cdef class BufferResource:
             # TODO: Replace this RMM pool with a cuda-python stream pool once a suitable
             # one is available with all the necessary CCCL interop.
             self._handle = cpp_BufferResource.create(
-                any_resource[device_accessible](device_mr.get_mr()),
+                any_device_resource(device_mr.get_mr()),
                 cpp_pinned_pool,
                 move(_mem_limits),
                 period,
@@ -747,9 +774,9 @@ cdef class BufferResource:
         -------
         The tracked device memory resource.
         """
-        cdef optional[any_resource[device_accessible]] mr
+        cdef optional[any_device_resource] mr
         with nogil:
-            mr = any_resource[device_accessible](deref(self._handle).device_mr())
+            mr = cpp_br_device_mr(deref(self._handle))
         return OwningDeviceMemoryResource._create(mr.value())
 
     cpdef RmmResourceAdaptor device_mr_adaptor(self):
@@ -967,7 +994,7 @@ cdef class BufferResource:
 
     def drain_memory_events(self):
         """
-        Atomically return events recorded so far while keeping recording active.
+        Atomically return buffered events while keeping recording active.
 
         Returns
         -------
@@ -977,6 +1004,54 @@ cdef class BufferResource:
         with nogil:
             batch = deref(self._handle).drain_memory_events()
         return _memory_event_batch_from_cpp(batch)
+
+    def drain_reservation_events(self):
+        """
+        Atomically drain buffered reservation events.
+
+        Resets the reservation drop count. Recording stays active, and buffered
+        spill events and their dropped-event count are unchanged. Releases may
+        refer to reservations returned by an earlier drain in the same session.
+
+        Returns
+        -------
+        ReservationEventBatch
+            The buffered reservation events and their dropped-event count.
+            An empty batch if recording is disabled.
+        """
+        cdef cpp_ReservationEventBatch batch
+        with nogil:
+            batch = deref(self._handle).drain_reservation_events()
+        cdef ReservationEventBatch result = ReservationEventBatch.__new__(
+            ReservationEventBatch
+        )
+        result.reservation_events = _reservation_events_from_cpp(
+            batch.reservation_events
+        )
+        result.dropped_reservation_event_count = batch.dropped_reservation_event_count
+        return result
+
+    def drain_spill_events(self):
+        """
+        Atomically drain buffered spill and device unspill events.
+
+        Resets the spill drop count.
+        Recording stays active, and buffered reservation events and their
+        dropped-event count are unchanged.
+
+        Returns
+        -------
+        SpillEventBatch
+            The buffered spill and device unspill events and their dropped-event
+            count. An empty batch if recording is disabled.
+        """
+        cdef cpp_SpillEventBatch batch
+        with nogil:
+            batch = deref(self._handle).drain_spill_events()
+        cdef SpillEventBatch result = SpillEventBatch.__new__(SpillEventBatch)
+        result.spill_events = _spill_events_from_cpp(batch.spill_events)
+        result.dropped_spill_event_count = batch.dropped_spill_event_count
+        return result
 
     def stop_memory_event_recording(self):
         """Disable recording and return the final ``MemoryEventBatch``."""
@@ -1493,7 +1568,7 @@ cdef class OwningDeviceMemoryResource(DeviceMemoryResource):
     """
     @staticmethod
     cdef OwningDeviceMemoryResource _create(
-        any_resource[device_accessible] resource,
+        any_device_resource resource,
     ):
         cdef OwningDeviceMemoryResource self = (
             OwningDeviceMemoryResource.__new__(OwningDeviceMemoryResource)
@@ -1501,5 +1576,5 @@ cdef class OwningDeviceMemoryResource(DeviceMemoryResource):
         # Owning storage for the underlying CCCL resource. The base class's
         # `c_ref` is a non-owning view into `c_obj`.
         self.c_obj = resource
-        self.c_ref = cpp_make_device_async_resource_ref_from_any(self.c_obj)
+        self.c_ref = make_device_async_resource_ref(self.c_obj)
         return self

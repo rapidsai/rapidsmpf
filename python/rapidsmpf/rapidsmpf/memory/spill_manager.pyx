@@ -3,6 +3,8 @@
 
 from cython.operator cimport dereference as deref
 from libc.stddef cimport size_t
+from libc.stdint cimport int64_t, uint64_t
+from libcpp cimport bool as bool_t
 
 from rapidsmpf._detail.exception_handling cimport (
     CppExcept, ex_handler, throw_py_as_cpp_exception,
@@ -212,7 +214,8 @@ cdef class SpillManager:
 
         This method iterates through registered spill functions in priority order,
         invoking them until at least the requested amount of memory has been spilled
-        or no more spilling is possible.
+        or no more spilling is possible. Must not be called from a spill function,
+        which would deadlock on the spill lock.
 
         Parameters
         ----------
@@ -244,4 +247,116 @@ cdef class SpillManager:
         cdef size_t ret
         with nogil:
             ret = deref(self._handle).spill(amount, mt, cpp_cause)
+        return ret
+
+    def spill_to_make_headroom(
+        self,
+        int64_t headroom = 0,
+        mem_type=None,
+        *,
+        SpillCause cause = None,
+    ):
+        """
+        Spill until ``headroom`` bytes of ``mem_type`` are available for reservation.
+
+        Waits for any spill that is already running and then reads the deficit
+        under the spill lock, so memory freed by that spill is not spilled again.
+        Spill functions are called in priority order until the headroom is
+        available or no more spilling is possible. Must not be called from a spill
+        function, which would deadlock on the spill lock.
+
+        Parameters
+        ----------
+        headroom
+            The target headroom in bytes. A negative headroom spills only once the
+            memory available for reservation drops below ``headroom``.
+        mem_type
+            The memory type to make headroom in, ``MemoryType.DEVICE`` if not given.
+        cause
+            Attribution recorded with every move this request makes. If ``None``,
+            the reason is unknown and the trigger is unattributed.
+
+        Returns
+        -------
+        A tuple ``(deficit, spilled)``. ``deficit`` is how far the memory available
+        for reservation fell short of ``headroom``, read under the spill lock, and
+        zero when the headroom was already available. ``spilled`` is what was
+        spilled towards it, which may be less than ``deficit`` if there was too
+        little spillable data, or more, since data is spilled in whole buffers.
+
+        Raises
+        ------
+        ValueError
+            If ``mem_type`` cannot be spilled, e.g. ``MemoryType.DISK``, or if the
+            buffer resource has been deleted.
+        """
+        self._valid_buffer_resource()
+        cdef MemoryType mt = (
+            MemoryType.DEVICE if mem_type is None else <MemoryType?>mem_type
+        )
+        cdef cpp_SpillCause cpp_cause
+        if cause is not None:
+            cpp_cause = cause._cause
+        cdef cpp_HeadroomResult ret
+        with nogil:
+            ret = deref(self._handle).spill_to_make_headroom(headroom, mt, cpp_cause)
+        return (ret.deficit, ret.spilled)
+
+    def spilling_now(self, MemoryType mem_type):
+        """
+        Whether a spill that frees ``mem_type`` is executing right now.
+
+        Spills freeing other memory types are not counted. Does not block on any
+        lock, so it may be called from inside a spill function.
+
+        Parameters
+        ----------
+        mem_type
+            The memory type being freed.
+
+        Returns
+        -------
+        True while at least one spill of ``mem_type`` is running.
+
+        Raises
+        ------
+        ValueError
+            If the buffer resource has been deleted.
+        """
+        self._valid_buffer_resource()
+        cdef bool_t ret
+        with nogil:
+            ret = deref(self._handle).spilling_now(mem_type)
+        return ret
+
+    def spill_generation(self, MemoryType mem_type):
+        """
+        Number of spills freeing ``mem_type`` that have completed.
+
+        Increments once per spill request that asked for a non-zero amount, after
+        its spill functions have returned or raised, also when nothing was spilled.
+        Spill requests include ``spill()``, ``spill_to_make_headroom()`` and the
+        headroom spills of the periodic spill thread. For headroom requests, the
+        amount is the deficit. Does not block on any lock.
+        Always ``0`` for a memory type that cannot be spilled, such as
+        ``MemoryType.DISK``.
+
+        Parameters
+        ----------
+        mem_type
+            The memory type being freed.
+
+        Returns
+        -------
+        A monotonically increasing count.
+
+        Raises
+        ------
+        ValueError
+            If the buffer resource has been deleted.
+        """
+        self._valid_buffer_resource()
+        cdef uint64_t ret
+        with nogil:
+            ret = deref(self._handle).spill_generation(mem_type)
         return ret

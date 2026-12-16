@@ -1,10 +1,10 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from libc.stdint cimport uint64_t
 from libcpp.memory cimport unique_ptr
 from libcpp.optional cimport optional
-from rmm.librmm.memory_resource cimport (device_async_resource_ref,
+from rmm.librmm.memory_resource cimport (device_resource_ref,
                                          make_device_async_resource_ref)
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
@@ -23,7 +23,7 @@ cdef extern from "<rapidsmpf/rmm_resource_adaptor.hpp>" nogil:
 # The make_device_async_resource_ref C++ template (declared in RMM's
 # memory_resource.pxd) also covers RmmResourceAdaptor; declare the overload.
 cdef extern from *:
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         cpp_RmmResourceAdaptor&) except +
 
 

@@ -20,12 +20,11 @@
 namespace rapidsmpf::communicator {
 
 /**
- * @brief Interface of the current exchange implementations, such as
- * `TagMetadataPayloadExchange`.
+ * @brief The types shared by the exchanges, such as `Message` and `AllocateBufferFn`.
  *
  * Kept until the flat design is complete. The collectives use
  * `RoutedMetadataPayloadExchange`, which defines the semantics of exchanging messages,
- * receive buffer allocation and termination that implementations follow.
+ * receive buffer allocation and termination.
  *
  * @note This class is not thread-safe. All methods except `sendable_memory_types()` must
  * be called from the same thread.

@@ -11,8 +11,8 @@ from libcpp.unordered_map cimport unordered_map
 from libcpp.vector cimport vector
 from rmm.librmm.cuda_stream_pool cimport cuda_stream_pool
 from rmm.librmm.cuda_stream_ref cimport stream_ref
-from rmm.librmm.memory_resource cimport (any_resource, device_accessible,
-                                         device_async_resource_ref)
+from rmm.librmm.memory_resource cimport (any_device_resource,
+                                         device_resource_ref)
 from rmm.pylibrmm.cuda_stream_pool cimport CudaStreamPool
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
@@ -78,6 +78,14 @@ cdef extern from "<rapidsmpf/memory/memory_events.hpp>" namespace "rapidsmpf":
         vector[cpp_SpillEvent] spill_events
         uint64_t dropped_spill_event_count
 
+    cdef cppclass cpp_ReservationEventBatch "rapidsmpf::ReservationEventBatch":
+        vector[cpp_ReservationEvent] reservation_events
+        uint64_t dropped_reservation_event_count
+
+    cdef cppclass cpp_SpillEventBatch "rapidsmpf::SpillEventBatch":
+        vector[cpp_SpillEvent] spill_events
+        uint64_t dropped_spill_event_count
+
 cdef extern from "<rapidsmpf/memory/buffer_resource.hpp>" nogil:
     cdef enum class AllowOverbooking"rapidsmpf::AllowOverbooking"(bool_t):
         NO
@@ -90,7 +98,7 @@ cdef extern from "<rapidsmpf/memory/buffer_resource.hpp>" nogil:
     cdef cppclass cpp_BufferResource "rapidsmpf::BufferResource":
         @staticmethod
         shared_ptr[cpp_BufferResource] create(
-            any_resource[device_accessible],
+            any_device_resource,
             optional[cpp_PinnedPoolProperties],
             unordered_map[MemoryType, int64_t],
             optional[cpp_Duration],
@@ -111,11 +119,13 @@ cdef extern from "<rapidsmpf/memory/buffer_resource.hpp>" nogil:
         void set_memory_limit(MemoryType mem_type, int64_t limit) except +ex_handler
         void start_memory_event_recording() except +ex_handler
         cpp_MemoryEventBatch drain_memory_events() except +ex_handler
+        cpp_ReservationEventBatch drain_reservation_events() except +ex_handler
+        cpp_SpillEventBatch drain_spill_events() except +ex_handler
         cpp_MemoryEventBatch stop_memory_event_recording() except +ex_handler
         cpp_SpillManager &spill_manager() except +ex_handler
         size_t release(cpp_MemoryReservation&, size_t) except +ex_handler
         shared_ptr[cpp_Statistics] statistics() except +ex_handler
-        device_async_resource_ref device_mr() noexcept
+        device_resource_ref device_mr() noexcept
         cpp_RmmResourceAdaptor& device_mr_adaptor() noexcept
         optional[cpp_PinnedMemoryResource] try_pinned_mr() except +ex_handler
         const shared_ptr[cpp_DiskResource]& disk_resource() noexcept
@@ -185,6 +195,16 @@ cdef class MemoryEventBatch:
     cdef readonly uint64_t dropped_spill_event_count
 
 
+cdef class ReservationEventBatch:
+    cdef readonly list reservation_events
+    cdef readonly uint64_t dropped_reservation_event_count
+
+
+cdef class SpillEventBatch:
+    cdef readonly list spill_events
+    cdef readonly uint64_t dropped_spill_event_count
+
+
 cdef class BufferResource:
     cdef object __weakref__
     cdef shared_ptr[cpp_BufferResource] _handle
@@ -197,9 +217,9 @@ cdef class BufferResource:
 
 
 cdef class OwningDeviceMemoryResource(DeviceMemoryResource):
-    cdef any_resource[device_accessible] c_obj
+    cdef any_device_resource c_obj
 
     @staticmethod
     cdef OwningDeviceMemoryResource _create(
-        any_resource[device_accessible] resource,
+        any_device_resource resource,
     )
