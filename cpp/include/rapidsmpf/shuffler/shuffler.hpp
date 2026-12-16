@@ -251,9 +251,10 @@ class Shuffler {
      * pressure may be stored on disk, so extracted chunks may be disk-backed. Use
      * `unspill_partitions()` to move them back to device memory.
      *
-     * @note Under memory pressure, received partitions are spilled in descending
-     * partition ID order. For best performance, extract partitions in ascending
-     * partition ID order.
+     * @note Under memory pressure, the shuffler currently spills received partitions
+     * with the highest partition IDs first, so extracting partitions in ascending
+     * partition ID order tends to perform best. This order is not guaranteed and may
+     * change.
      *
      * @param pid The ID of the partition to extract.
      * @return A vector of PackedData chunks associated with the partition.
