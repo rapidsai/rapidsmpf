@@ -170,8 +170,8 @@ void expect_bounded_teardown(
  */
 std::shared_ptr<rapidsmpf::Communicator> new_tcp_comm() {
     // UCX reads these only when the communicator's context is created, on this thread.
-    // The global communicator's progress threads don't read the environment, so
-    // setting it here doesn't race with them in practice.
+    // No other thread, including those of the new communicator, reads the environment,
+    // so setting and restoring it here doesn't race in practice.
     ScopedEnv tls{"UCX_TLS", "tcp,self"};
     ScopedEnv devices{"UCX_NET_DEVICES", "lo"};
     return GlobalEnvironment->new_comm();
