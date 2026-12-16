@@ -86,6 +86,7 @@ target_sources(
           test_chunk.cpp
           test_communicator.cpp
           test_config.cpp
+          test_copy_worker.cpp
           test_cuda_stream.cpp
           test_cupti_monitor.cpp
           test_disk_resource.cpp
