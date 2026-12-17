@@ -290,10 +290,10 @@ void CUDART_CB block_until_released(void* flag) {
 
 }  // namespace
 
-// A new host buffer must not report its latest write as done before its stream has
-// reached the allocation: a pinned block comes from a stream-ordered pool and may still
-// be in use by stream-ordered work of its previous owner. Before the fix, the host
-// `Buffer` constructor recorded no event and this reported "done" at once.
+// A new pinned host buffer must not report its latest write as done before its stream
+// has reached the allocation: a pinned block comes from a stream-ordered pool and may
+// still be in use by stream-ordered work of its previous owner. A new host buffer is
+// allocated synchronously, so it is ready while its stream is still busy.
 class BufferHostWriteEventTest : public ::testing::TestWithParam<MemoryType> {};
 
 INSTANTIATE_TEST_SUITE_P(
@@ -303,7 +303,7 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<MemoryType>& info) { return to_string(info.param); }
 );
 
-TEST_P(BufferHostWriteEventTest, NotReadyUntilStreamReachesAllocation) {
+TEST_P(BufferHostWriteEventTest, ReadyOnceTheAllocationIsDone) {
     MemoryType const mem_type = GetParam();
     if (mem_type == MemoryType::PINNED_HOST && !is_pinned_memory_resources_supported()) {
         GTEST_SKIP() << "Pinned memory resources are not supported on this system";
@@ -346,8 +346,12 @@ TEST_P(BufferHostWriteEventTest, NotReadyUntilStreamReachesAllocation) {
         auto [reserve, overbooking] = br->reserve(mem_type, 1_MiB, AllowOverbooking::YES);
         buffer = br->make_buffer(1_MiB, stream, reserve);
         EXPECT_EQ(buffer->mem_type(), mem_type);
-        EXPECT_FALSE(buffer->is_latest_write_done());
-        EXPECT_THROW(std::ignore = buffer->exclusive_data_access(), std::logic_error);
+        if (mem_type == MemoryType::HOST) {
+            EXPECT_TRUE(buffer->is_latest_write_done());
+        } else {
+            EXPECT_FALSE(buffer->is_latest_write_done());
+            EXPECT_THROW(std::ignore = buffer->exclusive_data_access(), std::logic_error);
+        }
     }  // `release` unblocks and synchronizes `stream`.
     EXPECT_TRUE(buffer->is_latest_write_done());
 }

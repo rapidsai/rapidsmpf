@@ -17,10 +17,12 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -29,6 +31,7 @@
 
 #include <rapidsmpf/disk/disk_buffer.hpp>
 #include <rapidsmpf/disk/disk_resource.hpp>
+#include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 
 #include "environment.hpp"
@@ -167,6 +170,38 @@ TEST_F(DiskResourceTest, RoundTrip) {
 
     EXPECT_EQ(destination, pattern);
     ASSERT_TRUE(std::filesystem::remove(path));
+}
+
+// A new disk buffer is created without stream work, so it is ready while its stream
+// is still busy.
+TEST_F(DiskResourceTest, NewDiskBufferIsReadyWhileItsStreamIsBusy) {
+    auto const stream = br_->stream_pool()->get_stream();
+    std::atomic<bool> release{false};
+
+    // Unblock and drain the stream on every exit path, so a failure can't hang.
+    struct Release {
+        std::atomic<bool>& flag;
+        cuda::stream_ref stream;
+
+        ~Release() {
+            flag = true;
+            std::ignore = cudaStreamSynchronize(stream.get());
+        }
+    } const guard{release, stream};
+
+    RAPIDSMPF_CUDA_TRY(cudaLaunchHostFunc(
+        stream.get(),
+        [](void* flag) {
+            while (!static_cast<std::atomic<bool>*>(flag)->load()) {
+                std::this_thread::yield();
+            }
+        },
+        &release
+    ));
+    auto [reservation, _] = br_->reserve(MemoryType::DISK, 1024, AllowOverbooking::YES);
+    auto buffer = br_->make_buffer(1024, stream, reservation);
+    EXPECT_EQ(buffer->mem_type(), MemoryType::DISK);
+    EXPECT_TRUE(buffer->is_latest_write_done());
 }
 
 TEST_F(DiskResourceTest, UnalignedOffsetRoundTrip) {

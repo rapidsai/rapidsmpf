@@ -22,7 +22,10 @@
 namespace rapidsmpf {
 
 Buffer::Buffer(
-    std::unique_ptr<HostBuffer> host_buffer, cuda::stream_ref stream, MemoryType mem_type
+    std::unique_ptr<HostBuffer> host_buffer,
+    cuda::stream_ref stream,
+    MemoryType mem_type,
+    ReadyImmediately ready_immediately
 )
     : size{host_buffer ? host_buffer->size() : 0},
       mem_type_{mem_type},
@@ -38,8 +41,10 @@ Buffer::Buffer(
         "memory type is not suitable for a host buffer",
         std::logic_error
     );
-    // Record the allocation as the latest write on `stream`.
-    latest_write_event_.record(stream_);
+    if (ready_immediately == ReadyImmediately::NO) {
+        // Record the allocation as the latest write on `stream`.
+        latest_write_event_.record(stream_);
+    }
 }
 
 Buffer::Buffer(std::unique_ptr<rmm::device_buffer> device_buffer, MemoryType mem_type)
@@ -70,7 +75,6 @@ Buffer::Buffer(std::unique_ptr<DiskBuffer> disk_buffer, cuda::stream_ref stream)
         "the disk buffer cannot be NULL",
         std::invalid_argument
     );
-    latest_write_event_.record(stream_);
 }
 
 void Buffer::throw_if_locked() const {

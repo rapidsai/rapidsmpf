@@ -314,22 +314,43 @@ class Buffer {
 
   private:
     /**
+     * @brief Whether a new Buffer is ready right away, without an initial write event.
+     *
+     * Memory with no pending work, such as host memory, which is allocated
+     * synchronously, can be used right away. Recording its allocation on a busy stream
+     * would make it look busy until unrelated work on that stream is done.
+     *
+     * For example, a communicator writes received data into a buffer on the host, not
+     * in stream order, so it posts a receive only once `is_latest_write_done()` is
+     * `true`. A new host buffer for a receive is ready right away, while one that
+     * recorded its allocation would delay the receive until its stream is idle.
+     *
+     * Only the initial write event is affected. After construction, the Buffer is a
+     * normal stream-ordered Buffer, and later writes are recorded as usual.
+     */
+    enum class ReadyImmediately : bool {
+        NO,
+        YES
+    };
+
+    /**
      * @brief Construct a stream-ordered Buffer from a host buffer.
      *
      * Adopts @p host_buffer as the Buffer's storage and associates the Buffer with
      * @p stream for subsequent stream-ordered operations.
      *
-     * At construction, the Buffer records an initial "latest write" on @p stream, so
-     * `is_latest_write_done()` will become `true` once all work enqueued on @p stream
-     * up to this point has completed.
+     * Records an initial "latest write" on @p stream unless @p ready_immediately is
+     * `ReadyImmediately::YES`, see `ReadyImmediately`.
      *
      * @note No synchronization is performed by the constructor. Any producer that
      * initialized or modified @p host_buffer must have enqueued that work on @p stream
-     * (or established ordering with it) for correctness.
+     * (or established ordering with it) for correctness. With `ReadyImmediately::YES`,
+     * @p host_buffer must have no pending work.
      *
      * @param host_buffer Unique pointer to a vector containing host memory.
      * @param stream CUDA stream to associate with the Buffer for future operations.
      * @param mem_type The memory type of the underlying @p host_buffer.
+     * @param ready_immediately Whether the Buffer is ready right away.
      *
      * @throws std::invalid_argument If @p host_buffer is null.
      * @throws std::logic_error If the buffer is locked, or @p mem_type is not suitable
@@ -341,7 +362,8 @@ class Buffer {
     Buffer(
         std::unique_ptr<HostBuffer> host_buffer,
         cuda::stream_ref stream,
-        MemoryType mem_type
+        MemoryType mem_type,
+        ReadyImmediately ready_immediately
     );
 
     /**
@@ -371,7 +393,10 @@ class Buffer {
     /**
      * @brief Construct a stream-ordered Buffer from a disk-backed handle.
      *
-     * @param disk_buffer Unique pointer to a disk buffer. Must be non-null.
+     * Doesn't record a latest write, so `is_latest_write_done()` is `true` right away.
+     *
+     * @param disk_buffer Unique pointer to a disk buffer, with no work pending on it.
+     * Must be non-null.
      * @param stream CUDA stream associated with subsequent in-memory operations.
      */
     Buffer(std::unique_ptr<DiskBuffer> disk_buffer, cuda::stream_ref stream);
