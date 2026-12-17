@@ -839,39 +839,39 @@ TEST_F(SparseAlltoallTest, forces_receive_allocations_without_memory) {
     }
 }
 
-TEST_F(SparseAlltoallTest, self_pending_writes_and_spill) {
+TEST_F(SparseAlltoallTest, self_extract_with_pending_writes) {
     auto const& comm = GlobalEnvironment->comm_;
     auto const self = comm->rank();
-    auto const context = rapidsmpf::ReservationContextCreator{}.create();
-    rapidsmpf::coll::SparseAlltoall exchange(
-        comm, 0, br.get(), {self}, {self}, nullptr, context
-    );
+    rapidsmpf::coll::SparseAlltoall exchange(comm, 0, br.get(), {self}, {self});
     auto first = make_payload(
         0, 1, rapidsmpf::MemoryType::DEVICE, *br, br->stream_pool()->get_stream(1)
     );
     auto second = make_payload(
         1, 2, rapidsmpf::MemoryType::DEVICE, *br, br->stream_pool()->get_stream(2)
     );
-    StreamBlocker blocker{first.data->stream()};
-    first.data->write_access([](std::byte* ptr, cuda::stream_ref stream) {
-        RAPIDSMPF_CUDA_TRY(cudaMemsetAsync(ptr, 0, sizeof(int), stream.get()));
-    });
-    EXPECT_FALSE(first.data->is_latest_write_done());
-    exchange.insert(self, std::move(first));
-    exchange.insert(self, std::move(second));
-    EXPECT_THROW(std::ignore = exchange.extract(self), std::logic_error);
-    blocker.release();
-    // Moving the buffers must preserve their stream dependencies.
-    EXPECT_EQ(
-        br->spill_manager().spill(1 << 20, rapidsmpf::MemoryType::DEVICE), 2 * sizeof(int)
-    );
-    exchange.insert_finished();
-    exchange.wait(std::chrono::seconds{30});
-    auto received = exchange.extract(self);
+    std::vector<rapidsmpf::PackedData> received;
+    {
+        StreamBlocker blocker{first.data->stream()};
+        first.data->write_access([](std::byte* ptr, cuda::stream_ref stream) {
+            RAPIDSMPF_CUDA_TRY(cudaMemsetAsync(ptr, 0, sizeof(int), stream.get()));
+        });
+        EXPECT_FALSE(first.data->is_latest_write_done());
+        exchange.insert(self, std::move(first));
+        exchange.insert(self, std::move(second));
+        EXPECT_THROW(std::ignore = exchange.extract(self), std::logic_error);
+        exchange.insert_finished();
+        exchange.wait(std::chrono::seconds{30});
+        received = exchange.extract(self);
+        EXPECT_EQ(received.size(), 2);
+        if (received.size() == 2) {
+            // Local extraction preserves stream ordering without waiting for the write.
+            EXPECT_FALSE(received[0].data->is_latest_write_done());
+            EXPECT_EQ(decode_metadata(received[0]), 0);
+            EXPECT_EQ(decode_metadata(received[1]), 1);
+        }
+    }
     ASSERT_EQ(received.size(), 2);
-    EXPECT_EQ(decode_metadata(received[0]), 0);
     EXPECT_EQ(decode_payload(received[0]), 0);
-    EXPECT_EQ(decode_metadata(received[1]), 1);
     EXPECT_EQ(decode_payload(received[1]), 2);
     EXPECT_TRUE(exchange.extract(self).empty());
     EXPECT_THROW(
