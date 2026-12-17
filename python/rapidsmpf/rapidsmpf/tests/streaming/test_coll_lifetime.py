@@ -11,11 +11,17 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.streaming.coll import Collective
 from rapidsmpf.streaming.coll.allgather import AllGather
 from rapidsmpf.streaming.coll.shuffler import ShufflerAsync
 from rapidsmpf.streaming.coll.sparse_alltoall import SparseAlltoall
-from rapidsmpf.testing import make_partition_data, validate_partition_data
+from rapidsmpf.testing import (
+    generate_packed_data,
+    make_partition_data,
+    validate_packed_data,
+    validate_partition_data,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -261,6 +267,52 @@ def test_shuffler_op_id_reuse_after_aclose(
     async def run() -> None:
         await shuffle(42)
         await shuffle(123)
+
+    asyncio.run(run())
+
+
+def test_sparse_alltoall_op_id_reuse_after_aclose(
+    context: Context, comm: Communicator, stream: Stream
+) -> None:
+    srcs, dsts = ring_peers(comm)
+
+    async def exchange(base: int) -> None:
+        async with make_sparse_alltoall_with_self(context, comm, 0) as coll:
+            for dst in [*dsts, comm.rank]:
+                coll.insert(
+                    dst, generate_packed_data(1, base + comm.rank, stream, context.br())
+                )
+            await coll.insert_finished()
+            for src in [*srcs, comm.rank]:
+                results = coll.extract(src)
+                assert len(results) == 1
+                validate_packed_data(results[0], 1, base + src)
+
+    async def run() -> None:
+        await exchange(42)
+        await exchange(123)
+
+    asyncio.run(run())
+
+
+def test_sparse_alltoall_releases_unextracted_data(
+    context: Context, comm: Communicator, stream: Stream
+) -> None:
+    br = context.br()
+    available = br.memory_available(MemoryType.DEVICE)
+
+    async def wait_for_release() -> None:
+        while br.memory_available(MemoryType.DEVICE) != available:
+            await asyncio.sleep(0.001)
+
+    async def run() -> None:
+        async with make_sparse_alltoall_with_self(context, comm, 0) as coll:
+            for value in range(3):
+                coll.insert(comm.rank, generate_packed_data(1, value, stream, br))
+            await coll.insert_finished()
+        await assert_closed(coll)
+        # The C++ waiter can still own the collective while its frame unwinds.
+        await asyncio.wait_for(wait_for_release(), timeout=5)
 
     asyncio.run(run())
 
