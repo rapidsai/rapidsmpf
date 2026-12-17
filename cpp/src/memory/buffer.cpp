@@ -15,6 +15,7 @@
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
+#include <rapidsmpf/rmm_resource_adaptor.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/stream_ordered_timing.hpp>
 #include <rapidsmpf/utils/string.hpp>
@@ -107,6 +108,28 @@ std::byte* Buffer::exclusive_data_access() {
             [](auto& storage) { return reinterpret_cast<std::byte*>(storage->data()); },
             [](DiskBufferT&) -> std::byte* {
                 RAPIDSMPF_FAIL("disk-backed buffers do not expose a data pointer");
+            },
+        },
+        storage_
+    );
+}
+
+void Buffer::release_owner() noexcept {
+    std::visit(
+        overloaded{
+            [](DeviceBufferT& device) {
+                if (device == nullptr) {
+                    return;
+                }
+                auto mr = device->memory_resource();
+                if (auto* rma = cuda::mr::resource_cast<RmmResourceAdaptor>(&mr)) {
+                    rma->release_owner();
+                }
+            },
+            [](auto& storage) {
+                if (storage != nullptr) {
+                    storage->release_owner();
+                }
             },
         },
         storage_

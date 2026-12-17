@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -27,6 +28,7 @@
 
 #include <rapidsmpf/communicator/mpi.hpp>
 #include <rapidsmpf/error.hpp>
+#include <rapidsmpf/memory/back_ref_mixin.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
@@ -1893,4 +1895,35 @@ TEST(BufferResource, ReservationPolicyFromOptions) {
     );
     EXPECT_DOUBLE_EQ(created->memory_reserve_timeout().count(), 2.0);
     EXPECT_EQ(created->allow_overbooking_by_default(), AllowOverbooking::NO);
+}
+
+namespace {
+struct BackRefOwner {};
+
+struct BackRefResource : public BackRefMixin<BackRefOwner> {};
+}  // namespace
+
+// A copy keeps the owner alive until `release_owner()`. Moving keeps that state, and
+// copying promotes the weak reference again, or throws once the owner is gone.
+TEST(BackRefMixin, ReleaseOwner) {
+    auto owner = std::make_shared<BackRefOwner>();
+    BackRefResource resource;
+    resource.set_backref(owner);
+    EXPECT_EQ(owner.use_count(), 1);
+
+    BackRefResource copy{resource};
+    EXPECT_EQ(owner.use_count(), 2);
+    copy.release_owner();
+    EXPECT_EQ(owner.use_count(), 1);
+
+    BackRefResource moved{std::move(copy)};
+    EXPECT_EQ(owner.use_count(), 1);
+    {
+        BackRefResource promoted{moved};
+        EXPECT_EQ(owner.use_count(), 2);
+    }
+    EXPECT_EQ(owner.use_count(), 1);
+
+    owner.reset();
+    EXPECT_THROW(BackRefResource{moved}, std::bad_weak_ptr);
 }

@@ -351,3 +351,42 @@ TEST_P(BufferHostWriteEventTest, NotReadyUntilStreamReachesAllocation) {
     }  // `release` unblocks and synchronizes `stream`.
     EXPECT_TRUE(buffer->is_latest_write_done());
 }
+
+// A buffer keeps its buffer resource alive, unless `release_owner()` is called. Then it
+// only keeps the memory or disk resource it was allocated from alive.
+TEST(BufferReleaseOwner, BufferNoLongerKeepsItsBufferResourceAlive) {
+    std::vector<MemoryType> mem_types{
+        MemoryType::HOST, MemoryType::DEVICE, MemoryType::DISK
+    };
+    if (is_pinned_memory_resources_supported()) {
+        mem_types.push_back(MemoryType::PINNED_HOST);
+    }
+    rmm::mr::cuda_memory_resource mr;
+    cuda::stream_ref stream{cudaStreamLegacy};
+    for (auto mem_type : mem_types) {
+        for (bool release : {false, true}) {
+            TempDir temp_dir;
+            auto br = BufferResource::create(
+                mr,
+                is_pinned_memory_resources_supported()
+                    ? std::optional<PinnedPoolProperties>{PinnedPoolProperties{}}
+                    : PinnedMemoryDisabled,
+                {},
+                std::nullopt,
+                std::make_shared<StreamPool>(1),
+                Statistics::disabled(),
+                temp_dir.path()
+            );
+            std::weak_ptr<BufferResource> weak = br;
+            auto buffer = br->make_buffer(stream, br->reserve_or_fail(64, mem_type));
+            if (release) {
+                buffer->release_owner();
+            }
+            br.reset();
+            EXPECT_EQ(weak.expired(), release)
+                << "mem_type=" << to_string(mem_type) << " release=" << release;
+            buffer.reset();
+            EXPECT_TRUE(weak.expired());
+        }
+    }
+}

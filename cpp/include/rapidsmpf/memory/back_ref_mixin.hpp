@@ -117,6 +117,17 @@ class BackRefMixin {
         strong_.reset();
     }
 
+    /**
+     * @brief Stop *this* from keeping the back-referenced owner alive.
+     *
+     * Only affects *this*, which keeps its weak reference. Moving *this* preserves
+     * that, while copying it promotes the weak reference again, and throws
+     * `std::bad_weak_ptr` if the owner has been destroyed.
+     */
+    void release_owner() noexcept {
+        strong_.reset();
+    }
+
   private:
     std::weak_ptr<BackRef> weak_{};
     std::shared_ptr<BackRef> strong_{};

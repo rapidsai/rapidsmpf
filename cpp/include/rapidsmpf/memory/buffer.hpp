@@ -212,6 +212,26 @@ class Buffer {
     void unlock();
 
     /**
+     * @brief Stop this buffer from keeping its `BufferResource` alive.
+     *
+     * A buffer allocated by a `BufferResource` keeps it alive, through the
+     * back-reference of the memory or disk resource the buffer was allocated from.
+     * After this call, the buffer only keeps that resource alive. This is for buffers
+     * owned by the buffer resource itself, like the buffers of its staging pools, which
+     * would otherwise keep it alive forever.
+     *
+     * The caller must keep the buffer resource alive by other means: if the buffer
+     * holds the last reference, this call destroys the buffer resource. The buffer must
+     * still be destroyed before its buffer resource, since it uses a stream of the
+     * buffer resource's stream pool. Not thread-safe with other uses of the buffer.
+     *
+     * A no-op for a buffer that doesn't keep a buffer resource alive, such as an empty
+     * host buffer, and for a pinned host buffer adopted from an `rmm::device_buffer` by
+     * `BufferResource::move()`, which keeps it alive through the adopted buffer.
+     */
+    void release_owner() noexcept;
+
+    /**
      * @brief Get the memory type of the buffer.
      *
      * @return The memory type of the buffer.

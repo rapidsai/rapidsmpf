@@ -10,7 +10,9 @@
 #include <rapidsmpf/cuda_stream.hpp>
 #include <rapidsmpf/memory/cuda_memcpy_async.hpp>
 #include <rapidsmpf/memory/host_buffer.hpp>
+#include <rapidsmpf/memory/host_memory_resource.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
+#include <rapidsmpf/memory/pinned_memory_resource.hpp>
 #include <rapidsmpf/memory/resource_types.hpp>
 
 namespace rapidsmpf {
@@ -27,8 +29,9 @@ HostBuffer::HostBuffer(
             mr.allocate(stream_, size, alignof(::cuda::std::max_align_t))
         );
         span_ = std::span<std::byte>{ptr, size};
-        deallocate_fn_ = [mr = std::move(mr), ptr, size](cuda::stream_ref s) mutable {
-            mr.deallocate(s, ptr, size, alignof(::cuda::std::max_align_t));
+        mr_ = std::make_shared<cuda::mr::any_host_resource>(std::move(mr));
+        deallocate_fn_ = [mr = mr_, ptr, size](cuda::stream_ref s) {
+            mr->deallocate(s, ptr, size, alignof(::cuda::std::max_align_t));
         };
     }
 }
@@ -50,12 +53,25 @@ void HostBuffer::deallocate_async() noexcept {
         deallocate_fn_ = nullptr;
     }
     span_ = {};
+    mr_.reset();
+}
+
+void HostBuffer::release_owner() noexcept {
+    if (mr_ == nullptr) {
+        return;
+    }
+    if (auto* mr = cuda::mr::resource_cast<HostMemoryResource>(mr_.get())) {
+        mr->release_owner();
+    } else if (auto* mr = cuda::mr::resource_cast<PinnedMemoryResource>(mr_.get())) {
+        mr->release_owner();
+    }
 }
 
 HostBuffer::HostBuffer(HostBuffer&& other) noexcept
     : stream_{other.stream_},
       span_{std::exchange(other.span_, {})},
-      deallocate_fn_{std::exchange(other.deallocate_fn_, {})} {}
+      deallocate_fn_{std::exchange(other.deallocate_fn_, {})},
+      mr_{std::exchange(other.mr_, {})} {}
 
 HostBuffer& HostBuffer::operator=(HostBuffer&& other) {
     if (this != &other) {
@@ -67,6 +83,7 @@ HostBuffer& HostBuffer::operator=(HostBuffer&& other) {
         stream_ = other.stream_;
         span_ = std::exchange(other.span_, {});
         deallocate_fn_ = std::exchange(other.deallocate_fn_, {});
+        mr_ = std::exchange(other.mr_, {});
     }
     return *this;
 }

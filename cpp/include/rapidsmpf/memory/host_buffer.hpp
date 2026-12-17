@@ -84,6 +84,14 @@ class HostBuffer {
     void deallocate_async() noexcept;
 
     /**
+     * @brief Stop this buffer from keeping the owner of its memory resource alive.
+     *
+     * See `Buffer::release_owner()`. A no-op for a buffer that wasn't allocated from a
+     * memory resource of a `BufferResource`.
+     */
+    void release_owner() noexcept;
+
+    /**
      * @brief Get the CUDA stream associated with this buffer.
      *
      * @return CUDA stream view.
@@ -235,6 +243,9 @@ class HostBuffer {
     /// @brief Callable that releases the underlying memory when invoked with the current
     /// stream. Null when the buffer is empty.
     std::function<void(cuda::stream_ref)> deallocate_fn_{};
+    /// @brief The memory resource the buffer was allocated from, shared with
+    /// `deallocate_fn_`. Null if the buffer doesn't own its memory through a resource.
+    std::shared_ptr<cuda::mr::any_host_resource> mr_{};
 };
 
 }  // namespace rapidsmpf

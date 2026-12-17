@@ -18,6 +18,7 @@ DiskBuffer::DiskBuffer(
 )
     : disk_{std::move(disk)}, size_{size}, stream_{stream} {
     RAPIDSMPF_EXPECTS(disk_ != nullptr, "disk resource cannot be null");
+    owner_ = *disk_;
     path_ = disk_->create_unique_path();
 }
 
@@ -28,6 +29,7 @@ DiskBuffer::DiskBuffer(
 )
     : disk_{std::move(disk)}, size_{0}, stream_{stream} {
     RAPIDSMPF_EXPECTS(disk_ != nullptr, "disk resource cannot be null");
+    owner_ = *disk_;
     path_ = disk_->adopt(path);
     // `path_` is owned from here on; if the size query throws, the destructor is not
     // run, so release the file explicitly.
@@ -41,6 +43,7 @@ DiskBuffer::DiskBuffer(
 
 DiskBuffer::DiskBuffer(DiskBuffer&& other) noexcept
     : disk_{std::move(other.disk_)},
+      owner_{std::move(other.owner_)},
       path_{std::exchange(other.path_, {})},
       size_{std::exchange(other.size_, 0)},
       stream_{other.stream_} {}
@@ -49,6 +52,7 @@ DiskBuffer& DiskBuffer::operator=(DiskBuffer&& other) noexcept {
     if (this != &other) {
         deallocate();
         disk_ = std::move(other.disk_);
+        owner_ = std::move(other.owner_);
         size_ = other.size_;  // Before `release()`, which resets it.
         path_ = other.release();
         stream_ = other.stream_;
@@ -63,10 +67,18 @@ std::filesystem::path DiskBuffer::release() noexcept {
 
 void DiskBuffer::relocate(std::shared_ptr<DiskResource> disk) {
     RAPIDSMPF_EXPECTS(disk != nullptr, "disk resource cannot be null");
+    // Copy the back-reference first, since it may throw, to leave this buffer
+    // unchanged on failure.
+    BackRefMixin<BufferResource> owner{*disk};
     if (!path_.empty()) {
         path_ = disk->adopt(path_);
     }
+    owner_ = std::move(owner);
     disk_ = std::move(disk);
+}
+
+void DiskBuffer::release_owner() noexcept {
+    owner_.release_owner();
 }
 
 std::size_t DiskBuffer::file_size() const {

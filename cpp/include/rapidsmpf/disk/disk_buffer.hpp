@@ -31,9 +31,14 @@ class DiskBuffer {
     /**
      * @brief Create a file-backed buffer.
      *
+     * The buffer keeps @p disk alive, and the buffer resource @p disk belongs to, if
+     * any.
+     *
      * @param disk Disk resource used to create and access the backing file.
      * @param size Logical buffer size in bytes.
      * @param stream CUDA stream associated with the buffer.
+     *
+     * @throws std::bad_weak_ptr if the buffer resource of @p disk has been destroyed.
      */
     DiskBuffer(
         std::shared_ptr<DiskResource> disk, std::size_t size, cuda::stream_ref stream
@@ -46,9 +51,13 @@ class DiskBuffer {
      * copies it if it is on a different filesystem. The logical size is the file's size.
      * Like any backing file, it is deleted when the buffer is deallocated or destroyed.
      *
+     * The buffer keeps @p disk alive, and the buffer resource @p disk belongs to, if
+     * any.
+     *
      * @param disk Disk resource used to access the backing file.
      * @param path Existing regular file to take ownership of.
      * @param stream CUDA stream associated with the buffer.
+     * @throws std::bad_weak_ptr if the buffer resource of @p disk has been destroyed.
      * @throws std::invalid_argument if @p path is not an existing regular file.
      * @throws std::runtime_error if the file cannot be placed under @p disk's directory.
      * @throws std::filesystem::filesystem_error if the file's size cannot be queried. The
@@ -184,14 +193,29 @@ class DiskBuffer {
      * Uses `DiskResource::adopt()`, which copies the file when @p disk is on a different
      * filesystem. If relocation fails, this buffer is left unchanged.
      *
+     * Afterwards the buffer keeps the buffer resource of @p disk alive, also after an
+     * earlier `release_owner()`. It keeps using its stream, which may belong to the
+     * stream pool of another buffer resource.
+     *
      * @param disk Disk resource to move the backing file to.
      * @throws std::invalid_argument if the backing file no longer exists.
      * @throws std::runtime_error if the file cannot be relocated.
+     * @throws std::bad_weak_ptr if the buffer resource of @p disk has been destroyed.
      */
     void relocate(std::shared_ptr<DiskResource> disk);
 
+    /**
+     * @brief Stop this buffer from keeping its buffer resource alive.
+     *
+     * See `Buffer::release_owner()`. The buffer still keeps its disk resource alive.
+     */
+    void release_owner() noexcept;
+
   private:
     std::shared_ptr<DiskResource> disk_;
+    /// A copy of the back-reference of `disk_`, which keeps the buffer resource of
+    /// `disk_` alive like the buffer resource of any other buffer.
+    BackRefMixin<BufferResource> owner_;
     std::filesystem::path path_;
     std::size_t size_;
     cuda::stream_ref stream_;
