@@ -240,7 +240,6 @@ Shuffler::Shuffler(
       }()},
       reservation_context_{reservation_context},
       to_send_{},
-      received_{safe_cast<std::size_t>(total_num_partitions)},
       comm_{[&comm] {
           RAPIDSMPF_EXPECTS(comm != nullptr, "the communicator pointer cannot be NULL");
           return std::move(comm);
