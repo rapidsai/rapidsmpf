@@ -25,24 +25,48 @@ std::span<TransferMemoryTypes const> TagRoute::transfer_memory_types() const noe
     return transfer_memory_types_;
 }
 
-void TagRoute::send(Rank dst, TransferID id, std::unique_ptr<Buffer> payload) {
-    RAPIDSMPF_EXPECTS(payload != nullptr, "the payload cannot be NULL");
-    RAPIDSMPF_EXPECTS(!sends_.contains(id), "send transfer ID already in flight");
-    sends_.emplace(id, comm_->send(std::move(payload), dst, tag_));
+namespace {
+void check_chunk(std::unique_ptr<Buffer> const& buffer, std::size_t size) {
+    RAPIDSMPF_EXPECTS(buffer != nullptr, "the chunk buffer cannot be NULL");
+    RAPIDSMPF_EXPECTS(
+        size > 0 && size <= buffer->size, "the chunk size must fit in its buffer"
+    );
+}
+}  // namespace
+
+void TagRoute::track(
+    InFlight& in_flight, ChunkKey key, std::unique_ptr<Communicator::Future> future
+) {
+    auto const seq = next_seq_++;
+    in_flight.futures.emplace(seq, std::move(future));
+    in_flight.keys.emplace(seq, key);
+    in_flight.started.insert(key);
 }
 
-void TagRoute::recv(Rank src, TransferID id, std::unique_ptr<Buffer> buffer) {
-    RAPIDSMPF_EXPECTS(buffer != nullptr, "the receive buffer cannot be NULL");
-    RAPIDSMPF_EXPECTS(!recvs_.contains(id), "receive transfer ID already in flight");
-    recvs_.emplace(id, comm_->recv(src, tag_, std::move(buffer)));
+void TagRoute::send(
+    Rank dst, ChunkKey key, std::unique_ptr<Buffer> buffer, std::size_t size
+) {
+    check_chunk(buffer, size);
+    RAPIDSMPF_EXPECTS(!sends_.started.contains(key), "send chunk already in flight");
+    track(sends_, key, comm_->send(std::move(buffer), dst, tag_, size));
 }
 
-void TagRoute::complete(FutureMap& futures, std::vector<Transfer>& out) {
-    if (futures.empty()) {
+void TagRoute::recv(
+    Rank src, ChunkKey key, std::unique_ptr<Buffer> buffer, std::size_t size
+) {
+    check_chunk(buffer, size);
+    RAPIDSMPF_EXPECTS(!recvs_.started.contains(key), "receive chunk already in flight");
+    track(recvs_, key, comm_->recv(src, tag_, std::move(buffer), size));
+}
+
+void TagRoute::complete(InFlight& in_flight, std::vector<Chunk>& out) {
+    if (in_flight.futures.empty()) {
         return;
     }
-    for (auto& [id, future] : comm_->test_some(futures)) {
-        out.push_back({id, comm_->release_data(std::move(future))});
+    for (auto& [seq, future] : comm_->test_some(in_flight.futures)) {
+        auto const key = in_flight.keys.extract(seq).mapped();
+        in_flight.started.erase(key);
+        out.push_back({key, comm_->release_data(std::move(future))});
     }
 }
 
@@ -54,7 +78,7 @@ TagRoute::Completed TagRoute::progress() {
 }
 
 bool TagRoute::is_idle() const {
-    return sends_.empty() && recvs_.empty();
+    return sends_.futures.empty() && recvs_.futures.empty();
 }
 
 }  // namespace rapidsmpf::communicator

@@ -117,6 +117,56 @@ TEST_P(BasicCommunicatorTest, SendToSelf) {
     EXPECT_EQ(send_data_h, recv_data_h->copy_to_uint8_vector());
 }
 
+// Sends the first bytes of a buffer, and receives them into the first bytes of a larger
+// buffer.
+TEST_P(BasicCommunicatorTest, SendPrefixToSelf) {
+    if (GlobalEnvironment->type() == TestEnvironmentType::SINGLE) {
+        GTEST_SKIP() << "Unsupported send to self";
+    }
+    constexpr int nelems{10};
+    constexpr std::size_t prefix{6};
+    auto send_data_h = iota_vector<std::uint8_t>(nelems);
+    auto make_send_buf = [&] {
+        auto ret = br->make_buffer(stream, br->reserve_or_fail(nelems, memory_type()));
+        ret->write_access([&](std::byte* data, cuda::stream_ref stream) {
+            RAPIDSMPF_CUDA_TRY(
+                rapidsmpf::cuda_memcpy_async(data, send_data_h.data(), nelems, stream)
+            );
+        });
+        ret->stream().sync();
+        return ret;
+    };
+    auto make_recv_buf = [&] {
+        auto ret = br->make_buffer(stream, br->reserve_or_fail(nelems, memory_type()));
+        ret->stream().sync();
+        return ret;
+    };
+    rapidsmpf::Tag tag{0, 0};
+    EXPECT_THROW(
+        std::ignore = comm->send(make_send_buf(), comm->rank(), tag, nelems + 1),
+        std::invalid_argument
+    );
+    EXPECT_THROW(
+        std::ignore = comm->recv(comm->rank(), tag, make_recv_buf(), nelems + 1),
+        std::invalid_argument
+    );
+
+    auto send_fut = comm->send(make_send_buf(), comm->rank(), tag, prefix);
+    auto recv_fut = comm->recv(comm->rank(), tag, make_recv_buf(), prefix);
+    std::ignore = comm->wait(std::move(send_fut));
+    auto recv_buf = comm->wait(std::move(recv_fut));
+    ASSERT_EQ(recv_buf->size, nelems);
+    auto [host_reservation, host_ob] = br->reserve(
+        rapidsmpf::MemoryType::HOST, nelems, rapidsmpf::AllowOverbooking::YES
+    );
+    auto recv_data_h = br->move_to_host_buffer(std::move(recv_buf), host_reservation);
+    stream.sync();
+    auto received = recv_data_h->copy_to_uint8_vector();
+    received.resize(prefix);
+    send_data_h.resize(prefix);
+    EXPECT_EQ(send_data_h, received);
+}
+
 namespace {
 // MPI counts are `int`, so a message larger than INT_MAX bytes takes a different path
 // (#78).

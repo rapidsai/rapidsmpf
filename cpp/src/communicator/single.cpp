@@ -27,12 +27,16 @@ std::unique_ptr<Communicator::Future> Single::send(
     RAPIDSMPF_FAIL("Unexpected send to self", std::runtime_error);
 }
 
-std::unique_ptr<Communicator::Future> Single::send(std::unique_ptr<Buffer>, Rank, Tag) {
+std::unique_ptr<Communicator::Future> Single::send(
+    std::unique_ptr<Buffer>, Rank, Tag, std::optional<std::size_t>
+) {
     throw_if_aborted();
     RAPIDSMPF_FAIL("Unexpected send to self", std::runtime_error);
 }
 
-std::unique_ptr<Communicator::Future> Single::recv(Rank, Tag, std::unique_ptr<Buffer>) {
+std::unique_ptr<Communicator::Future> Single::recv(
+    Rank, Tag, std::unique_ptr<Buffer>, std::optional<std::size_t>
+) {
     throw_if_aborted();
     RAPIDSMPF_FAIL("Unexpected recv from self", std::runtime_error);
 }

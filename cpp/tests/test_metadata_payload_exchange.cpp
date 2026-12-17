@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -35,6 +37,7 @@
 
 #include "communicator/metadata_payload_exchange/routes/tag_route.hpp"
 #include "environment.hpp"
+#include "fake_communicator.hpp"
 #include "utils.hpp"
 
 using namespace rapidsmpf;
@@ -2063,9 +2066,10 @@ TEST_F(MetadataPayloadExchangeTest, StagedSendDoesNotBlockOtherPeers) {
     finish_and_wait();
 }
 
-// Each rank sends payloads to the next rank and receives them from the previous rank
-// with a `TagRoute` directly, without an exchange. Payload `i` starts with byte `i`, so a
-// payload received under the wrong transfer ID is detected.
+// Each rank sends payloads in chunks to the next rank and receives them from the
+// previous rank with a `TagRoute` directly, without an exchange. Payload `i` starts
+// with byte `i`, so a chunk received under the wrong key is detected. Chunk 0 is a whole
+// buffer, and chunk 1 is the first half of a buffer.
 TEST_F(MetadataPayloadExchangeTest, TagRouteMovesPayloads) {
     if (comm->nranks() < 2) {
         GTEST_SKIP() << "Test requires at least 2 ranks";
@@ -2074,8 +2078,11 @@ TEST_F(MetadataPayloadExchangeTest, TagRouteMovesPayloads) {
     Rank const prev_rank = (comm->rank() + comm->nranks() - 1) % comm->nranks();
     constexpr std::size_t num_payloads = 3;
     constexpr std::size_t data_size = 256;
-    auto const id_of = [](Rank sender, std::size_t i) -> Route::TransferID {
-        return (safe_cast<std::uint64_t>(sender) << 32) | i;
+    constexpr std::array<std::size_t, 2> chunk_sizes{data_size, data_size / 2};
+    auto const key_of = [](Rank sender, std::size_t i, std::size_t c) {
+        return Route::ChunkKey{
+            .id = (safe_cast<std::uint64_t>(sender) << 32) | i, .chunk = c
+        };
     };
     auto const content_of = [](std::size_t i) {
         std::vector<std::uint8_t> ret(data_size);
@@ -2100,27 +2107,34 @@ TEST_F(MetadataPayloadExchangeTest, TagRouteMovesPayloads) {
         ADDRESSABLE_MEMORY_TYPES.size() * ADDRESSABLE_MEMORY_TYPES.size()
     );
     EXPECT_TRUE(route.is_idle());
-    EXPECT_THROW(
-        route.send(next_rank, id_of(comm->rank(), 0), nullptr), std::logic_error
-    );
-    EXPECT_THROW(route.recv(prev_rank, id_of(prev_rank, 0), nullptr), std::logic_error);
 
     for (std::size_t i = 0; i < num_payloads; ++i) {
-        route.send(next_rank, id_of(comm->rank(), i), make_payload(i));
-        route.recv(prev_rank, id_of(prev_rank, i), allocate_receive_buffer(data_size));
+        for (std::size_t c = 0; c < chunk_sizes.size(); ++c) {
+            route.send(
+                next_rank, key_of(comm->rank(), i, c), make_payload(i), chunk_sizes[c]
+            );
+            route.recv(
+                prev_rank,
+                key_of(prev_rank, i, c),
+                allocate_receive_buffer(data_size),
+                chunk_sizes[c]
+            );
+        }
     }
-    // A transfer ID already in flight is rejected without starting a transfer.
+    // A chunk already in flight is rejected without starting a transfer.
+    auto const own = key_of(comm->rank(), 0, 0);
+    auto const prev = key_of(prev_rank, 0, 0);
     EXPECT_THROW(
-        route.send(next_rank, id_of(comm->rank(), 0), make_payload(0)), std::logic_error
+        route.send(next_rank, own, make_payload(0), data_size), std::logic_error
     );
     EXPECT_THROW(
-        route.recv(prev_rank, id_of(prev_rank, 0), allocate_receive_buffer(data_size)),
+        route.recv(prev_rank, prev, allocate_receive_buffer(data_size), data_size),
         std::logic_error
     );
     EXPECT_FALSE(route.is_idle());
 
-    std::vector<Route::Transfer> sent;
-    std::vector<Route::Transfer> received;
+    std::vector<Route::Chunk> sent;
+    std::vector<Route::Chunk> received;
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
     while (!route.is_idle() && std::chrono::steady_clock::now() < deadline) {
         auto completed = route.progress();
@@ -2129,26 +2143,66 @@ TEST_F(MetadataPayloadExchangeTest, TagRouteMovesPayloads) {
         std::this_thread::yield();
     }
     ASSERT_TRUE(route.is_idle());
-    ASSERT_EQ(sent.size(), num_payloads);
-    ASSERT_EQ(received.size(), num_payloads);
-    std::ranges::sort(sent, {}, &Route::Transfer::id);
-    std::ranges::sort(received, {}, &Route::Transfer::id);
+    std::size_t const num_chunks = num_payloads * chunk_sizes.size();
+    ASSERT_EQ(sent.size(), num_chunks);
+    ASSERT_EQ(received.size(), num_chunks);
+    std::ranges::sort(sent, {}, &Route::Chunk::key);
+    std::ranges::sort(received, {}, &Route::Chunk::key);
     for (std::size_t i = 0; i < num_payloads; ++i) {
-        EXPECT_EQ(sent[i].id, id_of(comm->rank(), i));
-        EXPECT_NE(sent[i].buffer, nullptr);
-        EXPECT_EQ(received[i].id, id_of(prev_rank, i));
-        ASSERT_NE(received[i].buffer, nullptr);
-        ASSERT_EQ(received[i].buffer->size, data_size);
-        std::vector<std::uint8_t> content(data_size);
-        RAPIDSMPF_CUDA_TRY(cuda_memcpy_async(
-            content.data(),
-            received[i].buffer->data(),
-            data_size,
-            received[i].buffer->stream()
-        ));
-        received[i].buffer->stream().sync();
-        EXPECT_EQ(content, content_of(i)) << "payload " << i;
+        for (std::size_t c = 0; c < chunk_sizes.size(); ++c) {
+            auto const k = i * chunk_sizes.size() + c;
+            EXPECT_EQ(sent[k].key, key_of(comm->rank(), i, c));
+            EXPECT_NE(sent[k].buffer, nullptr);
+            EXPECT_EQ(received[k].key, key_of(prev_rank, i, c));
+            ASSERT_NE(received[k].buffer, nullptr);
+            auto const size = chunk_sizes[c];
+            std::vector<std::uint8_t> content(size);
+            RAPIDSMPF_CUDA_TRY(cuda_memcpy_async(
+                content.data(),
+                received[k].buffer->data(),
+                size,
+                received[k].buffer->stream()
+            ));
+            received[k].buffer->stream().sync();
+            auto expected = content_of(i);
+            expected.resize(size);
+            EXPECT_EQ(content, expected) << "payload " << i << ", chunk " << c;
+        }
     }
+}
+
+// A `TagRoute` rejects a missing buffer, an empty chunk and a chunk larger than its
+// buffer. A chunk whose send or receive fails to start isn't in flight, so it can be
+// retried.
+TEST_F(MetadataPayloadExchangeTest, TagRouteRejectsInvalidChunks) {
+    auto fake = std::make_shared<FakeCommunicator>(
+        GlobalEnvironment->comm_, FakeCommunicator::Mode::FailAll
+    );
+    TagRoute route(fake, Tag{OpID{47}, 1});
+    Route::ChunkKey const key{.id = 1, .chunk = 0};
+    constexpr std::size_t data_size = 16;
+    EXPECT_THROW(route.send(1, key, nullptr, data_size), std::logic_error);
+    EXPECT_THROW(route.recv(1, key, nullptr, data_size), std::logic_error);
+    EXPECT_THROW(
+        route.send(1, key, allocate_receive_buffer(data_size), 0), std::logic_error
+    );
+    EXPECT_THROW(
+        route.recv(1, key, allocate_receive_buffer(data_size), data_size + 1),
+        std::logic_error
+    );
+
+    // The communicator fails every send and receive.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_THROW(
+            route.send(1, key, allocate_receive_buffer(data_size), data_size),
+            std::runtime_error
+        );
+        EXPECT_THROW(
+            route.recv(1, key, allocate_receive_buffer(data_size), data_size),
+            std::runtime_error
+        );
+    }
+    EXPECT_TRUE(route.is_idle());
 }
 
 TEST_F(MetadataPayloadExchangeTest, AllRemoteRanks) {
