@@ -754,9 +754,9 @@ TEST_P(StreamingFanoutMoves, UnboundedMovesToLastConsumer) {
     EXPECT_LT(copies.load(), num_out_chs * num_msgs);
 }
 
-// An unbounded fanout purges a staged message whose spill failed after every output
-// received its copy, without an error.
-TEST_F(BaseStreamingFanout, PurgeAfterFailedSpill) {
+// An unbounded fanout discards a staged message whose spill failed, without an error,
+// once the channels that still need it are gone.
+TEST_F(BaseStreamingFanout, DiscardAfterFailedSpill) {
     auto cd = ContentDescription{
         {{MemoryType::DEVICE, sizeof(int)}}, ContentDescription::Spillable::YES
     };
@@ -776,6 +776,9 @@ TEST_F(BaseStreamingFanout, PurgeAfterFailedSpill) {
             throw std::runtime_error("move failed");
         }
     };
+    auto make_msg = [&](std::uint64_t seq) {
+        return Message{seq, std::make_unique<int>(static_cast<int>(seq)), cd, callbacks};
+    };
 
     auto in = ctx->create_channel();
     std::vector<std::shared_ptr<Channel>> outs{
@@ -784,24 +787,24 @@ TEST_F(BaseStreamingFanout, PurgeAfterFailedSpill) {
     auto driver = [&]() -> Actor {
         ShutdownAtExit shutdown{in, outs[0], outs[1]};
         co_await ctx->executor()->schedule();
-        // Each input is received from every output before the next is sent. The
-        // fanout purges message 0 at the latest when it receives message 3.
-        for (std::uint64_t seq = 0; seq < 4; ++seq) {
-            EXPECT_TRUE(
-                co_await in->send(
-                    Message{
-                        seq, std::make_unique<int>(static_cast<int>(seq)), cd, callbacks
-                    }
-                )
-            );
-            for (auto& out : outs) {
-                EXPECT_EQ((co_await out->receive()).sequence_number(), seq);
-            }
+        // outs[1] is never received from: it holds message 0, so its send task blocks
+        // sending message 1 and never reads message 2.
+        for (std::uint64_t seq = 0; seq < 3; ++seq) {
+            EXPECT_TRUE(co_await in->send(make_msg(seq)));
+            EXPECT_EQ((co_await outs[0]->receive()).sequence_number(), seq);
         }
+        // outs[0] received a copy of message 2, and outs[1] has not read it, so message
+        // 2 is staged and the newest staged message. Spilling it fails and loses it.
+        EXPECT_THROW(
+            std::ignore =
+                ctx->br()->spill_manager().spill(sizeof(int), MemoryType::DEVICE),
+            std::runtime_error
+        );
+        // The blocked send fails, and the fanout releases outs[1], finishing message 2
+        // for it. The last channel to finish message 2 discards it without an error.
+        co_await outs[1]->shutdown();
         co_await in->drain(ctx->executor());
-        for (auto& out : outs) {
-            EXPECT_TRUE((co_await out->receive()).empty());
-        }
+        EXPECT_TRUE((co_await outs[0]->receive()).empty());
     };
     coro_results(
         coro::sync_wait(

@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -130,23 +131,29 @@ Actor bounded_fanout(
  * Shared state (protected by `mtx`):
  * - `staged`: a deque of staged messages, ordered by message ID. Each entry holds the ID
  *   of the message in `spillable_msgs`, and a `remaining` count of live output channels
- *   that have not yet finished sending that message.
+ *   that have not yet finished sending that message. `remaining` is only modified under
+ *   the lock, but it is atomic so that send tasks can read it without the lock.
  * - `n_active_channels`: the number of live output channels. New messages start with
  *   `remaining = n_active_channels`.
  *
  * Each send task keeps a local cursor, the ID of the last message it sent, and
  * repeatedly:
- * 1. Under the lock, takes all its unsent messages as a batch. Messages with
- *    `remaining == 1` are marked to be moved: every other live channel has already
- *    finished with them, so no one else will read them again. Nothing is decremented.
- * 2. Without the lock, sends the batch. Messages marked to be moved are extracted from
- *    `spillable_msgs` and sent without a copy; all others are deep-copied.
+ * 1. Under the lock, takes all its unsent messages as a batch: pointers to their
+ *    `staged` entries. Nothing is decremented. The entries stay valid until this channel
+ *    finishes them, because only entries with `remaining == 0` are popped, and
+ *    `std::deque` keeps references valid across `push_back` and `pop_front`.
+ * 2. Without the lock, sends the batch. Just before sending each message, it loads
+ *    `remaining`. If it is 1, every other live channel has finished with the message, so
+ *    no one else will read it again: it is extracted from `spillable_msgs` and sent
+ *    without a copy. Otherwise it is deep-copied.
  * 3. Under the lock, decrements `remaining` for every message in the batch. Because
- *    copying channels decrement only after their copy has completed, `remaining == 1`
- *    guarantees that extracting cannot race a concurrent copy. If two channels copy the
- *    same message concurrently, neither moves it, and the one that brings `remaining` to
- *    0 extracts and drops the original. Fully consumed entries are popped from the front
- *    of `staged` (zeros only ever form a prefix).
+ *    copying channels decrement (release) only after their copy has completed, loading
+ *    (acquire) `remaining == 1` guarantees that extracting cannot race a concurrent copy,
+ *    and `remaining` cannot change again until this channel decrements it. A stale load
+ *    above 1 only costs a copy. If two channels copy the same message concurrently,
+ *    neither moves it. Whichever channel brings `remaining` to 0 discards the original;
+ *    if that channel moved it, the discard is a no-op. Fully consumed entries are popped
+ * from the front of `staged` (zeros only ever form a prefix).
  *
  * Moving is best-effort: no send task ever waits on another channel's progress, because
  * that would couple output channels to each other's consumers.
@@ -164,19 +171,31 @@ struct UnboundedFanout {
 
     /// @brief A message staged for the output channels.
     struct StagedMessage {
+        StagedMessage(MessageId id, std::size_t remaining)
+            : id{id}, remaining{remaining} {}
+
         /// @brief ID of the message in `spillable_msgs`.
         MessageId id;
         /// @brief Number of live channels that have not yet finished this message.
-        std::size_t remaining;
-    };
+        /// Modified only under `mtx`; may be read without it.
+        std::atomic<std::size_t> remaining;
 
-    /// @brief A message in a send task's in-flight batch.
-    struct BatchItem {
-        MessageId id;
-        /// @brief Whether this channel is the last consumer and moves the message.
-        bool move;
-        /// @brief Whether this channel has extracted the message from `spillable_msgs`.
-        bool extracted{false};
+        /**
+         * @brief Whether the calling channel is the only one that still needs this
+         * message, and may therefore extract and move it instead of copying it.
+         *
+         * Must be called only by a channel that has not finished this message. Safe
+         * without `mtx`: every other live channel has finished the message (copying
+         * channels decrement only after their copy completed, and the acquire load
+         * synchronizes with their release decrement), and `remaining` cannot change
+         * again until the calling channel finishes the message. A stale value above 1
+         * only costs a copy.
+         *
+         * @return True if the message can be moved.
+         */
+        [[nodiscard]] bool is_last_consumer() const noexcept {
+            return remaining.load(std::memory_order_acquire) == 1;
+        }
     };
 
     /**
@@ -243,17 +262,17 @@ struct UnboundedFanout {
     /**
      * @brief Mark a staged message as finished by one channel. Requires `mtx`.
      *
-     * If this was the last channel needing the message and it did not extract the
-     * message itself, the message is extracted and dropped.
+     * If this was the last channel needing the message, the message is discarded. That
+     * is a no-op if the channel moved it: `discard()` ignores IDs that no longer exist.
      *
      * @param entry The staged message.
-     * @param extracted_by_caller Whether the calling channel already extracted it.
      */
-    void finish_message(StagedMessage& entry, bool extracted_by_caller) {
+    void finish_message(StagedMessage& entry) {
+        auto const prev = entry.remaining.fetch_sub(1, std::memory_order_release);
         RAPIDSMPF_EXPECTS(
-            entry.remaining > 0, "staged message finished too often", std::logic_error
+            prev > 0, "staged message finished too often", std::logic_error
         );
-        if (--entry.remaining == 0 && !extracted_by_caller) {
+        if (prev == 1) {
             spillable_msgs.discard(entry.id);
         }
     }
@@ -262,7 +281,9 @@ struct UnboundedFanout {
      * @brief Pop fully consumed messages from the front of `staged`. Requires `mtx`.
      */
     void pop_finished() {
-        while (!staged.empty() && staged.front().remaining == 0) {
+        while (!staged.empty()
+               && staged.front().remaining.load(std::memory_order_relaxed) == 0)
+        {
             staged.pop_front();
         }
     }
@@ -270,25 +291,13 @@ struct UnboundedFanout {
     /**
      * @brief Mark every message of a fully sent batch as finished. Requires `mtx`.
      *
-     * The batch is a contiguous range of `staged`: entries are only appended at the back,
-     * and none of these can be popped while this channel has not finished them.
+     * The batch's entries cannot have been popped: this channel has not finished them.
      *
      * @param batch The batch.
      */
-    void commit_batch(std::span<BatchItem const> batch) {
-        if (batch.empty()) {
-            return;
-        }
-        auto it =
-            std::ranges::lower_bound(staged, batch.front().id, {}, &StagedMessage::id);
-        for (auto const& item : batch) {
-            RAPIDSMPF_EXPECTS(
-                it != staged.end() && it->id == item.id,
-                "staged message not found",
-                std::logic_error
-            );
-            finish_message(*it, item.extracted);
-            ++it;
+    void commit_batch(std::span<StagedMessage* const> batch) {
+        for (auto* entry : batch) {
+            finish_message(*entry);
         }
         pop_finished();
     }
@@ -296,20 +305,13 @@ struct UnboundedFanout {
     /**
      * @brief Remove a channel: finish every message it has not finished. Requires `mtx`.
      *
+     * This includes the channel's in-flight batch, possibly partially sent.
+     *
      * @param last_sent ID of the last message the channel committed, if any.
-     * @param batch The channel's in-flight batch (possibly partially sent), used to skip
-     * extracting messages the channel already extracted.
      */
-    void release_channel(
-        std::optional<MessageId> last_sent, std::span<BatchItem const> batch
-    ) {
-        auto b = batch.begin();
+    void release_channel(std::optional<MessageId> last_sent) {
         for (auto it = first_unsent(last_sent); it != staged.end(); ++it) {
-            while (b != batch.end() && b->id < it->id) {
-                ++b;
-            }
-            bool const extracted = b != batch.end() && b->id == it->id && b->extracted;
-            finish_message(*it, extracted);
+            finish_message(*it);
         }
         pop_finished();
         --n_active_channels;
@@ -322,7 +324,6 @@ struct UnboundedFanout {
     struct ReleaseChannelAtExit {
         UnboundedFanout* fanout;
         std::optional<MessageId> const& last_sent;
-        std::vector<BatchItem> const& batch;
         bool released{false};
 
         ~ReleaseChannelAtExit() {
@@ -336,7 +337,7 @@ struct UnboundedFanout {
             released = true;
             {
                 auto lock = co_await fanout->mtx.scoped_lock();
-                fanout->release_channel(last_sent, batch);
+                fanout->release_channel(last_sent);
             }
             co_await fanout->request_data.notify_one();
         }
@@ -359,10 +360,11 @@ struct UnboundedFanout {
         ShutdownAtExit ch_shutdown{ch_out};
         // ID of the last message this channel committed. Empty until the first commit.
         std::optional<MessageId> last_sent;
-        std::vector<BatchItem> batch;
-        ReleaseChannelAtExit release{
-            .fanout = this, .last_sent = last_sent, .batch = batch
-        };
+        // Entries of the in-flight batch. `staged` is not contiguous and its iterators
+        // are invalidated by the recv task's push_back, so the batch holds pointers,
+        // which stay valid until this channel finishes the messages.
+        std::vector<StagedMessage*> batch;
+        ReleaseChannelAtExit release{.fanout = this, .last_sent = last_sent};
         co_await ctx.executor()->schedule();
 
         while (true) {
@@ -375,22 +377,19 @@ struct UnboundedFanout {
                     // no more messages will be received, and all messages have been sent
                     break;
                 }
-                // Take all unsent messages. A message with remaining == 1 is needed only
-                // by this channel: every other live channel has already finished with it
-                // (copying channels decrement only after their copy completed), so it is
-                // safe to extract and move it. Nothing is decremented here.
+                // Take all unsent messages. Nothing is decremented here, so the entries
+                // stay valid until commit_batch() or release_channel().
                 for (auto it = first_unsent(last_sent); it != staged.end(); ++it) {
-                    batch.push_back({.id = it->id, .move = it->remaining == 1});
+                    batch.push_back(&*it);
                 }
             }
 
-            for (auto& item : batch) {
+            for (auto* entry : batch) {
                 Message msg;
-                if (item.move) {
-                    msg = spillable_msgs.extract(item.id);
-                    item.extracted = true;
+                if (entry->is_last_consumer()) {
+                    msg = spillable_msgs.extract(entry->id);
                 } else {
-                    auto const cd = spillable_msgs.get_content_description(item.id);
+                    auto const cd = spillable_msgs.get_content_description(entry->id);
                     // Reserve memory for the output using the input message's memory
                     // type, or a lower-priority type if needed.
                     auto const mem_types =
@@ -398,7 +397,7 @@ struct UnboundedFanout {
                     auto res = ctx.br()->reserve_or_fail(
                         cd.content_size(), mem_types, reservation_context
                     );
-                    msg = spillable_msgs.copy(item.id, res);
+                    msg = spillable_msgs.copy(entry->id, res);
                 }
                 if (!co_await ch_out->send(std::move(msg), reservation_context)) {
                     // Failed to send message. Could be that the channel is shut down.
@@ -411,8 +410,9 @@ struct UnboundedFanout {
             bool request_more = false;
             {
                 auto lock = co_await mtx.scoped_lock();
+                // Read the ID first: commit_batch() may pop the batch's entries.
+                last_sent = batch.back()->id;
                 commit_batch(batch);
-                last_sent = batch.back().id;
                 batch.clear();
                 request_more = !no_more_input && caught_up(last_sent);
             }
@@ -456,7 +456,8 @@ struct UnboundedFanout {
             // Some live channel has finished the newest staged message when its
             // remaining count is below the number of live channels.
             return n_active_channels == 0 || staged.empty()
-                   || staged.back().remaining < n_active_channels;
+                   || staged.back().remaining.load(std::memory_order_relaxed)
+                          < n_active_channels;
         });
         co_return n_active_channels > 0;
     }
@@ -502,7 +503,7 @@ struct UnboundedFanout {
                         "staged message IDs must be increasing",
                         std::logic_error
                     );
-                    staged.push_back({.id = id, .remaining = n_active_channels});
+                    staged.emplace_back(id, n_active_channels);
                 }
                 // else: all output channels are gone; drop the message.
             }
