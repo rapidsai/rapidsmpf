@@ -7,9 +7,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include <rapidsmpf/error.hpp>
@@ -76,17 +76,6 @@ inline std::ostream& operator<<(std::ostream& os, ChunksToSend const& obj) {
 class ReceivedChunks {
   public:
     /**
-     * @brief Construct a new container.
-     *
-     * @param num_keys_hint The number of keys to reserve space for.
-     */
-    ReceivedChunks(std::size_t num_keys_hint = 0) {
-        if (num_keys_hint > 0) {
-            pigeonhole_.reserve(num_keys_hint);
-        }
-    }
-
-    /**
      * @brief Insert a chunk.
      *
      * @param chunk The chunk to insert.
@@ -146,6 +135,11 @@ class ReceivedChunks {
     /**
      * @brief Spill data from @p mem_type to the lower memory types.
      *
+     * Partitions are spilled in descending partition ID order.
+     *
+     * @note For best performance, extract partitions in ascending partition ID order.
+     * The partitions extracted first are then the last to be spilled.
+     *
      * Chunks are moved to the first memory type in `preference_lt(mem_type,
      * MEMORY_TYPES)` that has room. Chunks for which no target has room are left where
      * they are, so the spill may be partial.
@@ -172,7 +166,7 @@ class ReceivedChunks {
   private:
     // TODO: more fine-grained locking e.g. by locking each partition individually.
     mutable std::mutex mutex_;
-    std::unordered_map<PartID, std::vector<Chunk>>
+    std::map<PartID, std::vector<Chunk>>
         pigeonhole_;  ///< Storage for chunks, stratified by partition ID.
     PerMemoryType<std::size_t>
         data_sizes_{};  ///< Total data size of the stored chunks, per memory type.

@@ -4,6 +4,7 @@
  */
 
 #include <chrono>
+#include <ranges>
 #include <sstream>
 
 #include <rapidsmpf/communicator/communicator.hpp>
@@ -109,9 +110,10 @@ std::size_t ReceivedChunks::spill(
     if (data_sizes_[mem_type] == 0 || spill_targets.empty()) {
         return 0;
     }
-    // TODO: use a clever strategy to decided which chunks to spill.
     std::size_t total_spilled{0};
-    for (auto& [_, chunks] : pigeonhole_) {
+    // Spill the highest partition IDs first. Consumers typically extract in ascending
+    // partition ID order, so the partitions they extract next are spilled last.
+    for (auto& [_, chunks] : pigeonhole_ | std::views::reverse) {
         for (auto& chunk : chunks) {
             if (!has_data(chunk) || chunk.data_memory_type() != mem_type) {
                 continue;
