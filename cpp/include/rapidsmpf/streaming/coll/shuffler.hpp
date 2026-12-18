@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include <coro/event.hpp>
+#include <coro/task.hpp>
 
 #include <rapidsmpf/shuffler/shuffler.hpp>
 #include <rapidsmpf/streaming/chunks/partition.hpp>
@@ -33,7 +34,7 @@ namespace rapidsmpf::streaming {
  * @code{.cpp}
  * auto shuffle = ShufflerAsync(...);
  * while (...) {
- *   shuffle.insert(...);
+ *   co_await shuffle.insert_async(...);
  * }
  * shuffle.insert_finished();
  * co_await shuffle.wait();
@@ -125,6 +126,35 @@ class ShufflerAsync {
     /// @copydoc rapidsmpf::shuffler::Shuffler::insert
     void insert(std::unordered_map<shuffler::PartID, PackedData>&& chunks);
 
+    /**
+     * @brief Insert a map of packed data, waiting for memory instead of overbooking.
+     *
+     * Data for another rank must be in one of its sendable memory types, see
+     * `shuffler::Shuffler::exchange()`. `insert()` moves data that isn't, in practice
+     * data on disk, with `BufferResource::ensure_memory_type()`, which overbooks the
+     * least preferred sendable type right away if none has room.
+     *
+     * Here, the chunks that can be inserted as they are, data for this rank or already
+     * in a sendable memory type, are inserted first. Then each remaining chunk is moved
+     * with a reservation that is tried on every sendable type and otherwise awaited
+     * with `reserve_memory()` on the sendable type that would be overbooked the least,
+     * and inserted right after its move. The coroutine suspends until memory is released
+     * and only overbooks, or fails, when the context's `"memory_reserve_timeout"` forces
+     * progress.
+     *
+     * @param chunks A map of partition IDs and their packed data. Taken by value, so
+     * the coroutine owns it while it is suspended.
+     * @return A coroutine that completes once every chunk has been inserted.
+     *
+     * @throws rapidsmpf::reservation_error If no progress is possible within the
+     * timeout and overbooking is not allowed by `"allow_overbooking_by_default"`. The
+     * chunks inserted before the error stay inserted, and the rest are dropped.
+     * @throws std::logic_error If called after `insert_finished()`.
+     */
+    [[nodiscard]] coro::task<void> insert_async(
+        std::unordered_map<shuffler::PartID, PackedData> chunks
+    );
+
     /// @copydoc rapidsmpf::shuffler::Shuffler::insert_finished()
     void insert_finished();
 
@@ -156,6 +186,7 @@ class ShufflerAsync {
 
   private:
     std::shared_ptr<Context> ctx_;
+    ReservationContext reservation_context_;
     coro::event
         event_{};  ///< Event tracking whether all data has arrived and can be extracted.
     shuffler::Shuffler shuffler_;

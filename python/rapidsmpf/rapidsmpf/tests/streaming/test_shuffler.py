@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -74,12 +74,14 @@ def test_shuffler_round_trip(
 
 @pytest.mark.parametrize("n_inserts", [1, 10])
 @pytest.mark.parametrize("n_partitions", [1, 10, 100])
+@pytest.mark.parametrize("use_insert_async", [False, True])
 def test_shuffler_insert_wait_extract(
     context: Context,
     comm: Communicator,
     stream: Stream,
     n_inserts: int,
     n_partitions: int,
+    use_insert_async: bool,  # noqa: FBT001
 ) -> None:
     """
     Each rank inserts ``n_inserts`` full partition maps; after shuffling each local
@@ -89,14 +91,19 @@ def test_shuffler_insert_wait_extract(
     br = context.br()
     shuffler = ShufflerAsync(context, comm, 0, n_partitions)
 
-    for _ in range(n_inserts):
-        data = {
-            pid: generate_packed_data(n_elements, 0, stream, br)
-            for pid in range(n_partitions)
-        }
-        shuffler.insert(data)
+    async def insert_and_finish() -> None:
+        for _ in range(n_inserts):
+            data = {
+                pid: generate_packed_data(n_elements, 0, stream, br)
+                for pid in range(n_partitions)
+            }
+            if use_insert_async:
+                await shuffler.insert_async(data)
+            else:
+                shuffler.insert(data)
+        await shuffler.insert_finished(context)
 
-    asyncio.run(shuffler.insert_finished(context))
+    asyncio.run(insert_and_finish())
 
     local_pids = shuffler.local_partitions()
 

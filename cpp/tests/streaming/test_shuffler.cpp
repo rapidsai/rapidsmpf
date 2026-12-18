@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
+#include <optional>
 #include <ranges>
+#include <string>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -13,6 +16,7 @@
 #include <rapidsmpf/communicator/single.hpp>
 #include <rapidsmpf/cuda_stream.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
+#include <rapidsmpf/memory/pinned_memory_resource.hpp>
 #include <rapidsmpf/shuffler/shuffler.hpp>
 #include <rapidsmpf/streaming/chunks/partition.hpp>
 #include <rapidsmpf/streaming/coll/shuffler.hpp>
@@ -308,4 +312,196 @@ TEST_P(ShufflerAsyncTest, insert_wait_extract) {
 
     EXPECT_EQ(n_inserts * local_pids.size() * comm->nranks(), n_chunks_received);
     EXPECT_EQ(local_pids, finished_pids);
+}
+
+// `insert_async()` moves data for another rank out of disk before inserting it. The
+// parameter is the only addressable memory type with room: the others have a limit of
+// zero, and pinned memory is disabled unless it is the parameter. The inputs are on
+// disk. The timeout is long enough that it never forces progress, so a waiting insert
+// only resumes when memory is released.
+class ShufflerAsyncInsertAsync : public BaseStreamingShuffle,
+                                 public ::testing::WithParamInterface<MemoryType> {
+  protected:
+    static constexpr std::size_t n_elements = 100;
+
+    void SetUp() override {
+        if (GetParam() == MemoryType::PINNED_HOST
+            && !is_pinned_memory_resources_supported())
+        {
+            GTEST_SKIP() << "pinned memory is not supported";
+        }
+    }
+
+    /// @param limit The limit of the parameter's memory type, unlimited by default.
+    void set_up(std::optional<std::int64_t> limit = std::nullopt) {
+        std::unordered_map<MemoryType, std::int64_t> memory_limits;
+        for (auto mem_type : ADDRESSABLE_MEMORY_TYPES) {
+            if (mem_type != GetParam()) {
+                memory_limits[mem_type] = 0;
+            } else if (limit.has_value()) {
+                memory_limits[mem_type] = *limit;
+            }
+        }
+        auto env_vars = config::get_environment_variables();
+        env_vars["num_streaming_threads"] = "2";
+        env_vars["memory_reserve_timeout"] = "1 min";
+        br = BufferResource::create(
+            mr_cuda,
+            GetParam() == MemoryType::PINNED_HOST
+                ? std::optional<PinnedPoolProperties>{PinnedPoolProperties{}}
+                : PinnedMemoryDisabled,
+            std::move(memory_limits),
+            std::chrono::milliseconds{1},
+            std::make_shared<StreamPool>(16),
+            Statistics::disabled(),
+            temp_dir.path()
+        );
+        ctx = std::make_shared<Context>(
+            config::Options(std::move(env_vars)), GlobalEnvironment->comm_->logger(), br
+        );
+    }
+
+    TempDir temp_dir;
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    StreamingShuffler,
+    ShufflerAsyncInsertAsync,
+    ::testing::ValuesIn(ADDRESSABLE_MEMORY_TYPES),
+    [](testing::TestParamInfo<MemoryType> const& info) {
+        return std::string{to_string(info.param)};
+    }
+);
+
+TEST_P(ShufflerAsyncInsertAsync, inserts_disk_backed_data) {
+    set_up();
+    auto comm = GlobalEnvironment->comm_;
+    auto const total = safe_cast<shuffler::PartID>(2 * comm->nranks());
+    ShufflerAsync shuffler(ctx, comm, /* op_id = */ 0, total);
+
+    // Every rank inserts a disk-backed chunk into every partition. The offset encodes
+    // the inserting rank and the partition.
+    auto offset = [](Rank rank, shuffler::PartID pid) {
+        return safe_cast<int>(rank) * 1000 + safe_cast<int>(pid) * 10;
+    };
+    std::unordered_map<shuffler::PartID, PackedData> chunks;
+    for (shuffler::PartID pid = 0; pid < total; ++pid) {
+        chunks.emplace(
+            pid,
+            generate_packed_data(
+                n_elements,
+                offset(comm->rank(), pid),
+                br->stream_pool()->get_stream(),
+                *br,
+                MemoryType::DISK
+            )
+        );
+    }
+    coro::sync_wait(shuffler.insert_async(std::move(chunks)));
+    shuffler.insert_finished();
+    coro::sync_wait(shuffler.wait());
+
+    for (auto pid : shuffler.local_partitions()) {
+        auto extracted = shuffler.extract(pid);
+        ASSERT_EQ(extracted.size(), safe_cast<std::size_t>(comm->nranks()));
+        std::vector<int> offsets;
+        for (auto& packed_data : extracted) {
+            int first;
+            std::memcpy(&first, packed_data.metadata->data(), sizeof(first));
+            offsets.push_back(first);
+            // Local data is inserted as is. Remote data was sent, and received into
+            // the only memory type with room.
+            EXPECT_EQ(
+                packed_data.data->mem_type(),
+                first / 1000 == safe_cast<int>(comm->rank()) ? MemoryType::DISK
+                                                             : GetParam()
+            );
+            EXPECT_NO_FATAL_FAILURE(validate_packed_data(
+                std::move(packed_data), n_elements, first, stream, *br
+            ));
+        }
+        std::ranges::sort(offsets);
+        for (Rank rank = 0; rank < comm->nranks(); ++rank) {
+            EXPECT_EQ(offsets[safe_cast<std::size_t>(rank)], offset(rank, pid));
+        }
+    }
+}
+
+TEST_P(ShufflerAsyncInsertAsync, waits_for_memory_instead_of_overbooking) {
+    auto comm = GlobalEnvironment->comm_;
+    if (comm->nranks() < 2) {
+        GTEST_SKIP() << "Need at least 2 ranks so that the inserted data is remote";
+    }
+    constexpr std::int64_t limit = 1 << 20;
+    set_up(limit);
+
+    // Partition `r` belongs to rank `r`. Every rank inserts into the next rank's
+    // partition, so all its data is remote.
+    auto const total = safe_cast<shuffler::PartID>(comm->nranks());
+    auto const pid = safe_cast<shuffler::PartID>((comm->rank() + 1) % comm->nranks());
+    std::unordered_map<shuffler::PartID, PackedData> chunks;
+    chunks.emplace(
+        pid,
+        generate_packed_data(
+            n_elements,
+            safe_cast<int>(pid),
+            br->stream_pool()->get_stream(),
+            *br,
+            MemoryType::DISK
+        )
+    );
+
+    // Hold all but one byte of the parameter's memory, so the move out of disk has to
+    // wait, and the parameter is still the memory type with the least overbooking to
+    // wait for. Take it before the shuffler exists, so no received data takes memory in
+    // between.
+    auto const available = br->memory_available(GetParam());
+    ASSERT_EQ(available, limit);
+    std::optional<MemoryReservation> hold =
+        br->reserve(
+              GetParam(), safe_cast<std::size_t>(available - 1), AllowOverbooking::NO
+        )
+            .first;
+    ASSERT_EQ(hold->size(), safe_cast<std::size_t>(available - 1));
+    ShufflerAsync shuffler(ctx, comm, /* op_id = */ 0, total);
+
+    std::atomic<bool> inserted{false};
+    std::vector<Actor> actors;
+    actors.push_back(
+        [](ShufflerAsync& shuffler,
+           std::unordered_map<shuffler::PartID, PackedData> chunks,
+           std::atomic<bool>& inserted) -> Actor {
+            co_await shuffler.insert_async(std::move(chunks));
+            inserted = true;
+
+            shuffler.insert_finished();
+            co_await shuffler.wait();
+        }(shuffler, std::move(chunks), inserted)
+    );
+    actors.push_back(
+        [](std::shared_ptr<Context> ctx,
+           MemoryType mem_type,
+           std::optional<MemoryReservation>& hold,
+           std::atomic<bool> const& inserted) -> Actor {
+            auto const& memory = ctx->memory(mem_type);
+            // Wait until the insert waits for the parameter's memory. An insert that
+            // doesn't wait there finishes instead, or waits for another memory type
+            // until the timeout, and fails the expectation below rather than hanging.
+            while (memory->size() == 0 && !inserted) {
+                co_await ctx->executor()->yield();
+            }
+            EXPECT_FALSE(inserted);
+            hold.reset();
+        }(ctx, GetParam(), hold, inserted)
+    );
+    run_actor_network(std::move(actors));
+    EXPECT_TRUE(inserted);
+
+    auto const local_pid = safe_cast<shuffler::PartID>(comm->rank());
+    auto extracted = shuffler.extract(local_pid);
+    ASSERT_EQ(extracted.size(), 1);
+    EXPECT_EQ(extracted[0].data->mem_type(), GetParam());
+    EXPECT_NO_FATAL_FAILURE(validate_packed_data(
+        std::move(extracted[0]), n_elements, safe_cast<int>(local_pid), stream, *br
+    ));
 }

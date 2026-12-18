@@ -3,13 +3,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
+#include <functional>
 #include <memory>
+#include <ranges>
+#include <utility>
 
 #include <rapidsmpf/cuda_event.hpp>
 #include <rapidsmpf/cuda_stream.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/streaming/chunks/partition.hpp>
 #include <rapidsmpf/streaming/coll/shuffler.hpp>
+#include <rapidsmpf/streaming/core/memory_reserve_or_wait.hpp>
+#include <rapidsmpf/utils/misc.hpp>
 
 namespace rapidsmpf::streaming {
 
@@ -22,6 +28,7 @@ ShufflerAsync::ShufflerAsync(
     ReservationContext reservation_context
 )
     : ctx_(std::move(ctx)),
+      reservation_context_(reservation_context),
       shuffler_(
           std::move(comm),
           op_id,
@@ -51,6 +58,74 @@ std::span<shuffler::PartID const> ShufflerAsync::local_partitions() const {
 
 void ShufflerAsync::insert(std::unordered_map<shuffler::PartID, PackedData>&& chunks) {
     shuffler_.insert(std::move(chunks));
+}
+
+coro::task<void> ShufflerAsync::insert_async(
+    std::unordered_map<shuffler::PartID, PackedData> chunks
+) {
+    auto const& comm = shuffler_.comm();
+    // Split off the chunks that must be copied into a sendable memory type first: data
+    // for another rank that isn't in one of its sendable types, in practice data on
+    // disk. The rest is inserted right away, so it is sent while the copies wait.
+    std::unordered_map<shuffler::PartID, PackedData> to_copy;
+    for (auto it = chunks.begin(); it != chunks.end();) {
+        auto const& [pid, packed_data] = *it;
+        if (!packed_data.empty() && packed_data.data != nullptr) {
+            auto const dst =
+                shuffler_.partition_owner(comm, pid, shuffler_.total_num_partitions);
+            if (dst != comm->rank()
+                && !contains(
+                    shuffler_.exchange().sendable_memory_types(dst),
+                    packed_data.data->mem_type()
+                ))
+            {
+                to_copy.insert(chunks.extract(it++));
+                continue;
+            }
+        }
+        ++it;
+    }
+    if (!chunks.empty()) {
+        shuffler_.insert(std::move(chunks));
+    }
+
+    auto const& br = ctx_->br();
+    for (auto it = to_copy.begin(); it != to_copy.end();) {
+        auto& [pid, packed_data] = *it;
+        auto const accepted = shuffler_.exchange().sendable_memory_types(
+            shuffler_.partition_owner(comm, pid, shuffler_.total_num_partitions)
+        );
+        auto const size = packed_data.data->size;
+        // Try every sendable type without waiting, in the order
+        // `BufferResource::ensure_memory_type()` uses.
+        auto res =
+            br->try_reserve(size, accepted | std::views::reverse, reservation_context_);
+        if (!res.has_value()) {
+            // None has room: wait for the one with the least overbooking (a heuristic,
+            // the snapshot may be stale). HOST is always sendable and reservable.
+            auto const available = br->memory_available_for_reservation();
+            auto candidates =
+                accepted | std::views::reverse
+                | std::views::filter([&](MemoryType t) { return br->is_reservable(t); });
+            auto const wait_type = *std::ranges::max_element(
+                candidates, std::less{}, [&](MemoryType t) { return available[t]; }
+            );
+            // The copy is released once sent, so the move doesn't add memory in the end.
+            res = co_await reserve_memory(
+                ctx_,
+                size,
+                /* net_memory_delta = */ 0,
+                wait_type,
+                std::nullopt,
+                reservation_context_
+            );
+        }
+        packed_data.data = br->move(std::move(packed_data.data), *res);
+        // Insert each copy right away, so it is sent while the next one waits.
+        std::unordered_map<shuffler::PartID, PackedData> copied;
+        copied.insert(to_copy.extract(it++));
+        shuffler_.insert(std::move(copied));
+    }
 }
 
 void ShufflerAsync::insert_finished() {
@@ -97,7 +172,7 @@ Actor shuffler(
             break;
         }
         auto partition_map = msg.release<PartitionMapChunk>();
-        shuffler_async.insert(std::move(partition_map.data));
+        co_await shuffler_async.insert_async(std::move(partition_map.data));
     }
 
     shuffler_async.insert_finished();
