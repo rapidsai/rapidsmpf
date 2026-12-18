@@ -12,4 +12,5 @@ shuffle-architecture.md
 streaming-engine.md
 channels.md
 actors.md
+actor-graphs.md
 ```

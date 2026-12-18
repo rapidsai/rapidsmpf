@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for streaming fanout actor."""
@@ -9,43 +9,18 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from rapidsmpf.streaming.chunks.packed_data import PackedDataChunk
 from rapidsmpf.streaming.core.actor import run_actor_network
 from rapidsmpf.streaming.core.fanout import FanoutPolicy, fanout
 from rapidsmpf.streaming.core.leaf_actor import pull_from_channel, push_to_channel
-from rapidsmpf.streaming.core.message import Message
-from rapidsmpf.testing import generate_packed_data, validate_packed_data
+from rapidsmpf.testing import (
+    packed_data_message as _message,
+    validate_packed_data_message as _validate,
+)
 
 if TYPE_CHECKING:
+    from rapidsmpf.streaming.chunks.packed_data import PackedDataChunk
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
-
-
-def _message(
-    context: Context, sequence_number: int, n_elements: int = 3
-) -> Message[PackedDataChunk]:
-    stream = context.br().stream_pool.get_stream()
-    chunk = PackedDataChunk.from_packed_data(
-        generate_packed_data(
-            n_elements,
-            sequence_number * 10,
-            stream,
-            context.br(),
-        ),
-        br=context.br(),
-    )
-    return Message(sequence_number, chunk)
-
-
-def _validate(
-    context: Context,
-    msg: Message[PackedDataChunk],
-    sequence_number: int,
-    n_elements: int = 3,
-) -> None:
-    assert msg.sequence_number == sequence_number
-    packed = PackedDataChunk.from_message(msg, br=context.br()).to_packed_data()
-    validate_packed_data(packed, n_elements, sequence_number * 10)
 
 
 @pytest.mark.parametrize("policy", [FanoutPolicy.BOUNDED, FanoutPolicy.UNBOUNDED])
