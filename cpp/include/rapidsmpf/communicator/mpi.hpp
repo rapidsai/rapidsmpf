@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -207,22 +208,24 @@ class MPI final : public Communicator {
 
     // clang-format off
     /**
-     * @copydoc Communicator::send(std::unique_ptr<Buffer> msg, Rank rank, Tag tag)
-     *
-     * @throws std::runtime_error If the message exceeds MPI size limit (2^31 bytes).
+     * @copydoc Communicator::send(std::unique_ptr<Buffer> msg, Rank rank, Tag tag, std::optional<std::size_t> size)
      */
     // clang-format on
     [[nodiscard]] std::unique_ptr<Communicator::Future> send(
-        std::unique_ptr<Buffer> msg, Rank rank, Tag tag
+        std::unique_ptr<Buffer> msg,
+        Rank rank,
+        Tag tag,
+        std::optional<std::size_t> size = std::nullopt
     ) override;
 
     /**
      * @copydoc Communicator::recv
-     *
-     * @throws std::runtime_error If the message exceeds MPI size limit (2^31 bytes).
      */
     [[nodiscard]] std::unique_ptr<Communicator::Future> recv(
-        Rank rank, Tag tag, std::unique_ptr<Buffer> recv_buffer
+        Rank rank,
+        Tag tag,
+        std::unique_ptr<Buffer> recv_buffer,
+        std::optional<std::size_t> size = std::nullopt
     ) override;
 
     // clang-format off

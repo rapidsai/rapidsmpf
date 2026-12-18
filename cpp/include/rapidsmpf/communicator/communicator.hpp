@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -434,9 +435,11 @@ class Communicator {
      * @param msg Unique pointer to the message data (Buffer).
      * @param rank The destination rank.
      * @param tag Message tag for identification.
+     * @param size The number of bytes to send from the start of @p msg, at most its
+     * size. If `std::nullopt`, all of @p msg is sent.
      * @return A unique pointer to a `Future` representing the asynchronous operation.
      *
-     * @throws std::invalid_argument If @p msg is `nullptr`.
+     * @throws std::invalid_argument If @p msg is `nullptr` or @p size exceeds its size.
      * @throws std::logic_error If @p msg is not ready (see warning for more details).
      *
      * @warning The caller is responsible to ensure the underlying `Buffer` allocation
@@ -446,7 +449,10 @@ class Communicator {
      * non-ready buffer leads to an irrecoverable condition.
      */
     [[nodiscard]] virtual std::unique_ptr<Future> send(
-        std::unique_ptr<Buffer> msg, Rank rank, Tag tag
+        std::unique_ptr<Buffer> msg,
+        Rank rank,
+        Tag tag,
+        std::optional<std::size_t> size = std::nullopt
     ) = 0;
 
     /**
@@ -456,9 +462,14 @@ class Communicator {
      * @param rank The source rank.
      * @param tag Message tag for identification.
      * @param recv_buffer The receive buffer.
+     * @param size The size of the message in bytes, received into the start of
+     * @p recv_buffer and at most its size. If `std::nullopt`, the size of
+     * @p recv_buffer. The sender must send exactly this many bytes: a larger message is
+     * an error, and a smaller one isn't detected.
      * @return A unique pointer to a `Future` representing the asynchronous operation.
      *
-     * @throws std::invalid_argument If @p recv_buffer is `nullptr`.
+     * @throws std::invalid_argument If @p recv_buffer is `nullptr` or @p size exceeds
+     * its size.
      * @throws std::logic_error If @p recv_buffer is not ready (see warning for more
      * details).
      *
@@ -469,7 +480,10 @@ class Communicator {
      * non-ready buffer leads to an irrecoverable condition.
      */
     [[nodiscard]] virtual std::unique_ptr<Future> recv(
-        Rank rank, Tag tag, std::unique_ptr<Buffer> recv_buffer
+        Rank rank,
+        Tag tag,
+        std::unique_ptr<Buffer> recv_buffer,
+        std::optional<std::size_t> size = std::nullopt
     ) = 0;
 
     /**

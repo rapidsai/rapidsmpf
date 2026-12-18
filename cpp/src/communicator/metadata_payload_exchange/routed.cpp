@@ -456,7 +456,10 @@ void RoutedMetadataPayloadExchange::send_outgoing(Rank dst, Outgoing& out) {
         if (retain) {
             retained_payloads_.emplace(out.id, nullptr);
         }
-        routes_[out.route]->send(dst, out.id, std::move(payload));
+        // Send the whole payload as a single chunk, with index 0.
+        routes_[out.route]->send(
+            dst, {.id = out.id, .chunk = 0}, std::move(payload), out.payload_size
+        );
     }
     if (retain) {
         peers_.at(dst).retained.push_back(
@@ -642,7 +645,13 @@ void RoutedMetadataPayloadExchange::start_payload_receives() {
             if (!msg.message->data()->is_latest_write_done()) {
                 break;
             }
-            routes_[msg.route]->recv(src, msg.id, msg.message->release_data());
+            // Receive the whole payload as a single chunk, with index 0.
+            routes_[msg.route]->recv(
+                src,
+                {.id = msg.id, .chunk = 0},
+                msg.message->release_data(),
+                msg.payload_size
+            );
             state.in_transit.push_back(std::move(msg));
             incoming.pop_front();
             // Start at most one payload receive per peer and call.
@@ -659,18 +668,23 @@ void RoutedMetadataPayloadExchange::progress_routes() {
     auto const t0 = Clock::now();
     for (auto& route : routes_) {
         auto completed = route->progress();
-        for (auto& [id, buffer] : completed.received) {
+        for (auto& [chunk_key, buffer] : completed.received) {
             RAPIDSMPF_EXPECTS(buffer != nullptr, "a route received a null payload");
+            // Payloads move whole, as chunk 0.
+            RAPIDSMPF_EXPECTS(chunk_key.chunk == 0, "a route received an unknown chunk");
             RAPIDSMPF_EXPECTS(
-                received_payloads_.emplace(id, std::move(buffer)).second,
+                received_payloads_.emplace(chunk_key.id, std::move(buffer)).second,
                 "payload received twice"
             );
         }
-        for (auto& [id, buffer] : completed.sent) {
+        for (auto& [chunk_key, buffer] : completed.sent) {
             // A null buffer would mark the send as still in flight.
             RAPIDSMPF_EXPECTS(buffer != nullptr, "a route returned a null sent payload");
+            RAPIDSMPF_EXPECTS(chunk_key.chunk == 0, "a route sent an unknown chunk");
             // The payloads of messages sent with `AfterSend::DISCARD` are freed here.
-            if (auto it = retained_payloads_.find(id); it != retained_payloads_.end()) {
+            if (auto it = retained_payloads_.find(chunk_key.id);
+                it != retained_payloads_.end())
+            {
                 it->second = std::move(buffer);
             }
         }

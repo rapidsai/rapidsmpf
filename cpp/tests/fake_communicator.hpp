@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -175,13 +176,19 @@ class FakeCommunicator final : public rapidsmpf::Communicator {
     }
 
     [[nodiscard]] std::unique_ptr<Future> send(
-        std::unique_ptr<rapidsmpf::Buffer>, rapidsmpf::Rank, rapidsmpf::Tag
+        std::unique_ptr<rapidsmpf::Buffer>,
+        rapidsmpf::Rank,
+        rapidsmpf::Tag,
+        std::optional<std::size_t> = std::nullopt
     ) override {
         return post(Direction::Send);
     }
 
     [[nodiscard]] std::unique_ptr<Future> recv(
-        rapidsmpf::Rank, rapidsmpf::Tag, std::unique_ptr<rapidsmpf::Buffer>
+        rapidsmpf::Rank,
+        rapidsmpf::Tag,
+        std::unique_ptr<rapidsmpf::Buffer>,
+        std::optional<std::size_t> = std::nullopt
     ) override {
         return post(Direction::Receive);
     }

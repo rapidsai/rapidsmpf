@@ -6,6 +6,7 @@
 
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -77,13 +78,16 @@ class Single final : public Communicator {
 
     // clang-format off
     /**
-     * @copydoc Communicator::send(std::unique_ptr<Buffer> msg, Rank rank, Tag tag)
+     * @copydoc Communicator::send(std::unique_ptr<Buffer> msg, Rank rank, Tag tag, std::optional<std::size_t> size)
      *
      * @throws std::runtime_error if called (single-process communicators should never send messages).
      */
     // clang-format on
     [[nodiscard]] std::unique_ptr<Communicator::Future> send(
-        std::unique_ptr<Buffer> msg, Rank rank, Tag tag
+        std::unique_ptr<Buffer> msg,
+        Rank rank,
+        Tag tag,
+        std::optional<std::size_t> size = std::nullopt
     ) override;
 
     /**
@@ -93,7 +97,10 @@ class Single final : public Communicator {
      * send messages).
      */
     [[nodiscard]] std::unique_ptr<Communicator::Future> recv(
-        Rank rank, Tag tag, std::unique_ptr<Buffer> recv_buffer
+        Rank rank,
+        Tag tag,
+        std::unique_ptr<Buffer> recv_buffer,
+        std::optional<std::size_t> size = std::nullopt
     ) override;
 
     // clang-format off

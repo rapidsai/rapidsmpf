@@ -1696,26 +1696,40 @@ std::unique_ptr<Communicator::Future> UCXX::send(
 }
 
 std::unique_ptr<Communicator::Future> UCXX::send(
-    std::unique_ptr<Buffer> msg, Rank rank, Tag tag
+    std::unique_ptr<Buffer> msg, Rank rank, Tag tag, std::optional<std::size_t> size
 ) {
     throw_if_aborted();
     RAPIDSMPF_EXPECTS(msg != nullptr, "msg buffer cannot be null", std::invalid_argument);
+    RAPIDSMPF_EXPECTS(
+        size.value_or(0) <= msg->size,
+        "size exceeds the msg buffer",
+        std::invalid_argument
+    );
     RAPIDSMPF_EXPECTS(msg->is_latest_write_done(), "msg must be ready", std::logic_error);
-    auto req =
-        get_endpoint(rank)
-            ->tagSendBuilder(
-                msg->data(), msg->size, tag_with_rank(shared_resources_->rank(), tag)
-            )
-            .build();
+    auto req = get_endpoint(rank)
+                   ->tagSendBuilder(
+                       msg->data(),
+                       size.value_or(msg->size),
+                       tag_with_rank(shared_resources_->rank(), tag)
+                   )
+                   .build();
     return std::make_unique<Future>(req, std::move(msg), graveyard());
 }
 
 std::unique_ptr<Communicator::Future> UCXX::recv(
-    Rank rank, Tag tag, std::unique_ptr<Buffer> recv_buffer
+    Rank rank,
+    Tag tag,
+    std::unique_ptr<Buffer> recv_buffer,
+    std::optional<std::size_t> size
 ) {
     throw_if_aborted();
     RAPIDSMPF_EXPECTS(
         recv_buffer != nullptr, "recv buffer cannot be null", std::invalid_argument
+    );
+    RAPIDSMPF_EXPECTS(
+        size.value_or(0) <= recv_buffer->size,
+        "size exceeds the recv buffer",
+        std::invalid_argument
     );
     RAPIDSMPF_EXPECTS(
         recv_buffer->is_latest_write_done(), "msg must be ready", std::logic_error
@@ -1723,7 +1737,7 @@ std::unique_ptr<Communicator::Future> UCXX::recv(
     auto req = get_endpoint(rank)
                    ->tagRecvBuilder(
                        recv_buffer->exclusive_data_access(),
-                       recv_buffer->size,
+                       size.value_or(recv_buffer->size),
                        tag_with_rank(rank, tag),
                        ::ucxx::TagMaskFull
                    )

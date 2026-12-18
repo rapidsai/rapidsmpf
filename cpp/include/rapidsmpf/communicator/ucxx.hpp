@@ -10,6 +10,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -246,18 +247,24 @@ class UCXX final : public Communicator {
 
     // clang-format off
     /**
-     * @copydoc Communicator::send(std::unique_ptr<Buffer> msg, Rank rank, Tag tag)
+     * @copydoc Communicator::send(std::unique_ptr<Buffer> msg, Rank rank, Tag tag, std::optional<std::size_t> size)
      */
     // clang-format on
     [[nodiscard]] std::unique_ptr<Communicator::Future> send(
-        std::unique_ptr<Buffer> msg, Rank rank, Tag tag
+        std::unique_ptr<Buffer> msg,
+        Rank rank,
+        Tag tag,
+        std::optional<std::size_t> size = std::nullopt
     ) override;
 
     /**
      * @copydoc Communicator::recv
      */
     [[nodiscard]] std::unique_ptr<Communicator::Future> recv(
-        Rank rank, Tag tag, std::unique_ptr<Buffer> recv_buffer
+        Rank rank,
+        Tag tag,
+        std::unique_ptr<Buffer> recv_buffer,
+        std::optional<std::size_t> size = std::nullopt
     ) override;
 
     // clang-format off

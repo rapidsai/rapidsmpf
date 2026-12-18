@@ -415,14 +415,19 @@ std::unique_ptr<Communicator::Future> MPI::send(
 }
 
 std::unique_ptr<Communicator::Future> MPI::send(
-    std::unique_ptr<Buffer> msg, Rank rank, Tag tag
+    std::unique_ptr<Buffer> msg, Rank rank, Tag tag, std::optional<std::size_t> size
 ) {
     throw_if_aborted();
     check_tag(tag);
     RAPIDSMPF_EXPECTS(msg != nullptr, "msg buffer cannot be null", std::invalid_argument);
+    RAPIDSMPF_EXPECTS(
+        size.value_or(0) <= msg->size,
+        "size exceeds the msg buffer",
+        std::invalid_argument
+    );
     RAPIDSMPF_EXPECTS(msg->is_latest_write_done(), "msg must be ready", std::logic_error);
     MPI_Request req;
-    ByteMessageType const msg_type{msg->size};
+    ByteMessageType const msg_type{size.value_or(msg->size)};
     RAPIDSMPF_MPI(
         MPI_Isend(msg->data(), msg_type.count(), msg_type.type(), rank, tag, comm_, &req)
     );
@@ -443,7 +448,10 @@ void mpi_recv_impl(
 }  // namespace
 
 std::unique_ptr<Communicator::Future> MPI::recv(
-    Rank rank, Tag tag, std::unique_ptr<Buffer> recv_buffer
+    Rank rank,
+    Tag tag,
+    std::unique_ptr<Buffer> recv_buffer,
+    std::optional<std::size_t> size
 ) {
     throw_if_aborted();
     check_tag(tag);
@@ -451,11 +459,21 @@ std::unique_ptr<Communicator::Future> MPI::recv(
         recv_buffer != nullptr, "recv buffer cannot be null", std::invalid_argument
     );
     RAPIDSMPF_EXPECTS(
+        size.value_or(0) <= recv_buffer->size,
+        "size exceeds the recv buffer",
+        std::invalid_argument
+    );
+    RAPIDSMPF_EXPECTS(
         recv_buffer->is_latest_write_done(), "msg must be ready", std::logic_error
     );
     MPI_Request req;
     mpi_recv_impl(
-        rank, tag, recv_buffer->exclusive_data_access(), recv_buffer->size, comm_, &req
+        rank,
+        tag,
+        recv_buffer->exclusive_data_access(),
+        size.value_or(recv_buffer->size),
+        comm_,
+        &req
     );
     return std::make_unique<Future>(
         req, std::move(recv_buffer), Direction::Receive, graveyard()
