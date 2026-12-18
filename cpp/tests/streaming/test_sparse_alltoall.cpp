@@ -90,7 +90,7 @@ int decode_payload(PackedData const& packed_data) {
 
 class StreamingSparseAlltoall
     : public BaseStreamingFixture,
-      public ::testing::WithParamInterface<std::tuple<int, MemoryType>> {
+      public ::testing::WithParamInterface<std::tuple<int, MemoryType, bool>> {
   public:
     void SetUp() override {
         BaseStreamingFixture::SetUpWithThreads(std::get<0>(GetParam()));
@@ -99,16 +99,28 @@ class StreamingSparseAlltoall
     void TearDown() override {
         BaseStreamingFixture::TearDown();
     }
+
+    auto peers(std::shared_ptr<Communicator> const& comm) {
+        auto [srcs, dsts] = ring_peers(comm);
+        if (std::get<2>(GetParam())) {
+            srcs.push_back(comm->rank());
+            dsts.push_back(comm->rank());
+        }
+        return std::pair{std::move(srcs), std::move(dsts)};
+    }
 };
 
 INSTANTIATE_TEST_SUITE_P(
     StreamingSparseAlltoall,
     StreamingSparseAlltoall,
     ::testing::Combine(
-        ::testing::Values(1, 4), ::testing::Values(MemoryType::HOST, MemoryType::DEVICE)
+        ::testing::Values(1, 4),
+        ::testing::Values(MemoryType::HOST, MemoryType::DEVICE),
+        ::testing::Bool()
     ),
     [](testing::TestParamInfo<StreamingSparseAlltoall::ParamType> const& info) {
-        return "nthreads_" + std::to_string(std::get<0>(info.param)) + "_mem_type_"
+        return "nthreads_" + std::to_string(std::get<0>(info.param))
+               + (std::get<2>(info.param) ? "_with_self" : "_remote") + "_mem_type_"
                + (std::get<1>(info.param) == MemoryType::HOST ? "HOST" : "DEVICE");
     }
 );
@@ -116,7 +128,7 @@ INSTANTIATE_TEST_SUITE_P(
 TEST_P(StreamingSparseAlltoall, basic_ring_exchange) {
     auto const mem_type = std::get<1>(GetParam());
     auto comm = GlobalEnvironment->comm_;
-    auto [srcs, dsts] = ring_peers(comm);
+    auto [srcs, dsts] = peers(comm);
     streaming::SparseAlltoall exchange(ctx, comm, OpID{0}, srcs, dsts);
 
     constexpr int n_inserts{16};
@@ -148,10 +160,13 @@ TEST_P(StreamingSparseAlltoall, basic_ring_exchange) {
         if (srcs.empty()) {
             co_return;
         }
-        auto data = exchange.extract(srcs.front());
-        for (auto& pd : data) {
-            metadata_result.push_back(decode_metadata(pd));
-            payload_result.push_back(decode_payload(pd));
+        for (auto src : srcs) {
+            auto data = exchange.extract(src);
+            EXPECT_EQ(data.size(), n_inserts);
+            for (auto& pd : data) {
+                metadata_result.push_back(decode_metadata(pd));
+                payload_result.push_back(decode_payload(pd));
+            }
         }
     };
 
@@ -165,18 +180,21 @@ TEST_P(StreamingSparseAlltoall, basic_ring_exchange) {
         EXPECT_TRUE(payload_result.empty());
         return;
     }
-    ASSERT_EQ(metadata_result.size(), n_inserts);
-    ASSERT_EQ(payload_result.size(), n_inserts);
-    auto const src = srcs.front();
-    for (int i = 0; i < n_inserts; ++i) {
-        EXPECT_EQ(metadata_result[i], src * 100 + i);
-        EXPECT_EQ(payload_result[i], src * 1000 + i);
+    ASSERT_EQ(metadata_result.size(), n_inserts * srcs.size());
+    ASSERT_EQ(payload_result.size(), n_inserts * srcs.size());
+    std::size_t result_index{0};
+    for (auto src : srcs) {
+        for (int i = 0; i < n_inserts; ++i) {
+            EXPECT_EQ(metadata_result[result_index], src * 100 + i);
+            EXPECT_EQ(payload_result[result_index], src * 1000 + i);
+            ++result_index;
+        }
     }
 }
 
 TEST_P(StreamingSparseAlltoall, concurrent_wait) {
     auto comm = GlobalEnvironment->comm_;
-    auto [srcs, dsts] = ring_peers(comm);
+    auto [srcs, dsts] = peers(comm);
     streaming::SparseAlltoall exchange(ctx, comm, OpID{0}, srcs, dsts);
     std::atomic<int> num_waited{0};
 
@@ -208,7 +226,7 @@ TEST_P(StreamingSparseAlltoall, concurrent_wait) {
 
 TEST_P(StreamingSparseAlltoall, simultaneous_different_tags) {
     auto comm = GlobalEnvironment->comm_;
-    auto [srcs, dsts] = ring_peers(comm);
+    auto [srcs, dsts] = peers(comm);
 
     std::array<std::vector<int>, 2> results{};
 
@@ -227,13 +245,16 @@ TEST_P(StreamingSparseAlltoall, simultaneous_different_tags) {
         }
         exchange.insert_finished();
         co_await exchange.wait();
-        if (!srcs.empty()) {
-            auto data = exchange.extract(srcs.front());
+        for (auto src : srcs) {
+            auto data = exchange.extract(src);
             EXPECT_EQ(data.size(), 1);
             if (data.size() == 1) {
-                results[static_cast<std::size_t>(tag)] = {
-                    decode_metadata(data.front()), decode_payload(data.front())
-                };
+                results[static_cast<std::size_t>(tag)].push_back(
+                    decode_metadata(data.front())
+                );
+                results[static_cast<std::size_t>(tag)].push_back(
+                    decode_payload(data.front())
+                );
             }
         }
         co_return;
@@ -249,9 +270,15 @@ TEST_P(StreamingSparseAlltoall, simultaneous_different_tags) {
         EXPECT_TRUE(results[1].empty());
         return;
     }
-    auto const src = srcs.front();
-    EXPECT_THAT(results[0], ::testing::ElementsAre(10 + src, 100 + src));
-    EXPECT_THAT(results[1], ::testing::ElementsAre(20 + src, 200 + src));
+    ASSERT_EQ(results[0].size(), 2 * srcs.size());
+    ASSERT_EQ(results[1].size(), 2 * srcs.size());
+    for (std::size_t i = 0; i < srcs.size(); ++i) {
+        auto const src = srcs[i];
+        EXPECT_EQ(results[0][2 * i], 10 + src);
+        EXPECT_EQ(results[0][2 * i + 1], 100 + src);
+        EXPECT_EQ(results[1][2 * i], 20 + src);
+        EXPECT_EQ(results[1][2 * i + 1], 200 + src);
+    }
 }
 
 TEST_P(StreamingSparseAlltoall, progress_error_is_rethrown) {

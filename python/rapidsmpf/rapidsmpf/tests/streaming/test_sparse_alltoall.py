@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -57,3 +57,34 @@ def test_sparse_alltoall_non_participating_ranks(
         assert len(results) == 2
         validate_packed_data(results[0], 1, 11)
         validate_packed_data(results[1], 1, 29)
+
+
+@pytest.mark.parametrize("include_remote", [False, True])
+@pytest.mark.parametrize("n_inserts", [0, 3])
+def test_self_sends(
+    context: Context,
+    comm: Communicator,
+    *,
+    include_remote: bool,
+    n_inserts: int,
+) -> None:
+    peers = [comm.rank]
+    if include_remote:
+        peers.extend(rank for rank in range(comm.nranks) if rank != comm.rank)
+
+    async def run() -> None:
+        async with SparseAlltoall(context, comm, 0, peers, peers) as exchange:
+            for dst in peers:
+                for ordinal in range(n_inserts):
+                    exchange.insert(
+                        dst, make_packed_data(context, comm.rank * 100 + ordinal)
+                    )
+            await exchange.insert_finished()
+            for src in peers:
+                results = exchange.extract(src)
+                assert len(results) == n_inserts
+                for ordinal, result in enumerate(results):
+                    validate_packed_data(result, 1, src * 100 + ordinal)
+                assert exchange.extract(src) == []
+
+    asyncio.run(run())

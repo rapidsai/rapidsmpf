@@ -54,9 +54,9 @@ class SparseAlltoall {
      * reservations.
      *
      * @throws std::out_of_range If either `srcs` or `dsts` have invalid values. All
-     * source and destination ranks must be in `[0, ..., comm->nranks())`, and not equal
-     * to the current rank.
-     * @throws std::invalid_argument If the rank lists are not unique.
+     * source and destination ranks must be in `[0, ..., comm->nranks())`.
+     * @throws std::invalid_argument If the rank lists are not unique, or the current
+     * rank appears in only one of `srcs` and `dsts`.
      * @throws std::logic_error If the communicator or buffer resource pointers are null.
      *
      * @note It is safe to reuse the `op_id` as soon as `wait` has completed locally,
@@ -119,6 +119,9 @@ class SparseAlltoall {
      * caller must establish a total order of the insertions, otherwise the reconstruction
      * order on the receive side is unspecified.
      *
+     * Data sent to the current rank is retained locally in its existing memory type.
+     * Local data follows the same ordering, extraction, and cleanup rules as remote data.
+     *
      * @note Concurrent insertion by multiple threads is supported.
      *
      * @note the caller must ensure that `insert_finished()` is called _after_ all
@@ -174,9 +177,9 @@ class SparseAlltoall {
 
   private:
     /**
-     * @brief Attempt to spill memory of the given type from the ready (received) chunks.
+     * @brief Attempt to spill memory of the given type from retained chunks.
      *
-     * Only chunks that have been fully received are spilled; chunks that are in-flight
+     * Received and locally retained chunks may spill. Chunks that are in-flight
      * or waiting to be sent are left untouched.
      *
      * @param mem_type The memory type to spill from.

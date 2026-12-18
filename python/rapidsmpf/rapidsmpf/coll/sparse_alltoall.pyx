@@ -33,6 +33,10 @@ cdef class SparseAlltoall:
     identified by ``op_id``. Local extraction is only valid after `wait()`
     has completed.
 
+    The current rank may appear in both ``srcs`` and ``dsts``, or neither.
+    Data sent to the current rank stays local in its existing memory type and
+    follows the same ordering, extraction, and cleanup rules as remote data.
+
     Parameters
     ----------
     comm
