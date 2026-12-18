@@ -8,7 +8,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <future>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -391,3 +394,30 @@ static_assert(cuda::mr::resource<DelayedMemoryResource>);
 static_assert(
     cuda::mr::resource_with<DelayedMemoryResource, cuda::mr::device_accessible>
 );
+
+/**
+ * @brief Run @p body on another thread, and abort if it does not finish in time.
+ *
+ * Turns a deadlock in a test into a failure with a message, instead of a hang.
+ *
+ * @param what Description of @p body, printed if it times out.
+ * @param body The code to run.
+ * @param timeout How long to wait for @p body.
+ */
+template <typename F>
+void run_or_abort(
+    std::string const& what,
+    F&& body,
+    std::chrono::seconds timeout = std::chrono::seconds{60}
+) {
+    std::packaged_task<void()> task{std::forward<F>(body)};
+    auto done = task.get_future();
+    std::thread thread{std::move(task)};
+    if (done.wait_for(timeout) == std::future_status::timeout) {
+        std::cerr << what << " did not finish within " << timeout.count()
+                  << " s, it is deadlocked" << std::endl;
+        std::abort();
+    }
+    thread.join();
+    done.get();
+}

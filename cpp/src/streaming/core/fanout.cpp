@@ -220,7 +220,7 @@ struct UnboundedFanout {
                     auto lock = co_await fanout->mtx.scoped_lock();
                     self_next_idx = InvalidIdx;
                 }
-                co_await fanout->request_data.notify_one();
+                fanout->request_data.notify_one();
             }
         }
     };
@@ -306,7 +306,7 @@ struct UnboundedFanout {
                 } else {
                     // request more data from the input channel
                     lock.unlock();
-                    co_await request_data.notify_one();
+                    request_data.notify_one();
                 }
             }
         }
@@ -330,7 +330,7 @@ struct UnboundedFanout {
                 auto lock = co_await fanout->mtx.scoped_lock();
                 fanout->no_more_input = true;
             }
-            co_await fanout->data_ready.notify_all();
+            fanout->data_ready.notify_all();
         }
     };
 
@@ -416,7 +416,7 @@ struct UnboundedFanout {
             }
 
             // notify send_tasks to copy & send messages
-            co_await data_ready.notify_all();
+            data_ready.notify_all();
 
             // Reset messages that are no longer needed, so that they release the memory.
             // However the deque is not resized. This guarantees that the indices are not
@@ -433,10 +433,10 @@ struct UnboundedFanout {
     coro::mutex mtx;
 
     /// @brief recv task notifies send tasks to copy & send messages
-    coro::condition_variable data_ready;
+    CoroConditionVariable data_ready{mtx};
 
     /// @brief send tasks notify recv task to pull more data from the input channel
-    coro::condition_variable request_data;
+    CoroConditionVariable request_data{mtx};
 
     /// @brief set to true when the input channel is fully consumed
     bool no_more_input{false};
