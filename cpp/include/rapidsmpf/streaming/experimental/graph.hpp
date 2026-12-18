@@ -11,7 +11,7 @@
 #include <vector>
 
 #include <rapidsmpf/communicator/communicator.hpp>
-#include <rapidsmpf/streaming/core/actor_spec.hpp>
+#include <rapidsmpf/streaming/experimental/actor_spec.hpp>
 
 namespace rapidsmpf::streaming {
 class Context;

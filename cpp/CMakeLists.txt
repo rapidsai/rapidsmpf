@@ -237,7 +237,7 @@ if(RAPIDSMPF_HAVE_STREAMING)
             src/streaming/core/context.cpp
             src/streaming/core/coro_executor.cpp
             src/streaming/core/fanout.cpp
-            src/streaming/core/graph.cpp
+            src/streaming/experimental/graph.cpp
             src/streaming/core/leaf_actor.cpp
             src/streaming/core/memory_reserve_or_wait.cpp
             src/streaming/core/spillable_messages.cpp

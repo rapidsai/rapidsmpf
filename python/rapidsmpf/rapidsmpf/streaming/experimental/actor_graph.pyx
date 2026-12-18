@@ -8,6 +8,7 @@ from libc.stddef cimport size_t
 from libc.stdint cimport int32_t
 from libcpp cimport bool as cpp_bool
 from libcpp.memory cimport shared_ptr, unique_ptr
+from libcpp.set cimport set as cpp_set
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
 
@@ -23,10 +24,10 @@ from rapidsmpf.streaming.core.cancellation import shutdown_channels
 from rapidsmpf.streaming.core.fanout import FanoutPolicy, fanout
 
 
-cdef extern from "<rapidsmpf/streaming/core/graph.hpp>" nogil:
+cdef extern from "<rapidsmpf/streaming/experimental/graph.hpp>" nogil:
     cdef cppclass cpp_requirements "rapidsmpf::streaming::experimental::actor_requirements":
         size_t collective_id_count
-        MetadataSupport metadata
+        cpp_set[MetadataMode] metadata
         InputProgress progress
 
     cdef cppclass cpp_reference "rapidsmpf::streaming::experimental::data_reference":
@@ -56,7 +57,7 @@ cdef extern from "<rapidsmpf/streaming/core/graph.hpp>" nogil:
 
 cdef extern from * nogil:
     """
-    #include <rapidsmpf/streaming/core/graph.hpp>
+    #include <rapidsmpf/streaming/experimental/graph.hpp>
     namespace {
     namespace graph = rapidsmpf::streaming::experimental;
     auto add_graph_actor(graph::actor_graph_builder& builder,
@@ -88,12 +89,8 @@ cdef extern from * nogil:
 
 def supports_metadata(support, mode):
     """Return whether a declared actor supports a channel metadata protocol."""
-    support = MetadataSupport(support)
-    mode = MetadataMode(mode)
-    return (support == MetadataSupport.BOTH
-            or (support == MetadataSupport.NO_MESSAGES and mode == MetadataMode.NO_MESSAGES)
-            or (support == MetadataSupport.MESSAGE_BEFORE
-                and mode == MetadataMode.MESSAGE_BEFORE))
+    modes = frozenset(MetadataMode(value) for value in support)
+    return MetadataMode(mode) in modes
 
 
 class ActorIO:
@@ -136,12 +133,14 @@ class ActorSpec:
     ``execute(io)`` returns a coroutine or CppActor. ``bind`` also works with channels
     connected by an embedding system. A spec declares capabilities and does not add
     metadata messages or implement their application-specific interpretation.
+    Supported metadata modes are captured as an immutable explicit set, so adding
+    a mode does not silently expand an existing actor's capabilities.
     Progress guarantees cover initial metadata and EOF, including dependencies on
     other branches and ranks. Leave progress unspecified unless guaranteed.
     """
 
     def __init__(self, execute, *, inputs, outputs=1, collective_id_count=0,
-                 metadata=MetadataSupport.NO_MESSAGES,
+                 metadata=(MetadataMode.NO_MESSAGES,),
                  progress=InputProgress.UNSPECIFIED):
         if not callable(execute):
             raise TypeError("Actor execute must be callable")
@@ -155,7 +154,7 @@ class ActorSpec:
         self.inputs = inputs
         self.outputs = outputs
         self.collective_id_count = collective_id_count
-        self.metadata = MetadataSupport(metadata)
+        self.metadata = frozenset(MetadataMode(mode) for mode in metadata)
         self.progress = InputProgress(progress)
         self._sealed = True
 
@@ -324,7 +323,8 @@ cdef class ActorGraphBuilder:
                     io.output, io.collective_ids, io.metadata_mode,
                 ),
                 inputs=len(inputs), outputs=int(output is None or output),
-                collective_id_count=collective_id_count, metadata=MetadataSupport.BOTH)
+                collective_id_count=collective_id_count,
+                metadata={MetadataMode.NO_MESSAGES, MetadataMode.MESSAGE_BEFORE})
         elif collective_id_count:
             raise ValueError("ActorSpec declares its own collective ID requirements")
         if factory.outputs > 1:

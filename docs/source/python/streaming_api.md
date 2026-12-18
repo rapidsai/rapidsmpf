@@ -28,6 +28,9 @@
 without imposing a table payload. An `ActorSpec` declares input and output counts,
 collective ID requirements, metadata support and input progress guarantees.
 Its `bind(ActorIO(...))` method also works with explicitly wired channels.
+The `metadata` argument lists supported modes explicitly, for example
+`metadata={MetadataMode.NO_MESSAGES, MetadataMode.MESSAGE_BEFORE}`. The spec
+captures a `frozenset`, so future modes are not supported unless explicitly added.
 
 `ActorGraphBuilder` validates connections and selects bounded fanout only when
 all branches have declared independent progress through to an input drainer.

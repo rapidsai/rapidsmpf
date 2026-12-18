@@ -6,7 +6,7 @@
 
 #include <gtest/gtest.h>
 
-#include <rapidsmpf/streaming/core/graph.hpp>
+#include <rapidsmpf/streaming/experimental/graph.hpp>
 
 namespace graph = rapidsmpf::streaming::experimental;
 
@@ -87,7 +87,7 @@ TEST(StreamingGraph, BindsActorSpecificationWithoutBuilder) {
         },
         0,
         false,
-        {.collective_id_count = 1, .metadata = graph::metadata_support::MESSAGE_BEFORE}
+        {.collective_id_count = 1, .metadata = {graph::metadata_mode::MESSAGE_BEFORE}}
     };
     std::array<rapidsmpf::OpID, 1> ids{7};
     graph::actor_io io{{}, {}, {}, ids, graph::metadata_mode::MESSAGE_BEFORE};
@@ -134,4 +134,19 @@ TEST(StreamingGraph, DeclaresMultipleOutputsWithoutRegisteringThem) {
     std::array inputs{&source};
     static_cast<void>(builder.add(inputs, 0));
     EXPECT_NO_THROW(static_cast<void>(builder.build()));
+}
+
+TEST(StreamingGraph, MetadataSupportUsesExplicitMembership) {
+    graph::metadata_modes supported{graph::metadata_mode::MESSAGE_BEFORE};
+    EXPECT_TRUE(
+        graph::supports_metadata(supported, graph::metadata_mode::MESSAGE_BEFORE)
+    );
+    EXPECT_FALSE(graph::supports_metadata(supported, graph::metadata_mode::NO_MESSAGES));
+    EXPECT_FALSE(
+        graph::supports_metadata(supported, static_cast<graph::metadata_mode>(2))
+    );
+    supported.clear();
+    EXPECT_FALSE(
+        graph::supports_metadata(supported, graph::metadata_mode::MESSAGE_BEFORE)
+    );
 }

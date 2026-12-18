@@ -10,7 +10,7 @@
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/streaming/core/channel.hpp>
 #include <rapidsmpf/streaming/core/context.hpp>
-#include <rapidsmpf/streaming/core/graph.hpp>
+#include <rapidsmpf/streaming/experimental/graph.hpp>
 
 namespace rapidsmpf::streaming::experimental {
 data_reference::data_reference(std::shared_ptr<char const> owner, std::size_t port)

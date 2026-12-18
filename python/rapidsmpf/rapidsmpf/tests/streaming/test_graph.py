@@ -17,7 +17,7 @@ from rapidsmpf.streaming.experimental.actor_graph import (
     ActorSpec,
     InputProgress,
     MetadataMode,
-    MetadataSupport,
+    supports_metadata,
 )
 from rapidsmpf.testing import (
     packed_data_message as _message,
@@ -54,8 +54,17 @@ def test_standalone_spec_and_metadata(context: Context, mode: MetadataMode) -> N
         assert await io.receive() is None
         seen.append(3)
 
-    source_spec = ActorSpec(source, inputs=0, metadata=MetadataSupport.BOTH)
-    sink_spec = ActorSpec(sink, inputs=1, outputs=0, metadata=MetadataSupport.BOTH)
+    source_spec = ActorSpec(
+        source,
+        inputs=0,
+        metadata={MetadataMode.NO_MESSAGES, MetadataMode.MESSAGE_BEFORE},
+    )
+    sink_spec = ActorSpec(
+        sink,
+        inputs=1,
+        outputs=0,
+        metadata={MetadataMode.NO_MESSAGES, MetadataMode.MESSAGE_BEFORE},
+    )
     builder = ActorGraphBuilder(metadata_mode=mode)
     builder.add(sink_spec, builder.add(source_spec))
     builder.build().run(context)
@@ -127,8 +136,19 @@ def test_metadata_shared_outputs_need_forwarder(context: Context) -> None:
         pass
 
     builder = ActorGraphBuilder(metadata_mode=MetadataMode.MESSAGE_BEFORE)
-    source = builder.add(ActorSpec(actor, inputs=0, metadata=MetadataSupport.BOTH))
-    sink = ActorSpec(actor, inputs=1, outputs=0, metadata=MetadataSupport.BOTH)
+    source = builder.add(
+        ActorSpec(
+            actor,
+            inputs=0,
+            metadata={MetadataMode.NO_MESSAGES, MetadataMode.MESSAGE_BEFORE},
+        )
+    )
+    sink = ActorSpec(
+        actor,
+        inputs=1,
+        outputs=0,
+        metadata={MetadataMode.NO_MESSAGES, MetadataMode.MESSAGE_BEFORE},
+    )
     builder.add(sink, source)
     builder.add(sink, source)
     with pytest.raises(ValueError, match="metadata-aware fanout_factory"):
@@ -185,11 +205,22 @@ def test_injected_metadata_fanout_empty_stream(context: Context) -> None:
         metadata_mode=MetadataMode.MESSAGE_BEFORE,
         fanout_factory=forward,
     )
-    rows = builder.add(ActorSpec(source, inputs=0, metadata=MetadataSupport.BOTH))
+    rows = builder.add(
+        ActorSpec(
+            source,
+            inputs=0,
+            metadata={MetadataMode.NO_MESSAGES, MetadataMode.MESSAGE_BEFORE},
+        )
+    )
     assert rows is not None
     for _ in range(2):
         builder.add(
-            ActorSpec(sink, inputs=1, outputs=0, metadata=MetadataSupport.BOTH),
+            ActorSpec(
+                sink,
+                inputs=1,
+                outputs=0,
+                metadata={MetadataMode.NO_MESSAGES, MetadataMode.MESSAGE_BEFORE},
+            ),
             rows,
         )
     builder.build().run(context)
@@ -235,3 +266,26 @@ def test_multiple_outputs_bind_without_builder(context: Context) -> None:
 def test_spec_rejects_invalid_output_count(outputs: int | float) -> None:
     with pytest.raises(ValueError, match="output count"):
         ActorSpec(lambda io: None, inputs=0, outputs=outputs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "modes, accepted",
+    [
+        (set(), False),
+        ({MetadataMode.NO_MESSAGES}, True),
+        ({MetadataMode.MESSAGE_BEFORE}, False),
+    ],
+)
+def test_metadata_support_is_explicit(
+    modes: set[MetadataMode], *, accepted: bool
+) -> None:
+    spec = ActorSpec(lambda io: None, inputs=0, metadata=modes)
+    assert spec.metadata == frozenset(modes)
+    modes.clear()
+    assert supports_metadata(spec.metadata, MetadataMode.NO_MESSAGES) == accepted
+    builder = ActorGraphBuilder()
+    if accepted:
+        assert builder.add(spec) is not None
+    else:
+        with pytest.raises(ValueError, match="metadata policy"):
+            builder.add(spec)

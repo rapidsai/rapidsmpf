@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <set>
 #include <span>
 #include <utility>
 #include <vector>
@@ -32,12 +33,8 @@ enum class metadata_mode {
     NO_MESSAGES,  ///< No metadata messages are exchanged.
     MESSAGE_BEFORE  ///< One metadata message precedes data.
 };
-/** @brief Metadata protocols implemented by an actor factory. */
-enum class metadata_support {
-    BOTH,  ///< Implements both protocols.
-    NO_MESSAGES,  ///< Implements only the protocol without metadata.
-    MESSAGE_BEFORE  ///< Implements only the initial-message protocol.
-};
+/** @brief Explicit metadata protocols implemented by an actor factory. */
+using metadata_modes = std::set<metadata_mode>;
 
 /**
  * @brief Trusted progress guarantees for single-input actors, including metadata and EOF.
@@ -57,7 +54,7 @@ enum class input_progress {
 /** @brief Resources and protocols required when binding an actor. */
 struct actor_requirements {
     std::size_t collective_id_count = 0;  ///< Number of ordered collective IDs.
-    metadata_support metadata = metadata_support::NO_MESSAGES;  ///< Supported protocols.
+    metadata_modes metadata{metadata_mode::NO_MESSAGES};  ///< Supported protocols.
     input_progress progress =
         input_progress::UNSPECIFIED;  ///< Trusted single-input guarantee.
 };
@@ -68,14 +65,10 @@ struct actor_requirements {
  * @param mode Requested protocol.
  * @return Whether the requested protocol is supported.
  */
-[[nodiscard]] constexpr bool supports_metadata(
-    metadata_support support, metadata_mode mode
+[[nodiscard]] inline bool supports_metadata(
+    metadata_modes const& support, metadata_mode mode
 ) {
-    return support == metadata_support::BOTH
-           || (support == metadata_support::NO_MESSAGES
-               && mode == metadata_mode::NO_MESSAGES)
-           || (support == metadata_support::MESSAGE_BEFORE
-               && mode == metadata_mode::MESSAGE_BEFORE);
+    return support.contains(mode);
 }
 
 /** @brief Ordered channels and resources for an actor, independent of graph construction.
