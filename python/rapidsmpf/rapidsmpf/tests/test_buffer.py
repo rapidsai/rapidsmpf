@@ -89,8 +89,7 @@ def test_host_view_host() -> None:
     stream = Stream()
     reservation, _ = br.reserve(MemoryType.HOST, size, allow_overbooking=False)
     buf = br.make_buffer(size, stream, reservation)
-    # A new buffer is stream-ordered: wait for its stream before host access.
-    stream.synchronize()
+    # A new host buffer is ready right away, without synchronizing its stream.
 
     data = np.arange(size, dtype=np.uint8)
     with buf.host_view() as mv:
@@ -120,8 +119,6 @@ def test_host_view_lock_released_on_error() -> None:
     stream = Stream()
     reservation, _ = br.reserve(MemoryType.HOST, size, allow_overbooking=False)
     buf = br.make_buffer(size, stream, reservation)
-    # A new buffer is stream-ordered: wait for its stream before host access.
-    stream.synchronize()
 
     with pytest.raises(RuntimeError), buf.host_view():
         raise RuntimeError("intentional")

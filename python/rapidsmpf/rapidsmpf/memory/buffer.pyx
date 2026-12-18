@@ -75,9 +75,10 @@ cdef class Buffer:
         The lock is released (and the returned ``memoryview`` must not be used)
         once the block exits.
 
-        A new host buffer may need its stream synchronized before host access:
-        the buffer is stream-ordered, so ``host_view()`` raises until all work
-        enqueued on its stream up to its allocation (or latest write) is done.
+        A new pinned host buffer may need its stream synchronized before host
+        access: it is allocated in stream order, so ``host_view()`` raises until
+        all work enqueued on its stream up to its allocation (or latest write) is
+        done. A new host buffer is ready right away.
 
         Returns
         -------
