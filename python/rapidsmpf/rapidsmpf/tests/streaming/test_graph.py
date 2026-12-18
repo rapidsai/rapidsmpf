@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+from collections.abc import Coroutine
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
@@ -25,7 +26,6 @@ from rapidsmpf.testing import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
     from typing import Any, NoReturn
 
     from rapidsmpf.streaming.core.channel import Channel
@@ -417,3 +417,46 @@ def test_factory_setup_failure_closes_channels(context: Context) -> None:
     fresh = ActorGraphBuilder()
     fresh.add(verifier)
     fresh.build().run(context)
+
+
+@pytest.mark.parametrize("before_start", [False, True])
+def test_cancelled_binding_closes_unstarted_coroutine(
+    context: Context,
+    *,
+    before_start: bool,
+) -> None:
+    import inspect
+
+    async def exercise() -> None:
+        entered_metadata = asyncio.Event()
+        ran = False
+
+        class PausingChannel:
+            async def shutdown_metadata(self, context: Context) -> None:
+                entered_metadata.set()
+                await asyncio.Event().wait()
+
+            async def shutdown(self, context: Context) -> None:
+                pass
+
+        async def execute() -> None:
+            nonlocal ran
+            ran = True
+
+        actor = execute()
+        spec = ActorSpec(lambda io: actor, inputs=1, outputs=0)
+        bound = spec.bind(ActorIO(context, (cast("Channel", PausingChannel()),), ()))
+        assert isinstance(bound, Coroutine)
+        try:
+            task = asyncio.create_task(bound)
+            if not before_start:
+                await entered_metadata.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not ran
+            assert inspect.getcoroutinestate(actor) == inspect.CORO_CLOSED
+        finally:
+            actor.close()
+
+    asyncio.run(exercise())

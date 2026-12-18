@@ -246,13 +246,34 @@ cdef class DataReference:
         return self._handle.get()[0].actor_index()
 
 
-async def _run_python_actor(context, actor, inputs, outputs, metadata_mode=None,
-                            graph_channels=()):
+cdef class _CoroutineOwner:
+    cdef object actor
+
+    def __cinit__(self, actor):
+        self.actor = actor
+
+    cdef close(self):
+        actor, self.actor = self.actor, None
+        if actor is not None:
+            actor.close()
+
+    def __dealloc__(self):
+        self.close()
+
+
+def _run_python_actor(context, actor, inputs, outputs, metadata_mode=None,
+                      graph_channels=()):
+    return _execute_python_actor(context, _CoroutineOwner(actor), inputs, outputs,
+                                 metadata_mode, graph_channels)
+
+
+async def _execute_python_actor(context, _CoroutineOwner owner, inputs, outputs,
+                                metadata_mode, graph_channels):
     try:
         if metadata_mode == MetadataMode.NO_MESSAGES:
             for channel in (*inputs, *outputs):
                 await channel.shutdown_metadata(context)
-        await actor
+        await owner.actor
         await shutdown_channels(context, *inputs)
         for channel in outputs:
             await channel.drain(context)
@@ -260,7 +281,10 @@ async def _run_python_actor(context, actor, inputs, outputs, metadata_mode=None,
         await shutdown_channels(context, *graph_channels)
         raise
     finally:
-        await shutdown_channels(context, *inputs, *outputs)
+        try:
+            await shutdown_channels(context, *inputs, *outputs)
+        finally:
+            owner.close()
 
 
 cdef class ActorGraph:
