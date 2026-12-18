@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Tests for SparseAlltoall functionality."""
 
@@ -36,11 +36,14 @@ def make_offset(src: int, dst: int, ordinal: int) -> int:
 
 
 @pytest.mark.parametrize("n_inserts", [0, 1, 3])
+@pytest.mark.parametrize("include_self", [False, True])
 def test_basic(
     comm: Communicator,
     device_mr: rmm.mr.CudaMemoryResource,
     stream: Stream,
     n_inserts: int,
+    *,
+    include_self: bool,
 ) -> None:
     """
     Test a simple sparse exchange with immediate neighbors.
@@ -50,6 +53,9 @@ def test_basic(
     """
     br = BufferResource(device_mr)
     srcs, dsts = expected_peers(comm)
+    if include_self:
+        srcs = [*srcs, comm.rank]
+        dsts = [*dsts, comm.rank]
     sparse_alltoall = SparseAlltoall(
         comm=comm,
         op_id=0,
@@ -134,10 +140,16 @@ def test_invalid_peers_raise(
     rank = comm.rank
     size = comm.nranks
     br = BufferResource(device_mr)
-    for src, dst in [([], [rank]), ([rank], []), ([], [size]), ([size], [])]:
+    for src, dst in [([], [-1]), ([-1], []), ([], [size]), ([size], [])]:
         with pytest.raises(
             IndexError, match=r"SparseAlltoall invalid (source|destination) rank"
         ):
+            SparseAlltoall(comm, 1, br=br, srcs=src, dsts=dst)
+    for src, dst in [([], [rank]), ([rank], [])]:
+        with pytest.raises(ValueError, match="self rank must be in both"):
+            SparseAlltoall(comm, 1, br=br, srcs=src, dsts=dst)
+    for src, dst in [([rank, rank], [rank]), ([rank], [rank, rank])]:
+        with pytest.raises(ValueError, match="rank list must be unique"):
             SparseAlltoall(comm, 1, br=br, srcs=src, dsts=dst)
     if size > 1:
         peer = (rank + 1) % size
