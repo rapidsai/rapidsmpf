@@ -56,6 +56,8 @@ async def accumulator(ctx, ch_in, ch_out):
 
 *examples of actors in C++ and Python*
 
+For actor specifications and optional graph construction, see {doc}`actor-graphs`.
+
 ## Actor Types
 
 {term}`Actor`s fall into two categories:

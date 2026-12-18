@@ -7,6 +7,7 @@ from typing import Any
 from rapidsmpf.streaming.core.actor import CppActor
 from rapidsmpf.streaming.core.channel import Channel
 from rapidsmpf.streaming.core.context import Context
+from rapidsmpf.streaming.core.fanout import FanoutPolicy
 from rapidsmpf.streaming.core.message import Message
 
 class MetadataMode(IntEnum):
@@ -58,7 +59,9 @@ class ActorSpec:
     ) -> None: ...
     def bind(self, io: ActorIO) -> Coroutine[Any, Any, None] | CppActor: ...
 
-class DataReference: ...
+class DataReference:
+    @property
+    def actor_index(self) -> int: ...
 
 class ActorGraph:
     def instantiate(self, context: Context) -> list: ...
@@ -69,14 +72,14 @@ class ActorGraphBuilder:
         self,
         *,
         metadata_mode: MetadataMode = ...,
-        fanout_factory: Callable | None = None,
+        fanout_factory: Callable[
+            [ActorIO, FanoutPolicy, int], Coroutine[Any, Any, None] | CppActor
+        ]
+        | None = None,
     ) -> None: ...
     def add(
         self,
-        factory: ActorSpec | Callable,
+        factory: ActorSpec,
         input: DataReference | tuple[DataReference, ...] | None = None,
-        *,
-        output: bool | None = None,
-        collective_id_count: int = 0,
     ) -> DataReference | None: ...
     def build(self, *, collective_ids: Iterable[int] = ()) -> ActorGraph: ...

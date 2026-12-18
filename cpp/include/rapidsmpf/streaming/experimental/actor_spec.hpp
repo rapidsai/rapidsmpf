@@ -27,7 +27,7 @@ namespace rapidsmpf::streaming::experimental {
  * MESSAGE_BEFORE requires exactly one initial metadata message, including
  * for empty data streams. Producers close the metadata stream after that message.
  * Consumers receive metadata before data or close their input. This is an actor
- * contract; Channel itself does not enforce ordering between its two queues.
+ * contract. Channel itself does not enforce ordering between its two queues.
  */
 enum class metadata_mode {
     NO_MESSAGES,  ///< No metadata messages are exchanged.
@@ -95,6 +95,27 @@ struct actor_io {
 /** @brief Bind channels and resources to a coroutine without starting it. */
 using actor_factory = std::function<Actor(actor_io)>;
 
+/// @cond
+namespace detail {
+struct actor_binding {
+    actor_factory factory;
+    std::vector<OpID> collective_ids;
+};
+
+struct bound_actor {
+    std::shared_ptr<actor_binding> binding;
+    // Destroy the actor frame before the factory closure and its captures.
+    Actor actor;
+};
+
+inline Actor retain_actor_binding(bound_actor state) {
+    // Coroutine lambda captures belong to their factory closure, not their frame.
+    co_await std::move(state.actor);
+}
+}  // namespace detail
+
+/// @endcond
+
 /** @brief A factory's input, output, and progress contract. May be bound without a
  * builder. */
 struct actor_spec {
@@ -107,8 +128,11 @@ struct actor_spec {
      * @brief Validate the channels and requirements and create an actor without starting
      * it.
      *
-     * The caller supplies valid channels and a context, retains collective ID
-     * storage, and runs the result with its existing actor runner.
+     * The result retains a copy of the factory and collective ID values, including
+     * factory captures used by coroutine lambdas. The caller supplies valid channels
+     * and a context, retains any collective ID reservation lease, and runs the result
+     * with its existing actor runner. Standalone binding does not supply channel
+     * completion or graph failure handling.
      * @param io Channels, resources, IDs, and metadata protocol for this invocation.
      * @return The actor returned by the factory.
      * @throws std::invalid_argument If the factory or binding is incompatible.
@@ -145,7 +169,14 @@ struct actor_spec {
             "Actor does not support the metadata mode",
             std::invalid_argument
         );
-        return factory(std::move(io));
+        auto binding = std::make_shared<detail::actor_binding>(
+            factory, std::vector<OpID>{io.collective_ids.begin(), io.collective_ids.end()}
+        );
+        io.collective_ids = binding->collective_ids;
+        auto actor = binding->factory(std::move(io));
+        return detail::retain_actor_binding(
+            {.binding = std::move(binding), .actor = std::move(actor)}
+        );
     }
 };
 }  // namespace rapidsmpf::streaming::experimental

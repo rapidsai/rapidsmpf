@@ -5,6 +5,6 @@
 
 rapids_cython_create_modules(
   CXX
-  SOURCE_FILES actor_graph.pyx
+  SOURCE_FILES actor_graph.pyx _testing.pyx
   LINKED_LIBRARIES rapidsmpf::rapidsmpf maybe_asan MODULE_PREFIX streaming_experimental_
 )

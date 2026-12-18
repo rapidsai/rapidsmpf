@@ -25,6 +25,9 @@ from rapidsmpf.testing import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine
+    from typing import Any, NoReturn
+
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
     from rapidsmpf.streaming.core.fanout import FanoutPolicy
@@ -183,14 +186,16 @@ def test_injected_metadata_fanout_empty_stream(context: Context) -> None:
         assert await io.receive() is None
         seen.append(11)
 
+    producer_actor_index: int
+
     async def forward(
-        context: Context,
-        input: Channel,
-        outputs: list[Channel],
+        io: ActorIO,
         policy: FanoutPolicy,
-        mode: MetadataMode,
+        producer_index: int,
     ) -> None:
-        assert mode == MetadataMode.MESSAGE_BEFORE
+        assert io.metadata_mode == MetadataMode.MESSAGE_BEFORE
+        assert producer_index == producer_actor_index
+        context, input, outputs = io.context, io.inputs[0], io.outputs
         metadata = await input.recv_metadata(context)
         assert metadata is not None
         _validate(context, metadata, 11)
@@ -213,6 +218,7 @@ def test_injected_metadata_fanout_empty_stream(context: Context) -> None:
         )
     )
     assert rows is not None
+    producer_actor_index = rows.actor_index
     for _ in range(2):
         builder.add(
             ActorSpec(
@@ -289,3 +295,125 @@ def test_metadata_support_is_explicit(
     else:
         with pytest.raises(ValueError, match="metadata policy"):
             builder.add(spec)
+
+
+def test_builder_requires_explicit_spec() -> None:
+    builder = ActorGraphBuilder()
+    with pytest.raises(TypeError, match="ActorSpec"):
+        builder.add(lambda io: None)  # type: ignore[arg-type]
+
+
+def test_native_actor_completion(context: Context) -> None:
+    from rapidsmpf.streaming.experimental._testing import _native_actor
+
+    source = ActorSpec(_native_actor, inputs=0)
+    sink = ActorSpec(_native_actor, inputs=1, outputs=0)
+    builder = ActorGraphBuilder()
+    builder.add(sink, builder.add(source))
+    builder.build().run(context)
+
+    channel: Channel = context.create_channel()
+    run_actor_network(
+        context,
+        actors=[
+            source.bind(ActorIO(context, (), (channel,))),
+            sink.bind(ActorIO(context, (channel,), ())),
+        ],
+    )
+
+
+@pytest.mark.parametrize("python_failure", [False, True])
+def test_native_waiter_released_on_graph_failure(
+    context: Context,
+    *,
+    python_failure: bool,
+) -> None:
+    from functools import partial
+
+    from rapidsmpf.streaming.experimental._testing import _native_actor
+
+    async def fail(io: ActorIO) -> None:
+        raise RuntimeError("Python test actor failed")
+
+    builder = ActorGraphBuilder()
+    builder.add(
+        ActorSpec(_native_actor, inputs=1, outputs=0),
+        builder.add(ActorSpec(partial(_native_actor, wait=True), inputs=0)),
+    )
+    failing = fail if python_failure else partial(_native_actor, fail=True)
+    builder.add(ActorSpec(failing, inputs=0, outputs=0))
+    if python_failure:
+        with pytest.raises(ExceptionGroup) as errors:
+            builder.build().run(context)
+        assert "Python test actor failed" in str(errors.value.exceptions[0])
+    else:
+        with pytest.raises(RuntimeError, match="Native test actor failed"):
+            builder.build().run(context)
+
+
+def test_successful_component_does_not_close_other_channels(context: Context) -> None:
+    seen: list[int] = []
+
+    async def empty(io: ActorIO) -> None:
+        pass
+
+    async def source(io: ActorIO) -> None:
+        await asyncio.sleep(0)
+        for i in range(5):
+            assert await io.send(_message(context, i))
+
+    async def sink(io: ActorIO) -> None:
+        while (message := await io.receive()) is not None:
+            _validate(context, message, len(seen))
+            seen.append(len(seen))
+
+    builder = ActorGraphBuilder()
+    builder.add(ActorSpec(empty, inputs=0, outputs=0))
+    builder.add(
+        ActorSpec(sink, inputs=1, outputs=0), builder.add(ActorSpec(source, inputs=0))
+    )
+    builder.build().run(context)
+    assert seen == list(range(5))
+
+
+def test_factory_setup_failure_closes_channels(context: Context) -> None:
+    import inspect
+
+    created: list[Coroutine[Any, Any, None]] = []
+    captured: list[Channel] = []
+    executed: list[bool] = []
+
+    def source(io: ActorIO) -> Coroutine[Any, Any, None]:
+        output = io.output
+        assert output is not None
+        captured.append(output)
+
+        async def execute() -> None:
+            executed.append(True)
+
+        actor = execute()
+        created.append(actor)
+        return actor
+
+    def fail(io: ActorIO) -> NoReturn:
+        raise RuntimeError("Factory setup failed")
+
+    builder = ActorGraphBuilder()
+    builder.add(
+        ActorSpec(fail, inputs=1, outputs=0), builder.add(ActorSpec(source, inputs=0))
+    )
+    with pytest.raises(RuntimeError, match="Factory setup failed"):
+        builder.build().instantiate(context)
+    assert not executed
+    assert inspect.getcoroutinestate(created[0]) == inspect.CORO_CLOSED
+
+    async def verify(io: ActorIO) -> None:
+        async with asyncio.timeout(5):
+            assert await captured[0].recv(context) is None
+
+    verifier = ActorSpec(verify, inputs=0, outputs=0)
+    run_actor_network(context, actors=[verifier.bind(ActorIO(context, (), ()))])
+    # A new graph can still run on the caller's context.
+    fresh = ActorGraphBuilder()
+    fresh.add(verifier)
+    fresh.build().run(context)

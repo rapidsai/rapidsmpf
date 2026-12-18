@@ -17,9 +17,15 @@ data_reference::data_reference(std::shared_ptr<char const> owner, std::size_t po
     : _owner{std::move(owner)}, _port{port} {}
 
 graph_plan::graph_plan(
-    std::vector<graph_node> nodes, collective_ids ids, metadata_mode metadata
+    std::vector<graph_node> nodes,
+    collective_ids ids,
+    metadata_mode metadata,
+    std::vector<std::optional<actor_spec>> specs
 )
-    : _nodes{std::move(nodes)}, _ids{std::move(ids)}, _metadata{metadata} {}
+    : _nodes{std::move(nodes)},
+      _ids{std::move(ids)},
+      _metadata{metadata},
+      _specs{std::move(specs)} {}
 
 data_reference actor_graph_builder::add(
     std::span<data_reference const* const> inputs,
@@ -54,8 +60,36 @@ data_reference actor_graph_builder::add(
         sources.push_back(port(*input));
     }
     auto const index = _nodes.size();
-    _nodes.push_back({std::move(sources), output_count, requirements});
+    _specs.emplace_back(std::nullopt);
+    try {
+        _nodes.push_back({std::move(sources), output_count, requirements});
+    } catch (...) {
+        _specs.pop_back();
+        throw;
+    }
     return {_identity, index};
+}
+
+data_reference actor_graph_builder::add(
+    actor_spec spec, std::initializer_list<data_reference> inputs
+) {
+    RAPIDSMPF_EXPECTS(spec.factory, "Actor needs a factory", std::invalid_argument);
+    RAPIDSMPF_EXPECTS(
+        inputs.size() == spec.input_count,
+        "Input does not match the actor specification",
+        std::invalid_argument
+    );
+    std::vector<data_reference const*> references;
+    for (auto const& input : inputs) {
+        references.push_back(&input);
+    }
+    auto result = add(references, spec.output_count, spec.requirements);
+    _specs.back() = std::move(spec);
+    return result;
+}
+
+data_reference actor_graph_builder::add(actor_spec spec, data_reference const& input) {
+    return add(std::move(spec), {input});
 }
 
 std::size_t actor_graph_builder::port(data_reference const& input) const {
@@ -189,7 +223,9 @@ graph_plan actor_graph_builder::build(
         _nodes.push_back(std::move(node));
     }
     _identity.reset();
-    return graph_plan{std::exchange(_nodes, {}), std::move(ids), metadata};
+    return graph_plan{
+        std::exchange(_nodes, {}), std::move(ids), metadata, std::exchange(_specs, {})
+    };
 }
 
 graph_connections graph_plan::wire(Context const& context) const {
@@ -224,13 +260,116 @@ graph_connections graph_plan::wire(Context const& context) const {
                 {connections.actors[i].inputs.front(),
                  std::move(edges),
                  i,
-                 _nodes[i].fanout == fanout_kind::BOUNDED}
+                 _nodes[i].fanout == fanout_kind::BOUNDED,
+                 _nodes[i].inputs.front()}
             );
         } else if (!edges.empty()) {
             connections.actors[i].output = std::move(edges.front());
         }
     }
     return connections;
+}
+
+Actor detail::complete_bound_actor(
+    Actor actor, actor_io io, std::shared_ptr<detail::actor_execution_state> state
+) {
+    if (state->failed.load()) {
+        co_return;
+    }
+    std::exception_ptr failure;
+    try {
+        co_await io.context->executor()->schedule();
+        if (io.metadata == metadata_mode::NO_MESSAGES) {
+            for (auto const& input : io.inputs) {
+                co_await input->shutdown_metadata();
+            }
+            for (auto const& output : io.outputs) {
+                co_await output->shutdown_metadata();
+            }
+        }
+        co_await std::move(actor);
+        for (auto const& input : io.inputs) {
+            co_await input->shutdown();
+        }
+        for (auto const& output : io.outputs) {
+            co_await output->drain(io.context->executor());
+        }
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (failure && !state->failed.exchange(true)) {
+        for (auto const& channel : state->channels) {
+            co_await channel->shutdown();
+        }
+        std::rethrow_exception(failure);
+    }
+}
+
+void graph_plan::run(std::shared_ptr<Context> context, fanout_factory fanout) {
+    RAPIDSMPF_EXPECTS(_started, "Graph has been moved from", std::logic_error);
+    RAPIDSMPF_EXPECTS(context, "Graph needs an execution context", std::invalid_argument);
+    RAPIDSMPF_EXPECTS(
+        std::ranges::all_of(_specs, [](auto const& spec) { return spec.has_value(); }),
+        "Topology-only actors need an embedding runner",
+        std::logic_error
+    );
+    bool const has_fanout = std::ranges::any_of(_nodes, [](auto const& node) {
+        return node.fanout != fanout_kind::NONE;
+    });
+    RAPIDSMPF_EXPECTS(
+        !has_fanout || _metadata == metadata_mode::NO_MESSAGES || fanout,
+        "Metadata shared outputs need a fanout factory",
+        std::invalid_argument
+    );
+    RAPIDSMPF_EXPECTS(
+        !_started->exchange(true), "Graph has already run", std::logic_error
+    );
+    auto specs = std::move(_specs);
+    auto ids = std::move(_ids);
+    // wire() uses the reserved ID values. Retain the lease locally through execution.
+    _ids.ids = ids.ids;
+    auto connections = wire(*context);
+    auto state =
+        std::make_shared<detail::actor_execution_state>(std::move(connections.channels));
+    std::vector<Actor> actors;
+    try {
+        for (std::size_t i = 0; i < specs.size(); ++i) {
+            auto const& ports = connections.actors[i];
+            actor_io io{
+                .context = context,
+                .inputs = ports.inputs,
+                .outputs = {},
+                .collective_ids = ports.collective_ids,
+                .metadata = _metadata
+            };
+            if (ports.output) {
+                io.outputs.push_back(ports.output);
+            }
+            actors.push_back(detail::complete_bound_actor(specs[i]->bind(io), io, state));
+        }
+        for (auto const& ports : connections.fanouts) {
+            auto policy = ports.bounded ? actor::FanoutPolicy::BOUNDED
+                                        : actor::FanoutPolicy::UNBOUNDED;
+            actor_io io{
+                .context = context,
+                .inputs = {ports.input},
+                .outputs = ports.outputs,
+                .collective_ids = {},
+                .metadata = _metadata
+            };
+            auto bound = fanout
+                             ? fanout(io, policy, ports.producer_index)
+                             : actor::fanout(context, ports.input, ports.outputs, policy);
+            actors.push_back(detail::complete_bound_actor(std::move(bound), io, state));
+        }
+    } catch (...) {
+        // Factories are bound before any actors are scheduled.
+        for (auto const& channel : state->channels) {
+            coro::sync_wait(channel->shutdown());
+        }
+        throw;
+    }
+    run_actor_network(std::move(actors));
 }
 
 }  // namespace rapidsmpf::streaming::experimental

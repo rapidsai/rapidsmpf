@@ -24,43 +24,52 @@
 
 ## Experimental graph construction
 
-`rapidsmpf.streaming.experimental.actor_graph` provides actor specifications and graph wiring
-without imposing a table payload. An `ActorSpec` declares input and output counts,
-collective ID requirements, metadata support and input progress guarantees.
-Its `bind(ActorIO(...))` method also works with explicitly wired channels.
-The `metadata` argument lists supported modes explicitly, for example
-`metadata={MetadataMode.NO_MESSAGES, MetadataMode.MESSAGE_BEFORE}`. The spec
-captures a `frozenset`, so future modes are not supported unless explicitly added.
+Pass configured actor specifications to `add()` and connect them with output
+references. See {doc}`../background/actor-graphs` for shared behavior.
 
-`ActorGraphBuilder` validates connections and selects bounded fanout only when
-all branches have declared independent progress through to an input drainer.
-Other shared outputs use spillable unbounded fanout. Actors receive and send
-opaque `Message` objects. Table or array libraries can provide their own helpers.
+Using the example functions defined below, and a caller-owned `context` and
+collection of `Message` objects in `messages`:
 
-`MetadataMode.MESSAGE_BEFORE` means every producer sends one initial
-metadata message, including for an empty data stream. Consumers read metadata
-before data. The metadata payload and its meaning belong to the actor library.
-Until native fanout supports this convention, shared outputs in this mode
-require an explicit `fanout_factory(context, input, outputs, policy, mode)`.
-That factory owns forwarding, draining and shutdown for both channel streams.
+```python
+from rapidsmpf.streaming.experimental.actor_graph import ActorGraphBuilder
 
-Build a graph once, then call `graph.run(context)` or pass
-`graph.instantiate(context)` to the existing actor runner. The caller owns the
-context and reserves collective IDs until execution completes. These APIs are
-experimental and currently require the existing GPU runtime.
+received = []
+builder = ActorGraphBuilder()
+source = builder.add(message_source(messages))
+builder.add(collect_messages(received), source)
+builder.build().run(context)
+```
+
+### Defining the example actors
+
+These local functions return specifications. Define them before running the
+composition code above. The counts describe each actor's requirements and are
+written once here, rather than at each `add()` call.
+
+```python
+from rapidsmpf.streaming.experimental.actor_graph import ActorSpec
+
+def message_source(messages):
+    async def execute(io):
+        for message in messages:
+            if not await io.send(message):
+                return
+    return ActorSpec(execute, inputs=0, outputs=1)
+
+def collect_messages(received):
+    async def execute(io):
+        while (message := await io.receive()) is not None:
+            received.append(message)
+    return ActorSpec(execute, inputs=1, outputs=0)
+```
+
+`add()` checks the number of supplied inputs against the specification. The
+binding supplies channels and handles completion for Python coroutines and native
+actors.
+Factories may consume captured state. Reuse a specification only if its factory
+supports repeated binding.
 
 ```{eval-rst}
 .. automodule:: rapidsmpf.streaming.experimental.actor_graph
    :members:
 ```
-
-An `ActorSpec` declares `inputs` and `outputs` as nonnegative counts. Specifications
-may describe multiple outputs for direct binding to supplied channels. The initial
-`ActorGraphBuilder.add()` accepts at most one output. A future API may connect
-multiple outputs, with exactly one consumer connection per output. No such
-registration method is provided yet.
-
-`ActorIO.inputs` and `ActorIO.outputs` hold the ordered channel collections.
-`ActorIO.output` is a convenience for zero or one output and raises when the actor
-has several outputs. The factory signature is `execute(io)`, returning a Python
-coroutine or `CppActor`; a distinct factory class is not required for each actor.

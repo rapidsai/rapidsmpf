@@ -3,14 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
 #include <vector>
 
 #include <rapidsmpf/communicator/communicator.hpp>
+#include <rapidsmpf/streaming/core/fanout.hpp>
 #include <rapidsmpf/streaming/experimental/actor_spec.hpp>
 
 namespace rapidsmpf::streaming {
@@ -31,6 +34,11 @@ class data_reference {
      * @return This reference after assignment.
      */
     data_reference& operator=(data_reference const&) = default;
+
+    /** @return The producer's registration index within its builder. */
+    [[nodiscard]] std::size_t actor_index() const {
+        return _port;
+    }
 
   private:
     friend class actor_graph_builder;
@@ -69,6 +77,7 @@ struct fanout_ports {
         outputs;  ///< Consumer channels.
     std::size_t index;  ///< Inserted node index.
     bool bounded;  ///< Whether every branch has proven independent drainage.
+    std::size_t producer_index;  ///< Source actor's registration index.
 };
 
 /** @brief Fresh channels for binding a plan to an external actor runner. */
@@ -94,9 +103,66 @@ struct graph_node {
     fanout_kind fanout = fanout_kind::NONE;  ///< Inserted fanout policy, if any.
 };
 
-/** @brief Frozen topology. Create its channels using the caller's execution context. */
+/**
+ * @brief Bind fanout with actor I/O, selected policy, and source registration index.
+ *
+ * The source index matches data_reference::actor_index() in the originating builder.
+ * Use it to associate generated fanout with caller-owned tracing or allocation state.
+ */
+using fanout_factory = std::function<Actor(actor_io, actor::FanoutPolicy, std::size_t)>;
+
+namespace detail {
+/** @brief Failure scope shared by actors from one graph execution.
+ *
+ * Only these channels are shut down on failure. Borrowed context resources and
+ * channels belonging to other graphs remain usable.
+ */
+struct actor_execution_state {
+    /** @param graph_channels Channels owned by this execution. */
+    explicit actor_execution_state(std::vector<std::shared_ptr<Channel>> graph_channels)
+        : channels{std::move(graph_channels)} {}
+
+    std::vector<std::shared_ptr<Channel>> channels;  ///< Graph-local failure scope.
+    std::atomic<bool> failed{false};  ///< Whether a peer has already reported failure.
+};
+
+/**
+ * @brief Apply native graph scheduling, channel completion, and failure handling.
+ *
+ * On success, shuts down inputs and drains outputs. On the first failure, closes
+ * the execution's channels and propagates that error. NO_MESSAGES closes the
+ * actor's metadata queues before execution. Retains the shared execution state.
+ * @param actor Bound actor, with its factory and ID storage retained by the caller.
+ * @param io Connected actor channels and borrowed execution resources.
+ * @param state Failure scope shared by every actor in the execution.
+ * @return Actor ready for the existing actor runner.
+ */
+[[nodiscard]] Actor complete_bound_actor(
+    Actor actor, actor_io io, std::shared_ptr<actor_execution_state> state
+);
+}  // namespace detail
+
+/** @brief Validated actor graph for native execution or external binding. */
 class graph_plan {
   public:
+    /** @brief Transfer ownership of an unexecuted graph. */
+    graph_plan(graph_plan&&) = default;
+    /** @brief Transfer ownership. @return This graph after assignment. */
+    graph_plan& operator=(graph_plan&&) = default;
+    graph_plan(graph_plan const&) = delete;
+    graph_plan& operator=(graph_plan const&) = delete;
+
+    /**
+     * @brief Bind registered actor specifications and execute once with a borrowed
+     * context.
+     * @param context Execution resources, retained through completion.
+     * @param fanout Optional metadata-aware fanout factory. Required for shared outputs
+     * in MESSAGE_BEFORE mode. Data-only fanout is supplied by default.
+     * @throws std::logic_error If already run or an actor has no registered factory.
+     * @throws std::invalid_argument If the context or metadata fanout factory is missing.
+     */
+    void run(std::shared_ptr<Context> context, fanout_factory fanout = {});
+
     /**
      * @brief Create fresh channels without starting actors or owning the context.
      *
@@ -125,24 +191,52 @@ class graph_plan {
 
   private:
     friend class actor_graph_builder;
-    graph_plan(std::vector<graph_node> nodes, collective_ids ids, metadata_mode metadata);
+    graph_plan(
+        std::vector<graph_node> nodes,
+        collective_ids ids,
+        metadata_mode metadata,
+        std::vector<std::optional<actor_spec>> specs
+    );
     std::vector<graph_node> _nodes;
     collective_ids _ids;
     metadata_mode _metadata;
+    std::vector<std::optional<actor_spec>> _specs;
+    std::shared_ptr<std::atomic<bool>> _started =
+        std::make_shared<std::atomic<bool>>(false);
 };
 
 /** @brief Register ordered inputs and select fanout without inspecting payloads.
  *
- * The builder does not own execution or actor factories. Consumers bind the returned
- * plan to their own runner. A source has no inputs; a sink has no output.
+ * Register actor specifications to build an executable graph. The topology-only
+ * overload supports embedding engines that bind their own actors. A source has
+ * no inputs. A sink has no output.
  */
 class actor_graph_builder {
   public:
     actor_graph_builder() = default;
+    /**
+     * @brief Register a factory and its requirements after its producers.
+     * @param spec Actor factory and declared channel counts.
+     * @param inputs Producer outputs in the order expected by the actor.
+     * @return The actor's output reference. Ignore the result for a sink.
+     * @throws std::invalid_argument If the factory, input count or output count is
+     * invalid.
+     */
+    data_reference add(
+        actor_spec spec, std::initializer_list<data_reference> inputs = {}
+    );
+    /**
+     * @brief Register an actor with one input.
+     * @param spec Factory and requirements.
+     * @param input Producer output.
+     * @return Output reference, usable only for an actor with one output.
+     */
+    data_reference add(actor_spec spec, data_reference const& input);
+
     actor_graph_builder(actor_graph_builder const&) = delete;
     actor_graph_builder& operator=(actor_graph_builder const&) = delete;
     /**
-     * @brief Register an actor after its producers, preserving repeated inputs.
+     * @brief Register topology for an embedding engine that binds actors separately.
      * @param inputs Non-null references from this builder in input order.
      * @param output_count Number of outputs. Currently limited to zero or one.
      * @param requirements Metadata, ID, and progress contract.
@@ -174,6 +268,7 @@ class actor_graph_builder {
     [[nodiscard]] std::size_t port(data_reference const& input) const;
     std::shared_ptr<char const> _identity = std::make_shared<char>();
     std::vector<graph_node> _nodes;
+    std::vector<std::optional<actor_spec>> _specs;
     bool _reserving_collective_ids = false;
 };
 }  // namespace rapidsmpf::streaming::experimental
