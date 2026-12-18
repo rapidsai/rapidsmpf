@@ -8,10 +8,10 @@
 
 #include <gtest/gtest.h>
 
-#include <rmm/mr/cuda_memory_resource.hpp>
-
 #include <rapidsmpf/streaming/core/context.hpp>
 #include <rapidsmpf/streaming/experimental/graph.hpp>
+
+#include "base_streaming_fixture.hpp"
 
 namespace graph = rapidsmpf::streaming::experimental;
 
@@ -181,24 +181,7 @@ TEST(StreamingGraph, MetadataSupportUsesExplicitMembership) {
     );
 }
 
-namespace {
-class NativeGraph : public ::testing::Test {
-  protected:
-    rmm::mr::cuda_memory_resource resource;
-    std::shared_ptr<rapidsmpf::streaming::Context> context;
-
-    void SetUp() override {
-        rapidsmpf::config::Options options{
-            rapidsmpf::config::get_environment_variables()
-        };
-        context = rapidsmpf::streaming::Context::from_options(
-            cuda::mr::device_resource_ref{resource},
-            rapidsmpf::Logger::from_options(options),
-            options
-        );
-    }
-};
-}  // namespace
+using NativeGraph = BaseStreamingFixture;
 
 TEST_F(NativeGraph, RegistersAndRunsFactoriesAndReleasesIds) {
     bool ran = false;
@@ -228,10 +211,10 @@ TEST_F(NativeGraph, RegistersAndRunsFactoriesAndReleasesIds) {
     );
     auto built = builder.build([&](auto) { return graph::collective_ids{{7}, token}; });
     token.reset();
-    built.run(context);
+    built.run(ctx);
     EXPECT_TRUE(ran);
     EXPECT_TRUE(lease.expired());
-    EXPECT_THROW(built.run(context), std::logic_error);
+    EXPECT_THROW(built.run(ctx), std::logic_error);
 }
 
 TEST_F(NativeGraph, BindsBeforeSchedulingAndKeepsContextUsable) {
@@ -253,7 +236,7 @@ TEST_F(NativeGraph, BindsBeforeSchedulingAndKeepsContextUsable) {
          0},
         source
     );
-    EXPECT_THROW(builder.build().run(context), std::runtime_error);
+    EXPECT_THROW(builder.build().run(ctx), std::runtime_error);
     EXPECT_FALSE(ran);
     graph::actor_graph_builder retry;
     retry.add(
@@ -264,7 +247,7 @@ TEST_F(NativeGraph, BindsBeforeSchedulingAndKeepsContextUsable) {
          0,
          0}
     );
-    retry.build().run(context);
+    retry.build().run(ctx);
     EXPECT_TRUE(ran);
 }
 
@@ -312,7 +295,7 @@ TEST_F(NativeGraph, SharedInputsUseNativeUnboundedFanout) {
          0},
         {source, source}
     );
-    builder.build().run(context);
+    builder.build().run(ctx);
     EXPECT_EQ(count, 10);
 }
 
@@ -330,7 +313,7 @@ TEST_F(NativeGraph, MetadataFanoutRequiresExplicitFactoryBeforeBinding) {
     builder.add({factory, 1, 0, requirements}, source);
     builder.add({factory, 1, 0, requirements}, source);
     auto built = builder.build({}, graph::metadata_mode::MESSAGE_BEFORE);
-    EXPECT_THROW(built.run(context), std::invalid_argument);
+    EXPECT_THROW(built.run(ctx), std::invalid_argument);
     EXPECT_FALSE(bound);
 }
 
@@ -369,7 +352,7 @@ TEST_F(NativeGraph, MetadataFanoutUsesSuppliedFactory) {
     auto built = builder.build({}, graph::metadata_mode::MESSAGE_BEFORE);
     std::set<std::size_t> bound_producers;
     built.run(
-        context,
+        ctx,
         [&](graph::actor_io io,
             rapidsmpf::streaming::actor::FanoutPolicy policy,
             std::size_t producer_index) {
@@ -402,10 +385,12 @@ TEST_F(NativeGraph, MetadataFanoutUsesSuppliedFactory) {
 
 TEST_F(NativeGraph, RuntimeFailureClosesPeersWithoutClosingBorrowedContext) {
     using rapidsmpf::streaming::Message;
+    auto unrelated_channel = ctx->create_channel();
+    std::atomic<bool> received{false};
     graph::actor_graph_builder builder;
     auto source = builder.add(
         {[](graph::actor_io io) -> rapidsmpf::streaming::Actor {
-             for (std::size_t sequence = 0; sequence < 100; ++sequence) {
+             for (std::size_t sequence = 0;; ++sequence) {
                  if (!(co_await io.output()->send(
                          Message{
                              sequence,
@@ -416,21 +401,38 @@ TEST_F(NativeGraph, RuntimeFailureClosesPeersWithoutClosingBorrowedContext) {
                  {
                      co_return;
                  }
+                 co_await io.context->executor()->schedule();
              }
          },
          0,
          1}
     );
     builder.add(
-        {[](graph::actor_io io) -> rapidsmpf::streaming::Actor {
-             EXPECT_FALSE((co_await io.inputs[0]->receive()).empty());
-             throw std::runtime_error("actor failure");
+        {[&](graph::actor_io io) -> rapidsmpf::streaming::Actor {
+             while (!(co_await io.inputs[0]->receive()).empty()) {
+                 received = true;
+             }
          },
          1,
          0},
         source
     );
-    EXPECT_THROW(builder.build().run(context), std::runtime_error);
+    // This actor has no channels of its own. Failure must close the graph's
+    // disconnected producer/consumer component, but no unrelated channels.
+    builder.add(
+        {[&](graph::actor_io io) -> rapidsmpf::streaming::Actor {
+             while (!received.load()) {
+                 co_await io.context->executor()->schedule();
+             }
+             throw std::runtime_error("actor failure");
+         },
+         0,
+         0}
+    );
+    EXPECT_THROW(builder.build().run(ctx), std::runtime_error);
+    auto metadata = Message{0, std::make_unique<int>(9), rapidsmpf::ContentDescription{}};
+    EXPECT_TRUE(coro::sync_wait(unrelated_channel->send_metadata(std::move(metadata))));
+    coro::sync_wait(unrelated_channel->shutdown());
     bool ran = false;
     graph::actor_graph_builder retry;
     retry.add(
@@ -441,77 +443,6 @@ TEST_F(NativeGraph, RuntimeFailureClosesPeersWithoutClosingBorrowedContext) {
          0,
          0}
     );
-    retry.build().run(context);
+    retry.build().run(ctx);
     EXPECT_TRUE(ran);
-}
-
-TEST_F(NativeGraph, SharedNativeCompletionClosesMetadataAndFinishesChannels) {
-    auto channel = context->create_channel();
-    auto state =
-        std::make_shared<graph::detail::actor_execution_state>(std::vector{channel});
-    bool received = false;
-    graph::actor_spec produce{
-        [](graph::actor_io) -> rapidsmpf::streaming::Actor { co_return; }, 0, 1
-    };
-    graph::actor_spec consume{
-        [&](graph::actor_io io) -> rapidsmpf::streaming::Actor {
-            EXPECT_TRUE((co_await io.inputs[0]->receive_metadata()).empty());
-            EXPECT_TRUE((co_await io.inputs[0]->receive()).empty());
-            received = true;
-        },
-        1,
-        0
-    };
-    graph::actor_io output{.context = context, .outputs = {channel}};
-    graph::actor_io input{.context = context, .inputs = {channel}};
-    std::vector<rapidsmpf::streaming::Actor> actors;
-    actors.push_back(
-        graph::detail::complete_bound_actor(produce.bind(output), output, state)
-    );
-    actors.push_back(
-        graph::detail::complete_bound_actor(consume.bind(input), input, state)
-    );
-    rapidsmpf::streaming::run_actor_network(std::move(actors));
-    EXPECT_TRUE(received);
-    EXPECT_FALSE(state->failed.load());
-}
-
-TEST_F(NativeGraph, SharedNativeFailureClosesDisconnectedPeerChannels) {
-    auto peer_channel = context->create_channel();
-    auto unrelated_channel = context->create_channel();
-    auto state =
-        std::make_shared<graph::detail::actor_execution_state>(std::vector{peer_channel});
-    graph::actor_spec fail{
-        [](graph::actor_io) -> rapidsmpf::streaming::Actor {
-            throw std::runtime_error("native failure");
-            co_return;
-        },
-        0,
-        0
-    };
-    graph::actor_spec peer{
-        [](graph::actor_io io) -> rapidsmpf::streaming::Actor {
-            EXPECT_TRUE((co_await io.inputs[0]->receive()).empty());
-        },
-        1,
-        0
-    };
-    graph::actor_io failing_io{.context = context};
-    graph::actor_io peer_io{.context = context, .inputs = {peer_channel}};
-    std::vector<rapidsmpf::streaming::Actor> actors;
-    actors.push_back(
-        graph::detail::complete_bound_actor(peer.bind(peer_io), peer_io, state)
-    );
-    actors.push_back(
-        graph::detail::complete_bound_actor(fail.bind(failing_io), failing_io, state)
-    );
-    EXPECT_THROW(
-        rapidsmpf::streaming::run_actor_network(std::move(actors)), std::runtime_error
-    );
-    EXPECT_TRUE(state->failed.load());
-    auto metadata = rapidsmpf::streaming::Message{
-        0, std::make_unique<int>(9), rapidsmpf::ContentDescription{}
-    };
-    EXPECT_TRUE(coro::sync_wait(unrelated_channel->send_metadata(std::move(metadata))));
-    coro::sync_wait(unrelated_channel->shutdown());
 }

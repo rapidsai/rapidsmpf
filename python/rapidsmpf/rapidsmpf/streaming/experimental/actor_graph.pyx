@@ -7,7 +7,7 @@ from cython.operator cimport dereference as deref
 from libc.stddef cimport size_t
 from libc.stdint cimport int32_t
 from libcpp cimport bool as cpp_bool
-from libcpp.memory cimport make_shared, shared_ptr, unique_ptr
+from libcpp.memory cimport make_shared, make_unique, shared_ptr, unique_ptr
 from libcpp.set cimport set as cpp_set
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
@@ -49,8 +49,18 @@ cdef extern from "<rapidsmpf/streaming/experimental/graph.hpp>" nogil:
         vector[cpp_fanout] fanouts
         vector[shared_ptr[cpp_Channel]] channels
 
+    cdef cppclass cpp_actor_io "rapidsmpf::streaming::experimental::actor_io":
+        shared_ptr[cpp_Context] context
+        vector[shared_ptr[cpp_Channel]] inputs
+        vector[shared_ptr[cpp_Channel]] outputs
+        MetadataMode metadata
+
     cdef cppclass cpp_execution_state "rapidsmpf::streaming::experimental::detail::actor_execution_state":
         cpp_execution_state(vector[shared_ptr[cpp_Channel]]) except +ex_handler
+
+    cpp_Actor complete_bound_actor "rapidsmpf::streaming::experimental::detail::complete_bound_actor"(
+        cpp_Actor, cpp_actor_io, shared_ptr[cpp_execution_state]
+    ) except +ex_handler
 
     cdef cppclass cpp_plan "rapidsmpf::streaming::experimental::graph_plan":
         cpp_connections wire(const cpp_Context&) except +ex_handler
@@ -85,16 +95,6 @@ cdef extern from * nogil:
     void close_graph_channels(std::vector<std::shared_ptr<rapidsmpf::streaming::Channel>> channels) {
         for (auto& channel : channels) { coro::sync_wait(channel->shutdown()); }
     }
-    auto wrap_native_actor(rapidsmpf::streaming::Actor actor,
-                           std::shared_ptr<rapidsmpf::streaming::Context> context,
-                           std::vector<std::shared_ptr<rapidsmpf::streaming::Channel>> inputs,
-                           std::vector<std::shared_ptr<rapidsmpf::streaming::Channel>> outputs,
-                           graph::metadata_mode metadata,
-                           std::shared_ptr<graph::detail::actor_execution_state> state) {
-        return std::make_unique<rapidsmpf::streaming::Actor>(graph::detail::complete_bound_actor(
-            std::move(actor), {std::move(context), std::move(inputs), std::move(outputs),
-                               {}, metadata}, std::move(state)));
-    }
     }
     """
     unique_ptr[cpp_reference] add_graph_actor(
@@ -105,26 +105,22 @@ cdef extern from * nogil:
     ) except +ex_handler
 
     void close_graph_channels(vector[shared_ptr[cpp_Channel]]) except +ex_handler
-    unique_ptr[cpp_Actor] wrap_native_actor(
-        cpp_Actor, shared_ptr[cpp_Context], vector[shared_ptr[cpp_Channel]],
-        vector[shared_ptr[cpp_Channel]], MetadataMode, shared_ptr[cpp_execution_state]
-    ) except +ex_handler
 
 
 cdef object _complete_native(CppActor actor, io, shared_ptr[cpp_execution_state] state,
                              owner):
-    cdef vector[shared_ptr[cpp_Channel]] inputs, outputs
+    cdef cpp_actor_io native_io
     cdef Channel channel
-    cdef Context context = io.context
     cdef unique_ptr[cpp_Actor] handle = actor.release_handle()
+    native_io.context = (<Context?>io.context)._handle
+    native_io.metadata = io.metadata_mode
     for channel in io.inputs:
-        inputs.push_back(channel._handle)
+        native_io.inputs.push_back(channel._handle)
     for channel in io.outputs:
-        outputs.push_back(channel._handle)
-    return CppActor.from_handle(wrap_native_actor(
-        move(deref(handle)), context._handle, move(inputs), move(outputs),
-        io.metadata_mode, state,
-    ), (actor, owner, io))
+        native_io.outputs.push_back(channel._handle)
+    return CppActor.from_handle(make_unique[cpp_Actor](complete_bound_actor(
+        move(deref(handle)), move(native_io), state,
+    )), (actor, owner, io))
 
 
 cdef shared_ptr[cpp_execution_state] _standalone_state(io):

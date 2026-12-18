@@ -3,7 +3,7 @@
 
 """Private native actors for testing builder-managed channel lifecycle."""
 
-from libcpp.memory cimport shared_ptr, unique_ptr
+from libcpp.memory cimport make_unique, shared_ptr
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
 from rapidsmpf.streaming.core.actor cimport CppActor, cpp_Actor
@@ -18,6 +18,10 @@ cdef extern from * nogil:
     rapidsmpf::streaming::Actor raw_actor(
         std::shared_ptr<rapidsmpf::streaming::Channel> input, bool fail) {
         if (input) {
+            auto metadata = co_await input->receive_metadata();
+            if (!metadata.empty()) {
+                throw std::runtime_error("Expected no native test metadata");
+            }
             // This must be released by the graph when a disconnected peer fails.
             auto message = co_await input->receive();
             if (!message.empty()) {
@@ -28,12 +32,9 @@ cdef extern from * nogil:
         // Intentionally no channel completion: the binding owns that lifecycle.
         co_return;
     }
-    auto make_raw_actor(std::shared_ptr<rapidsmpf::streaming::Channel> input, bool fail) {
-        return std::make_unique<rapidsmpf::streaming::Actor>(raw_actor(std::move(input), fail));
-    }
     }
     """
-    unique_ptr[cpp_Actor] make_raw_actor(shared_ptr[cpp_Channel], bint) except +ex_handler
+    cpp_Actor raw_actor(shared_ptr[cpp_Channel], bint) except +ex_handler
 
 
 def _native_actor(io, *, fail=False, wait=False):
@@ -43,4 +44,4 @@ def _native_actor(io, *, fail=False, wait=False):
         input = (<Channel>io.inputs[0])._handle
     elif wait:
         input = (<Channel>io.outputs[0])._handle
-    return CppActor.from_handle(make_raw_actor(input, fail), io)
+    return CppActor.from_handle(make_unique[cpp_Actor](raw_actor(input, fail)), io)

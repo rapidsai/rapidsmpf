@@ -100,17 +100,13 @@ namespace detail {
 struct actor_binding {
     actor_factory factory;
     std::vector<OpID> collective_ids;
-};
-
-struct bound_actor {
-    std::shared_ptr<actor_binding> binding;
     // Destroy the actor frame before the factory closure and its captures.
     Actor actor;
 };
 
-inline Actor retain_actor_binding(bound_actor state) {
+inline Actor retain_actor_binding(std::unique_ptr<actor_binding> binding) {
     // Coroutine lambda captures belong to their factory closure, not their frame.
-    co_await std::move(state.actor);
+    co_await std::move(binding->actor);
 }
 }  // namespace detail
 
@@ -169,14 +165,14 @@ struct actor_spec {
             "Actor does not support the metadata mode",
             std::invalid_argument
         );
-        auto binding = std::make_shared<detail::actor_binding>(
-            factory, std::vector<OpID>{io.collective_ids.begin(), io.collective_ids.end()}
+        auto binding = std::make_unique<detail::actor_binding>(
+            factory,
+            std::vector<OpID>{io.collective_ids.begin(), io.collective_ids.end()},
+            Actor{}
         );
         io.collective_ids = binding->collective_ids;
-        auto actor = binding->factory(std::move(io));
-        return detail::retain_actor_binding(
-            {.binding = std::move(binding), .actor = std::move(actor)}
-        );
+        binding->actor = binding->factory(std::move(io));
+        return detail::retain_actor_binding(std::move(binding));
     }
 };
 }  // namespace rapidsmpf::streaming::experimental
