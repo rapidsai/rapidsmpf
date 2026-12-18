@@ -11,11 +11,14 @@ import numpy as np
 import rmm
 
 from rapidsmpf.memory.packed_data import PackedData
+from rapidsmpf.streaming.chunks.packed_data import PackedDataChunk
+from rapidsmpf.streaming.core.message import Message
 
 if TYPE_CHECKING:
     from rmm.pylibrmm.stream import Stream
 
     from rapidsmpf.memory.buffer_resource import BufferResource
+    from rapidsmpf.streaming.core.context import Context
 
 # Element type stored in the synthetic packed payloads. Values are wide enough
 # that any per-shuffle ``base`` offsets used by callers never collide.
@@ -202,3 +205,32 @@ def validate_partition_data(
     )
     for arr, (off, cnt) in zip(decoded, expected, strict=True):
         np.testing.assert_array_equal(arr, np.arange(off, off + cnt, dtype=_DTYPE))
+
+
+def packed_data_message(
+    context: Context, sequence_number: int, n_elements: int = 3
+) -> Message[PackedDataChunk]:
+    """Create a deterministic PackedData message for streaming tests."""
+    stream = context.br().stream_pool.get_stream()
+    chunk = PackedDataChunk.from_packed_data(
+        generate_packed_data(
+            n_elements,
+            sequence_number * 10,
+            stream,
+            context.br(),
+        ),
+        br=context.br(),
+    )
+    return Message(sequence_number, chunk)
+
+
+def validate_packed_data_message(
+    context: Context,
+    msg: Message[PackedDataChunk],
+    sequence_number: int,
+    n_elements: int = 3,
+) -> None:
+    """Validate the sequence and synthetic contents of a PackedData message."""
+    assert msg.sequence_number == sequence_number
+    packed = PackedDataChunk.from_message(msg, br=context.br()).to_packed_data()
+    validate_packed_data(packed, n_elements, sequence_number * 10)

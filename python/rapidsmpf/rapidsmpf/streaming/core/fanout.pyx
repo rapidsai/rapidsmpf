@@ -28,9 +28,10 @@ def fanout(
     The actor continuously receives messages from the input channel and forwards
     them to all output channels according to the selected fanout policy.
 
-    Each output channel receives a shallow copy of the same message; no payload
-    data is duplicated. All copies share the same underlying payload, ensuring
-    zero-copy broadcast semantics.
+    Fanout uses message copy callbacks to duplicate payloads. Bounded fanout
+    moves the original message to one output. Unbounded fanout buffers messages
+    in spillable storage so consumers can advance independently. Metadata is not
+    forwarded by this operation.
 
     Parameters
     ----------
@@ -41,10 +42,9 @@ def fanout(
     chs_out
         Output channels to which messages are broadcast.
     policy
-        The fanout policy to use. :attr:`~.FanoutPolicy.BOUNDED` can be used if all
-        output channels are being consumed by independent consumers in the
-        downstream. :attr:`~.FanoutPolicy.UNBOUNDED` can be used if the output channels
-        are being consumed by a single/ shared consumer in the downstream.
+        Use :attr:`~.FanoutPolicy.BOUNDED` only when every branch can drain
+        independently, including metadata and EOF, without depending on another
+        branch or rank. Otherwise use :attr:`~.FanoutPolicy.UNBOUNDED`.
     reservation_context
         Optional telemetry attribution token for message-copy reservations.
 
@@ -59,8 +59,8 @@ def fanout(
 
     Notes
     -----
-    Since messages are shallow-copied, releasing a payload (``release<T>()``)
-    is only valid on messages that hold exclusive ownership of the payload.
+    Consumers receive independently owned messages. Payload copying and moving
+    follow the callbacks registered by the payload type.
 
     >>> import rapidsmpf.streaming.core as streaming
     >>> with streaming.Context(...) as ctx:
