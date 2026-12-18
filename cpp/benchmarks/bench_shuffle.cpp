@@ -40,6 +40,9 @@
 #include <rapidsmpf/progress_thread.hpp>
 #include <rapidsmpf/shuffler/shuffler.hpp>
 #include <rapidsmpf/statistics.hpp>
+#include <rapidsmpf/streaming/coll/shuffler.hpp>
+#include <rapidsmpf/streaming/core/actor.hpp>
+#include <rapidsmpf/streaming/core/context.hpp>
 #include <rapidsmpf/utils/string.hpp>
 
 #include "utils/misc.hpp"
@@ -120,7 +123,7 @@ class ArgumentParser {
 
         try {
             int option;
-            while ((option = getopt(argc, argv, "hC:r:w:n:p:o:m:si:")) != -1) {
+            while ((option = getopt(argc, argv, "hC:r:w:n:p:o:m:si:a")) != -1) {
                 switch (option) {
                 case 'h':
                     {
@@ -143,6 +146,8 @@ class ArgumentParser {
                            << "  -s         Discard extracted output (skip validation)\n"
                            << "  -i <type>  Input buffer memory type "
                               "{device, pinned, host, disk} (default: device)\n"
+                           << "  -a         Shuffle with the streaming ShufflerAsync "
+                              "(default: Shuffler)\n"
                            << "  -h         Display this help message\n";
                         if (rank == 0) {
                             std::cerr << ss.str();
@@ -200,6 +205,9 @@ class ArgumentParser {
                 case 'i':
                     input_memory_type = parse_string<MemoryType>(optarg);
                     break;
+                case 'a':
+                    use_streaming = true;
+                    break;
                 case '?':
                     if (use_mpi) {
                         RAPIDSMPF_MPI(MPI_Abort(MPI_COMM_WORLD, -1));
@@ -251,6 +259,8 @@ class ArgumentParser {
         ss << "  -m " << rmm_mr << " (RMM memory resource)\n";
         ss << "  -s " << (discard_output ? "true" : "false") << " (discard output)\n";
         ss << "  -i " << input_memory_type << " (input buffer memory type)\n";
+        ss << "  -a " << (use_streaming ? "true" : "false")
+           << " (shuffle with the streaming ShufflerAsync)\n";
         comm.logger()->print(ss.str());
     }
 
@@ -263,6 +273,7 @@ class ArgumentParser {
     std::uint64_t output_partitions_per_rank{1};
     bool discard_output{false};
     MemoryType input_memory_type{MemoryType::DEVICE};
+    bool use_streaming{false};
 };
 
 void comm_barrier(std::shared_ptr<Communicator> const& comm, bool mpi_initialized) {
@@ -456,6 +467,43 @@ void validate_extracted(
     }
 }
 
+/**
+ * @brief Extract every local partition of a finished shuffle and validate the result.
+ *
+ * @return The time from @p t0 until the extraction finished.
+ */
+template <typename ShufflerT>
+Duration extract_and_validate(
+    ShufflerT& shuffler,
+    std::shared_ptr<Communicator> const& comm,
+    ArgumentParser const& args,
+    PartID total_num_partitions,
+    TimePoint t0
+) {
+    std::unordered_map<PartID, std::vector<PackedData>> extracted;
+    if (!args.discard_output) {
+        for (PartID const pid : shuffler.local_partitions()) {
+            extracted.emplace(pid, shuffler.extract(pid));
+        }
+    } else {
+        for (PartID const pid : shuffler.local_partitions()) {
+            std::ignore = shuffler.extract(pid);
+        }
+    }
+
+    RAPIDSMPF_CUDA_TRY(cudaDeviceSynchronize());
+    auto const elapsed = Clock::now() - t0;
+
+    if (!args.discard_output) {
+        validate_extracted(extracted, comm, args, total_num_partitions);
+    }
+
+    return elapsed;
+}
+
+/**
+ * @brief Shuffle with the core `Shuffler`.
+ */
 Duration run_shuffle(
     std::shared_ptr<Communicator> comm,
     ArgumentParser const& args,
@@ -470,7 +518,7 @@ Duration run_shuffle(
 
     comm_barrier(comm, mpi::is_initialized());
     RAPIDSMPF_CUDA_TRY(cudaDeviceSynchronize());
-    auto const t0_elapsed = Clock::now();
+    auto const t0 = Clock::now();
 
     for (auto& batch : batches) {
         shuffler.insert(std::move(batch));
@@ -478,25 +526,47 @@ Duration run_shuffle(
     shuffler.insert_finished();
     shuffler.wait(std::chrono::seconds{3600});
 
-    std::unordered_map<PartID, std::vector<PackedData>> extracted;
-    if (!args.discard_output) {
-        for (PartID const pid : shuffler.local_partitions()) {
-            extracted.emplace(pid, shuffler.extract(pid));
-        }
-    } else {
-        for (PartID const pid : shuffler.local_partitions()) {
-            std::ignore = shuffler.extract(pid);
-        }
-    }
+    return extract_and_validate(shuffler, comm, args, total_num_partitions, t0);
+}
 
+/**
+ * @brief Shuffle with the streaming `ShufflerAsync`, inserting the batches from an
+ * actor.
+ */
+Duration run_shuffle_streaming(
+    std::shared_ptr<streaming::Context> const& ctx,
+    std::shared_ptr<Communicator> comm,
+    ArgumentParser const& args,
+    PartID total_num_partitions,
+    std::vector<std::unordered_map<PartID, PackedData>>& batches
+) {
+    // All ranks must have destroyed the previous run's shuffler (same op_id) before
+    // any rank creates the next one.
+    comm_barrier(comm, mpi::is_initialized());
+    streaming::ShufflerAsync shuffler(
+        ctx, comm, 0, total_num_partitions, Shuffler::round_robin
+    );
+
+    comm_barrier(comm, mpi::is_initialized());
     RAPIDSMPF_CUDA_TRY(cudaDeviceSynchronize());
-    auto const elapsed = Clock::now() - t0_elapsed;
+    auto const t0 = Clock::now();
 
-    if (!args.discard_output) {
-        validate_extracted(extracted, comm, args, total_num_partitions);
-    }
+    std::vector<streaming::Actor> actors;
+    actors.push_back(
+        [](
+            streaming::ShufflerAsync& shuffler,
+            std::vector<std::unordered_map<PartID, PackedData>>& batches
+        ) -> streaming::Actor {
+            for (auto& batch : batches) {
+                shuffler.insert(std::move(batch));
+            }
+            shuffler.insert_finished();
+            co_await shuffler.wait();
+        }(shuffler, batches)
+    );
+    streaming::run_actor_network(std::move(actors));
 
-    return elapsed;
+    return extract_and_validate(shuffler, comm, args, total_num_partitions, t0);
 }
 
 }  // namespace
@@ -516,6 +586,10 @@ int main(int argc, char** argv) {
     ArgumentParser args{argc, argv, !use_bootstrap};
 
     rapidsmpf::config::Options options{rapidsmpf::config::get_environment_variables()};
+    // Measure what the shuffler needs within the memory limits: unless the environment
+    // says otherwise, nothing may overbook. With overbooking, `Shuffler::insert()` would
+    // use memory beyond the limits that a memory-limited run doesn't have.
+    options.insert_if_absent("allow_overbooking_by_default", "false");
 
     auto stats = rapidsmpf::Statistics::disabled();
     auto progress_thread = std::make_shared<rapidsmpf::ProgressThread>(stats);
@@ -568,6 +642,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // The streaming context runs the inserting actor; only needed with `-a`.
+    std::shared_ptr<streaming::Context> ctx;
+    if (args.use_streaming) {
+        ctx = std::make_shared<streaming::Context>(options, logger, br);
+    }
+
     auto const total_num_partitions = safe_cast<PartID>(
         args.output_partitions_per_rank * static_cast<std::uint64_t>(comm->nranks())
     );
@@ -590,6 +670,9 @@ int main(int argc, char** argv) {
         ss << "  Total partitions: " << total_num_partitions << "\n";
         ss << "  Local partitions: " << args.output_partitions_per_rank << "\n";
         ss << "  BufferResource configured from environment options\n";
+        ss << "  Allow overbooking by default: "
+           << (br->allow_overbooking_by_default() == AllowOverbooking::YES ? "yes" : "no")
+           << "\n";
         log->print(ss.str());
     }
 
@@ -608,7 +691,10 @@ int main(int argc, char** argv) {
 
         auto batches = generate_batches(*comm, args, total_num_partitions, stream, *br);
         auto const elapsed =
-            run_shuffle(comm, args, total_num_partitions, *br, batches).count();
+            (args.use_streaming
+                 ? run_shuffle_streaming(ctx, comm, args, total_num_partitions, batches)
+                 : run_shuffle(comm, args, total_num_partitions, *br, batches))
+                .count();
 
         std::stringstream ss;
         ss << "elapsed: " << format_duration(elapsed);
@@ -650,6 +736,7 @@ int main(int argc, char** argv) {
         .header = "Statistics (of the last run):",
     }));
 
+    ctx.reset();  // Shut down the streaming executor before finalizing MPI.
     if (!use_bootstrap) {
         RAPIDSMPF_MPI(MPI_Finalize());
     }
