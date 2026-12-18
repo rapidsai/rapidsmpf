@@ -14,6 +14,7 @@
 #include <rapidsmpf/streaming/core/leaf_actor.hpp>
 #include <rapidsmpf/streaming/core/message.hpp>
 
+#include "../utils.hpp"
 #include "base_streaming_fixture.hpp"
 
 using namespace rapidsmpf::streaming;
@@ -493,4 +494,35 @@ TEST_F(StreamingChannel, DrainDeliversEverything) {
     EXPECT_THAT(
         ctx->spillable_messages()->get_content_descriptions(), ::testing::IsEmpty()
     );
+}
+
+class StreamingChannelThreads : public BaseStreamingFixture {
+  public:
+    void SetUp() override {
+        SetUpWithThreads(4);
+    }
+};
+
+// A consumer that shuts a channel down while its producer drains the channel stops the
+// drain, however the two interleave.
+TEST_F(StreamingChannelThreads, ShutdownStopsConcurrentDrain) {
+    for (std::uint64_t i = 0; i < 2000; ++i) {
+        auto ch = ctx->create_channel();
+        auto producer = [this, ch, i]() -> Actor {
+            co_await ctx->executor()->schedule();
+            // Fails if the consumer has already shut the channel down.
+            std::ignore = co_await ch->send(Message{i, std::make_unique<int>(0), {}});
+            co_await ch->drain(ctx->executor());
+        };
+        auto consumer = [this, ch]() -> Actor {
+            co_await ctx->executor()->schedule();
+            co_await ch->shutdown();
+        };
+        run_or_abort("iteration " + std::to_string(i), [&] {
+            std::vector<Actor> actors;
+            actors.emplace_back(producer());
+            actors.emplace_back(consumer());
+            run_actor_network(std::move(actors));
+        });
+    }
 }

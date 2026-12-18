@@ -8,6 +8,7 @@
 #include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/streaming/core/channel.hpp>
 #include <rapidsmpf/streaming/core/context.hpp>
+#include <rapidsmpf/streaming/core/coro_utils.hpp>
 
 namespace rapidsmpf::streaming {
 
@@ -120,11 +121,15 @@ Actor Channel::drain(std::shared_ptr<CoroThreadPoolExecutor> executor) {
 }
 
 Actor Channel::shutdown() {
-    coro_results(co_await coro::when_all(metadata_.shutdown(), rb_.shutdown()));
+    coro_results(
+        co_await coro::when_all(
+            shutdown_coro_container(metadata_), shutdown_coro_container(rb_)
+        )
+    );
 }
 
 Actor Channel::shutdown_metadata() {
-    return metadata_.shutdown();
+    return shutdown_coro_container(metadata_);
 }
 
 bool Channel::empty() const noexcept {

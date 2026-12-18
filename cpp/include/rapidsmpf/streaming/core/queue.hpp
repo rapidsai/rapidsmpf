@@ -169,7 +169,9 @@ class BoundedQueue {
      * @return A coroutine representing the shutdown.
      */
     [[nodiscard]] coro::task<void> shutdown() {
-        coro_results(co_await coro::when_all(q_.shutdown(), semaphore_.shutdown()));
+        coro_results(
+            co_await coro::when_all(shutdown_coro_container(q_), semaphore_.shutdown())
+        );
     }
 
     /**
