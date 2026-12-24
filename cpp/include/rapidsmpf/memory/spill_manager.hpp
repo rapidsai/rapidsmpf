@@ -46,8 +46,8 @@ class SpillManager {
      * `spill_to_make_headroom()`.
      *
      * Spill functions must not capture owning references to the `BufferResource` that
-     * owns this `SpillManager`, either directly or indirectly through objects that
-     * allocate from `BufferResource::device_mr()`. Doing so creates a reference cycle:
+     * owns this `SpillManager`, either directly or indirectly through objects that hold
+     * buffers of the `BufferResource`. Doing so creates a reference cycle:
      *
      * `BufferResource -> SpillManager -> SpillFunction -> BufferResource`
      *

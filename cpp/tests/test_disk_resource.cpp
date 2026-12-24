@@ -681,6 +681,50 @@ TEST_F(DiskResourceTest, DiskBufferRelocateFailureLeavesBufferUnchanged) {
     EXPECT_TRUE(std::filesystem::is_empty(other_disk->directory()));
 }
 
+// A disk buffer keeps the buffer resource of its disk resource alive, also after it is
+// relocated to another one.
+TEST_F(DiskResourceTest, DiskBufferKeepsItsBufferResourceAlive) {
+    for (std::string const how : {"create", "adopt", "relocate", "move"}) {
+        auto other_br = make_other_br();
+        auto other_disk = other_br->disk_resource();
+        std::weak_ptr<BufferResource> other_weak = other_br;
+
+        std::unique_ptr<DiskBuffer> buffer;
+        if (how == "create") {
+            buffer = std::make_unique<DiskBuffer>(std::move(other_disk), 0, stream_);
+        } else if (how == "adopt") {
+            auto const path = DiskBuffer{disk_, 0, stream_}.release();
+            buffer = std::make_unique<DiskBuffer>(std::move(other_disk), path, stream_);
+        } else if (how == "relocate") {
+            buffer = std::make_unique<DiskBuffer>(disk_, 0, stream_);
+            buffer->relocate(std::move(other_disk));
+        } else {
+            DiskBuffer moved_from{std::move(other_disk), 0, stream_};
+            buffer = std::make_unique<DiskBuffer>(std::move(moved_from));
+        }
+        other_br.reset();
+        EXPECT_FALSE(other_weak.expired()) << how;
+        buffer.reset();
+        EXPECT_TRUE(other_weak.expired()) << how;
+    }
+}
+
+// Relocating to a disk resource whose buffer resource is gone throws, and leaves the
+// buffer and its backing file unchanged.
+TEST_F(DiskResourceTest, DiskBufferRelocateToDestroyedBufferResourceThrows) {
+    auto other_br = make_other_br();
+    auto other_disk = other_br->disk_resource();
+    other_br.reset();
+
+    DiskBuffer buffer{disk_, 0, stream_};
+    auto const path = buffer.path();
+    EXPECT_THROW(buffer.relocate(other_disk), std::bad_weak_ptr);
+    EXPECT_EQ(buffer.disk_resource(), disk_);
+    EXPECT_EQ(buffer.path(), path);
+    EXPECT_TRUE(std::filesystem::exists(path));
+    EXPECT_TRUE(std::filesystem::is_empty(other_disk->directory()));
+}
+
 TEST_F(DiskResourceTest, AdoptKeepsOwnedFileAndRelocatesForeignFile) {
     auto const pattern = make_pattern(1024);
 
