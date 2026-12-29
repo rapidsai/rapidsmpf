@@ -488,7 +488,8 @@ std::unique_ptr<Buffer> BufferResource::move(
             HostBuffer::from_host_device_buffer(std::move(data), stream)
         ),
         stream,
-        MemoryType::PINNED_HOST
+        MemoryType::PINNED_HOST,
+        Buffer::ReadyImmediately::NO
     ));
     ret->spill_track_token_ = std::move(spill_token);
     return ret;
