@@ -215,6 +215,84 @@ TEST_P(PinnedResource, from_rmm_device_buffer) {
     EXPECT_NO_THROW(test_buffer(std::move(buffer), source_data));
 }
 
+TEST_P(PinnedResource, from_host_device_buffer) {
+    const std::size_t buffer_size = GetParam();
+    auto source_data = random_vector<std::uint8_t>(0, buffer_size);
+
+    // Create a pinned buffer holding the source data.
+    auto pinned = std::make_unique<rapidsmpf::HostDeviceBuffer>(
+        stream, *mr, source_data.data(), source_data.data() + source_data.size()
+    );
+    auto const* ptr = pinned->data();
+
+    auto buffer =
+        rapidsmpf::HostBuffer::from_host_device_buffer(std::move(pinned), stream);
+
+    // Zero-copy: the HostBuffer views the original allocation.
+    EXPECT_EQ(reinterpret_cast<void const*>(buffer.data()), ptr);
+    EXPECT_NO_THROW(test_buffer(std::move(buffer), source_data));
+}
+
+TEST(PinnedResource, from_host_device_buffer_stream_ordering) {
+    if (!rapidsmpf::is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "PinnedMemoryResource is not supported";
+    }
+    auto br = rapidsmpf::BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(), rapidsmpf::PinnedPoolProperties{}
+    );
+    auto mr = br->try_pinned_mr();
+    rmm::cuda_stream stream_a;
+    rmm::cuda_stream stream_b;
+    rmm::cuda_stream stream_c;
+    constexpr std::size_t size = 1 << 20;
+
+    // Fill the pinned buffer asynchronously on stream A, without synchronizing.
+    auto pinned =
+        std::make_unique<rapidsmpf::HostDeviceBuffer>(stream_a, *mr, size, cuda::no_init);
+    RAPIDSMPF_CUDA_TRY(cudaMemsetAsync(pinned->data(), 0xAB, size, stream_a.value()));
+
+    // The new stream B must be ordered after the fill on A.
+    auto buffer =
+        rapidsmpf::HostBuffer::from_host_device_buffer(std::move(pinned), stream_b);
+    EXPECT_EQ(buffer.stream().get(), stream_b.value());
+    EXPECT_EQ(buffer.copy_to_uint8_vector(), std::vector<std::uint8_t>(size, 0xAB));
+
+    buffer.set_stream(stream_c);  // Switch to stream C; the memory must be freed on C.
+    buffer.deallocate_async();
+    EXPECT_TRUE(buffer.empty());
+    stream_c.synchronize();
+}
+
+TEST(PinnedResource, from_host_device_buffer_invalid_arguments) {
+    if (!rapidsmpf::is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "PinnedMemoryResource is not supported";
+    }
+    auto br = rapidsmpf::BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(), rapidsmpf::PinnedPoolProperties{}
+    );
+    auto mr = br->try_pinned_mr();
+    cuda::stream_ref const valid{cudaStreamLegacy};
+    cuda::stream_ref const invalid{cuda::invalid_stream};
+
+    EXPECT_THROW(
+        std::ignore = rapidsmpf::HostBuffer::from_host_device_buffer(
+            std::make_unique<rapidsmpf::HostDeviceBuffer>(valid, *mr, 8, cuda::no_init),
+            invalid
+        ),
+        std::invalid_argument
+    );
+    EXPECT_THROW(
+        std::ignore = rapidsmpf::HostBuffer::from_host_device_buffer(nullptr, valid),
+        std::invalid_argument
+    );
+
+    // An empty buffer is accepted and stays empty.
+    auto empty = rapidsmpf::HostBuffer::from_host_device_buffer(
+        std::make_unique<rapidsmpf::HostDeviceBuffer>(valid, *mr, 0, cuda::no_init), valid
+    );
+    EXPECT_TRUE(empty.empty());
+}
+
 TEST(PinnedResource, equality) {
     if (!rapidsmpf::is_pinned_memory_resources_supported()) {
         GTEST_SKIP() << "PinnedMemoryResource is not supported";

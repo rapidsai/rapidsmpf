@@ -23,6 +23,7 @@
 #include <rapidsmpf/disk/disk_resource.hpp>
 #include <rapidsmpf/error.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
+#include <rapidsmpf/memory/cuda_memcpy_async.hpp>
 #include <rapidsmpf/memory/host_buffer.hpp>
 #include <rapidsmpf/memory/host_memory_resource.hpp>
 #include <rapidsmpf/memory/resource_types.hpp>
@@ -398,7 +399,9 @@ std::unique_ptr<Buffer> BufferResource::allocate(
         break;
     case MemoryType::DEVICE:
         ret = std::unique_ptr<Buffer>(new Buffer(
-            std::make_unique<rmm::device_buffer>(size, stream, device_mr()),
+            std::make_unique<cuda::device_buffer<std::uint8_t>>(
+                stream, device_mr(), size, cuda::no_init
+            ),
             MemoryType::DEVICE
         ));
         break;
@@ -456,6 +459,53 @@ std::unique_ptr<Buffer> BufferResource::move(
         ret->spill_track_token_ = std::move(spill_token);
         return ret;
     }
+
+    // Device memory: copy into a `cuda::device_buffer` on `stream`.
+    auto const size = data->size();
+    StreamOrderedTiming timing{stream, statistics_};
+    auto const* src = static_cast<std::uint8_t const*>(data->data());
+    auto dst = std::make_unique<cuda::device_buffer<std::uint8_t>>(
+        stream, device_mr(), src, src + size
+    );
+    statistics_->record_copy(
+        MemoryType::DEVICE, MemoryType::DEVICE, size, std::move(timing)
+    );
+    // `data` is freed on `stream` (set above), after the copy.
+    return std::unique_ptr<Buffer>(new Buffer(std::move(dst), MemoryType::DEVICE));
+}
+
+std::unique_ptr<Buffer> BufferResource::move(
+    std::unique_ptr<HostDeviceBuffer> data,
+    cuda::stream_ref stream,
+    std::shared_ptr<SpillTrackToken> spill_token
+) {
+    RAPIDSMPF_EXPECTS(data != nullptr, "data cannot be null", std::invalid_argument);
+    RAPIDSMPF_EXPECTS(
+        stream != cuda::invalid_stream, "stream must be valid", std::invalid_argument
+    );
+    auto ret = std::unique_ptr<Buffer>(new Buffer(
+        std::make_unique<HostBuffer>(
+            HostBuffer::from_host_device_buffer(std::move(data), stream)
+        ),
+        stream,
+        MemoryType::PINNED_HOST,
+        Buffer::ReadyImmediately::NO
+    ));
+    ret->spill_track_token_ = std::move(spill_token);
+    return ret;
+}
+
+std::unique_ptr<Buffer> BufferResource::move(
+    std::unique_ptr<cuda::device_buffer<std::uint8_t>> data, cuda::stream_ref stream
+) {
+    RAPIDSMPF_EXPECTS(data != nullptr, "data cannot be null", std::invalid_argument);
+    RAPIDSMPF_EXPECTS(
+        stream != cuda::invalid_stream, "stream must be valid", std::invalid_argument
+    );
+    if (data->size() > 0) {
+        cuda_stream_join(stream, data->stream());
+    }
+    data->set_stream(stream);
     return std::unique_ptr<Buffer>(new Buffer(std::move(data), MemoryType::DEVICE));
 }
 
@@ -570,6 +620,22 @@ std::unique_ptr<Buffer> BufferResource::ensure_memory_type(
 }
 
 std::unique_ptr<rmm::device_buffer> BufferResource::move_to_device_buffer(
+    std::unique_ptr<Buffer> buffer, MemoryReservation& reservation
+) {
+    auto src = move_to_cuda_device_buffer(std::move(buffer), reservation);
+    auto const stream = src->stream();
+    auto const size = src->size();
+    StreamOrderedTiming timing{stream, statistics_};
+    auto ret = std::make_unique<rmm::device_buffer>(size, stream, device_mr());
+    RAPIDSMPF_CUDA_TRY(cuda_memcpy_async(ret->data(), src->data(), size, stream));
+    statistics_->record_copy(
+        MemoryType::DEVICE, MemoryType::DEVICE, size, std::move(timing)
+    );
+    return ret;  // `src` is freed on `stream`, after the copy.
+}
+
+std::unique_ptr<cuda::device_buffer<std::uint8_t>>
+BufferResource::move_to_cuda_device_buffer(
     std::unique_ptr<Buffer> buffer, MemoryReservation& reservation
 ) {
     RAPIDSMPF_EXPECTS(

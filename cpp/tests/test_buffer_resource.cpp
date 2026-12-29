@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cuda/buffer>
 #include <cuda/memory_resource>
 #include <cuda/stream>
 
@@ -88,6 +89,147 @@ TEST(BufferResource, MoveDefaultConstructedDeviceBuffer) {
     EXPECT_EQ(buffer->size, 0U);
     EXPECT_EQ(buffer->stream().get(), stream.get());
     EXPECT_NO_THROW(buffer->latest_write_event().host_wait());
+}
+
+namespace {
+
+std::vector<std::uint8_t> fill_pattern(
+    void* dev, std::size_t n, cuda::stream_ref stream
+) {
+    std::vector<std::uint8_t> h(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        h[i] = static_cast<std::uint8_t>(i * 7 + 3);
+    }
+    RAPIDSMPF_CUDA_TRY(cuda_memcpy_async(dev, h.data(), n, stream));
+    return h;
+}
+
+std::vector<std::uint8_t> read_back(
+    void const* dev, std::size_t n, cuda::stream_ref stream
+) {
+    std::vector<std::uint8_t> h(n);
+    RAPIDSMPF_CUDA_TRY(cuda_memcpy_async(h.data(), dev, n, stream));
+    stream.sync();
+    return h;
+}
+
+}  // namespace
+
+TEST(BufferResource, AllocateDeviceHoldsCudaDeviceBuffer) {
+    StreamPool stream_pool{1};
+    auto stream = stream_pool.get_stream();
+    auto br = BufferResource::create(rmm::mr::get_current_device_resource_ref());
+    auto [res, _] = br->reserve(MemoryType::DEVICE, 1024, AllowOverbooking::YES);
+    auto buf = br->make_buffer(1024, stream, res);
+    EXPECT_EQ(buf->mem_type(), MemoryType::DEVICE);
+    auto const& storage = buf->get_storage<Buffer::DeviceBufferT>();
+    ASSERT_NE(storage, nullptr);
+    EXPECT_EQ(storage->size(), 1024U);
+}
+
+TEST(BufferResource, NativeMoveAndReleaseAreZeroCopy) {
+    StreamPool stream_pool{2};
+    auto stream = stream_pool.get_stream();
+    auto br = BufferResource::create(rmm::mr::get_current_device_resource_ref());
+    constexpr std::size_t n = 4096;
+
+    auto src = std::make_unique<cuda::device_buffer<std::uint8_t>>(
+        stream, br->device_mr(), n, cuda::no_init
+    );
+    auto const* ptr = src->data();
+    auto expected = fill_pattern(src->data(), n, stream);
+
+    auto buf = br->move(std::move(src), stream);
+    EXPECT_EQ(buf->mem_type(), MemoryType::DEVICE);
+    EXPECT_EQ(buf->size, n);
+    buf->latest_write_event().host_wait();
+    EXPECT_EQ(reinterpret_cast<void const*>(buf->data()), ptr);
+
+    auto [res, _] = br->reserve(MemoryType::DEVICE, n, AllowOverbooking::YES);
+    auto out = br->move_to_cuda_device_buffer(std::move(buf), res);
+    EXPECT_EQ(out->data(), ptr);
+    EXPECT_EQ(read_back(out->data(), n, out->stream()), expected);
+
+    EXPECT_THROW(
+        std::ignore =
+            br->move(std::unique_ptr<cuda::device_buffer<std::uint8_t>>{}, stream),
+        std::invalid_argument
+    );
+}
+
+TEST(BufferResource, RmmShimsCopyDeviceMemoryAndRecordStats) {
+    StreamPool stream_pool{1};
+    auto stream = stream_pool.get_stream();
+    auto stats = Statistics::create();
+    rmm::mr::cuda_memory_resource mr_cuda;
+    auto br = BufferResource::create(
+        mr_cuda,
+        PinnedMemoryDisabled,
+        {},
+        std::nullopt,
+        std::make_shared<StreamPool>(1),
+        stats
+    );
+    constexpr std::size_t n = 4096;
+
+    // rmm -> Buffer: different pointer, same bytes.
+    auto rmm_buf = std::make_unique<rmm::device_buffer>(n, stream, br->device_mr());
+    auto const* rmm_ptr = rmm_buf->data();
+    auto expected = fill_pattern(rmm_buf->data(), n, stream);
+    auto buf = br->move(std::move(rmm_buf), stream);
+    EXPECT_EQ(buf->mem_type(), MemoryType::DEVICE);
+    buf->latest_write_event().host_wait();
+    EXPECT_NE(reinterpret_cast<void const*>(buf->data()), rmm_ptr);
+    EXPECT_EQ(read_back(buf->data(), n, stream), expected);
+
+    // Buffer -> rmm: different pointer, same bytes.
+    auto const* buf_ptr = buf->data();
+    auto [res, _] = br->reserve(MemoryType::DEVICE, n, AllowOverbooking::YES);
+    auto out = br->move_to_device_buffer(std::move(buf), res);
+    EXPECT_NE(static_cast<void const*>(out->data()), static_cast<void const*>(buf_ptr));
+    EXPECT_EQ(read_back(out->data(), n, out->stream()), expected);
+
+    stream.sync();
+    EXPECT_EQ(stats->get_stat("copy-device-to-device-bytes").value(), 2.0 * n);
+}
+
+TEST(BufferResource, RmmShimKeepsPinnedMemoryZeroCopy) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "pinned memory not supported";
+    }
+    StreamPool stream_pool{1};
+    auto stream = stream_pool.get_stream();
+    auto br = BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(), PinnedPoolProperties{}
+    );
+    auto rmm_buf = std::make_unique<rmm::device_buffer>(1024, stream, br->pinned_mr());
+    auto const* ptr = rmm_buf->data();
+    auto buf = br->move(std::move(rmm_buf), stream);
+    EXPECT_EQ(buf->mem_type(), MemoryType::PINNED_HOST);
+    buf->latest_write_event().host_wait();
+    EXPECT_EQ(reinterpret_cast<void const*>(buf->data()), ptr);
+}
+
+TEST(BufferResource, NativeMoveOfHostDeviceBufferIsZeroCopyPinned) {
+    if (!is_pinned_memory_resources_supported()) {
+        GTEST_SKIP() << "pinned memory not supported";
+    }
+    StreamPool stream_pool{1};
+    auto stream = stream_pool.get_stream();
+    auto br = BufferResource::create(
+        rmm::mr::get_current_device_resource_ref(), PinnedPoolProperties{}
+    );
+    auto src =
+        std::make_unique<HostDeviceBuffer>(stream, br->pinned_mr(), 1024, cuda::no_init);
+    auto const* ptr = src->data();
+    auto buf = br->move(std::move(src), stream, std::make_shared<SpillTrackToken>());
+    EXPECT_EQ(buf->mem_type(), MemoryType::PINNED_HOST);
+    buf->latest_write_event().host_wait();
+    EXPECT_EQ(reinterpret_cast<void const*>(buf->data()), ptr);
+    EXPECT_THROW(
+        std::ignore = br->move(std::unique_ptr<HostDeviceBuffer>{}, stream),
+        std::invalid_argument
+    );
 }
 
 TEST(BufferResource, InvalidStreamThrows) {
@@ -1756,6 +1898,21 @@ TEST_F(BufferSpillStatistics, DeviceMemoryCannotAdoptARecord) {
         ),
         std::invalid_argument
     );
+}
+
+TEST_F(BufferSpillStatistics, HostDeviceBufferAdoptsTheRecord) {
+    if (!pinned_available) {
+        GTEST_SKIP() << "Pinned memory not supported on this system";
+    }
+    // The token travels with the pinned data, so bringing it back to the device closes
+    // the spill.
+    auto pinned =
+        std::make_unique<HostDeviceBuffer>(stream, br->pinned_mr(), size, cuda::no_init);
+    auto buffer =
+        br->move(std::move(pinned), stream, std::make_shared<SpillTrackToken>());
+    EXPECT_EQ(samples(), 0u);
+    buffer = move(std::move(buffer), MemoryType::DEVICE);
+    EXPECT_EQ(samples(), 1u);
 }
 
 TEST_F(BufferSpillStatistics, NotRecordedForBuffersBornOffDevice) {
