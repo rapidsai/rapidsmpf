@@ -169,6 +169,18 @@ TEST_F(DiskResourceTest, RoundTrip) {
     ASSERT_TRUE(std::filesystem::remove(path));
 }
 
+// A new disk buffer is created without stream work, so it is ready while its stream
+// is still busy.
+TEST_F(DiskResourceTest, NewDiskBufferIsReadyWhileItsStreamIsBusy) {
+    auto const stream = br_->stream_pool()->get_stream();
+    StreamBlocker const blocker{stream};
+
+    auto [reservation, _] = br_->reserve(MemoryType::DISK, 1024, AllowOverbooking::YES);
+    auto buffer = br_->make_buffer(1024, stream, reservation);
+    EXPECT_EQ(buffer->mem_type(), MemoryType::DISK);
+    EXPECT_TRUE(buffer->is_latest_write_done());
+}
+
 TEST_F(DiskResourceTest, UnalignedOffsetRoundTrip) {
     auto const path = test_path("unaligned");
     auto const pattern = make_pattern(16 * 1024);

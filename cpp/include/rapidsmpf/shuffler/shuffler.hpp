@@ -209,20 +209,11 @@ class Shuffler {
     /**
      * @brief Insert a bunch of packed (serialized) chunks into the shuffle.
      *
-     * Chunks for partitions owned by another rank that are not in a memory type that
-     * can be sent, such as disk-backed chunks, are moved with
-     * `BufferResource::ensure_memory_type()` first, which may block.
-     *
      * @note Concurrent insertion by multiple threads is supported, the caller must ensure
      * that `insert_finished()` is called _after_ all `insert()` calls have completed.
      *
      * @param chunks A map of partition IDs and their packed chunks. Successfully
-     * inserted and empty entries are erased. If moving a remote entry to sendable
-     * memory throws, the map contains that intact entry and entries not yet processed,
-     * so it can be retried.
-     *
-     * @throws rapidsmpf::reservation_error If a chunk must be moved, no memory is
-     * available, and overbooking is not allowed.
+     * inserted and empty entries are erased.
      */
     void insert(std::unordered_map<PartID, PackedData>&& chunks);
 
@@ -250,6 +241,11 @@ class Shuffler {
      * @note When the buffer resource has a disk resource, chunks spilled under memory
      * pressure may be stored on disk, so extracted chunks may be disk-backed. Use
      * `unspill_partitions()` to move them back to device memory.
+     *
+     * @note Under memory pressure, the shuffler currently spills received partitions
+     * with the highest partition IDs first, so extracting partitions in ascending
+     * partition ID order tends to perform best. This order is not guaranteed and may
+     * change.
      *
      * @param pid The ID of the partition to extract.
      * @return A vector of PackedData chunks associated with the partition.

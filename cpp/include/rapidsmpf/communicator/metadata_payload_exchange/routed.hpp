@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -17,6 +18,8 @@
 #include <rapidsmpf/communicator/metadata_payload_exchange/core.hpp>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
+#include <rapidsmpf/memory/reservation_events.hpp>
+#include <rapidsmpf/memory/spill_manager.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
@@ -60,6 +63,34 @@ class Route;
  * Messages sent to a peer are received by that peer in the order they were sent. No
  * ordering is guaranteed between messages to or from different peers.
  *
+ * A payload of any memory type can be sent, and the receive buffer allocator may return
+ * any memory type. If no route can move the payload between those memory types, the
+ * exchange stages it: on the sender, it copies the payload into a memory type the route
+ * takes, and on the receiver, it receives the payload into a memory type the route can
+ * write and copies it into the allocated receive buffer. The copies run on the copy
+ * worker of the buffer resource (`BufferResource::copy_worker()`), not on the thread
+ * calling `progress()`. A message to a peer waits until all earlier messages to that
+ * peer have been sent, so a staged message delays the later messages to its peer, but
+ * not the messages to other peers. The worker runs one copy at a time for all users of
+ * the buffer resource, so a slow copy, such as a large disk read, delays the staging
+ * copies of every peer and every exchange.
+ *
+ * Staging buffers are reserved in the least preferred memory type that fits. If none
+ * fits, the exchange asks the spill manager for headroom (see
+ * `SpillManager::HeadroomRequester`) and retries on later calls to `progress()`:
+ * - On the sender, if no staging buffer is reserved within `allocation_timeout`, the
+ *   oldest waiting message is forced: its staging buffer is reserved in the least
+ *   preferred memory type, overbooking memory.
+ * - On the receiver, the staging buffer is part of the receive buffer allocation: with
+ *   `AllocationMode::MAY_FAIL`, the allocated receive buffer is kept while the staging
+ *   buffer is retried, and only a forced allocation overbooks it. If only the staging
+ *   buffer is forced, the receive buffer doesn't count as forced for
+ *   `ReceiveBufferPolicy::on_forced_receive`.
+ *
+ * A forced staging buffer throws `rapidsmpf::reservation_error` from `progress()` if the
+ * buffer resource doesn't allow overbooking. Like an exception from a staging copy, this
+ * is a fatal, unrecoverable error.
+ *
  * Receive buffers are allocated with `ReceiveBufferPolicy::allocate`, which is called
  * on the thread calling `progress()` and must not block or spill:
  * - The order in which receive buffers are allocated is unspecified. Only the delivery
@@ -75,9 +106,6 @@ class Route;
  *   afterwards. Only one message is forced per timeout. The timeout measures time
  *   without any successful allocation, not how long a single message has waited, so
  *   a message can wait longer while other allocations keep succeeding.
- * - The allocator must return a buffer in a memory type the route can write into,
- *   which every type in `ADDRESSABLE_MEMORY_TYPES` is. Otherwise, `progress()` throws
- *   `std::invalid_argument`.
  *
  * A forced receive buffer may overbook memory. If
  * `ReceiveBufferPolicy::on_forced_receive` is set, it is called on the thread calling
@@ -112,6 +140,8 @@ class RoutedMetadataPayloadExchange {
      * @param allocation_timeout Progress timeout for receive buffer allocations.
      * @param br Buffer resource passed to the functions of @p receive_buffer_policy, and
      * whose statistics track communication operations. Must not be `nullptr`.
+     * @param reservation_context The context of the staging buffer reservations and of
+     * the spills they request.
      *
      * @throws std::out_of_range If a peer is not a rank of @p comm.
      * @throws std::invalid_argument If @p peers contains the calling rank or duplicates,
@@ -123,7 +153,8 @@ class RoutedMetadataPayloadExchange {
         std::vector<Rank> peers,
         ReceiveBufferPolicy receive_buffer_policy,
         Duration allocation_timeout,
-        BufferResource* br
+        BufferResource* br,
+        ReservationContext reservation_context = {}
     );
 
     RoutedMetadataPayloadExchange(RoutedMetadataPayloadExchange const&) = delete;
@@ -135,16 +166,17 @@ class RoutedMetadataPayloadExchange {
     /**
      * @brief Destructor.
      *
-     * Logs a warning if the exchange is not finished and idle.
+     * Waits for the staging copies in flight to finish. Logs a warning if the exchange
+     * is not finished and idle.
      */
     ~RoutedMetadataPayloadExchange() noexcept;
 
     /**
      * @brief Get the memory types of payloads that can be sent to a remote rank.
      *
-     * Callers must only send payloads in one of these memory types. The result
-     * includes at least `ADDRESSABLE_MEMORY_TYPES`, is fixed at construction, and this
-     * method may be called from any thread.
+     * Callers must only send payloads in one of these memory types. Currently, these
+     * are all memory types (`MEMORY_TYPES`), since payloads are staged when needed. The
+     * result is fixed at construction, and this method may be called from any thread.
      *
      * @param dst The destination rank.
      * @return The sendable memory types in decreasing order of preference.
@@ -159,6 +191,10 @@ class RoutedMetadataPayloadExchange {
      * @throw std::invalid_argument if the destination is not a peer or the message's
      * payload is not in `sendable_memory_types()` of its destination.
      * @throw std::overflow_error if the exchange would exceed 2^32 sent messages.
+     * @throw std::exception Any exception thrown by a staging copy of an earlier
+     * message, for example `std::runtime_error` if a disk payload can't be read. This is
+     * a fatal, unrecoverable error, and later calls to `send()` and `progress()` throw it
+     * again.
      */
     void send(std::unique_ptr<Message> message);
 
@@ -172,6 +208,10 @@ class RoutedMetadataPayloadExchange {
      * @throw std::invalid_argument if a destination is not a peer or a message's
      * payload is not in `sendable_memory_types()` of its destination.
      * @throw std::overflow_error if the exchange would exceed 2^32 sent messages.
+     * @throw std::exception Any exception thrown by a staging copy of an earlier
+     * message, for example `std::runtime_error` if a disk payload can't be read. This is
+     * a fatal, unrecoverable error, and later calls to `send()` and `progress()` throw it
+     * again.
      */
     void send(std::vector<std::unique_ptr<Message>>&& messages);
 
@@ -182,11 +222,12 @@ class RoutedMetadataPayloadExchange {
      * transfers, and completes sends. Completed messages are returned by `recv()` and
      * `release_sent()`.
      *
-     * Any exception thrown by the receive buffer allocator propagates out of this
-     * function and is a fatal, unrecoverable error.
+     * Any exception thrown by the receive buffer allocator or by a staging copy
+     * propagates out of this function and is a fatal, unrecoverable error. A failed
+     * staging copy is thrown again by every later call.
      *
-     * @throws std::invalid_argument If the receive buffer allocator returns a buffer in a
-     * memory type the route cannot write into.
+     * @throws rapidsmpf::reservation_error If a staging buffer is forced and the buffer
+     * resource doesn't allow overbooking.
      * @throws std::runtime_error If the receive buffer allocator returns `nullptr` with
      * `AllocationMode::MUST_SUCCEED`.
      * @throws std::logic_error If `on_forced_receive` returns `nullptr`, or if received
@@ -220,6 +261,10 @@ class RoutedMetadataPayloadExchange {
      *
      * Sends a termination marker to every peer, telling it how many messages to expect.
      * After this, `send()` must not be called. Calling it again has no effect.
+     *
+     * The termination marker is sent right away, so it can arrive before messages that
+     * are still waiting to be staged or sent. The peer keeps receiving until it has all
+     * the messages the termination marker counts.
      */
     void finish();
 
@@ -247,6 +292,26 @@ class RoutedMetadataPayloadExchange {
     /// The identifier of a payload transfer, see `Route::TransferID`.
     using TransferID = std::uint64_t;
 
+    /// @brief A message to send, waiting for earlier messages to the same peer or for
+    /// its staging copy.
+    struct Outgoing {
+        std::unique_ptr<Message> message;
+        TransferID id{0};
+        std::size_t payload_size{0};
+        std::uint8_t route{0};  ///< Index into `routes_`.
+        /// Whether the payload is copied into a staging buffer before it is sent.
+        bool needs_staging{false};
+        /// The staging buffer, once reserved.
+        std::unique_ptr<Buffer> staged;
+        /// The staging copy into `staged`, once started. Shared, so a failed copy
+        /// throws again on every later call.
+        std::shared_future<void> staging;
+
+        [[nodiscard]] bool is_awaiting_staging_buffer() const {
+            return needs_staging && staged == nullptr;
+        }
+    };
+
     /// @brief A received message, waiting for its payload.
     struct Incoming {
         std::unique_ptr<Message> message;
@@ -257,6 +322,14 @@ class RoutedMetadataPayloadExchange {
         std::uint64_t arrival{0};  ///< Local arrival order, used to pick the oldest.
         /// Whether the receive buffer was allocated by forcing progress.
         bool forced_allocation{false};
+        /// The allocated receive buffer, if the payload is received into a staging buffer
+        /// and copied into it afterwards. Set before the staging buffer is reserved.
+        std::unique_ptr<Buffer> staged_into;
+        /// The buffer the route received the payload into, once the receive completed.
+        std::unique_ptr<Buffer> arrived;
+        /// The staging copy from `arrived` into `staged_into`, once started. Shared, so
+        /// a failed copy throws again on every later call.
+        std::shared_future<void> staging;
 
         [[nodiscard]] bool is_awaiting_buffer() const {
             return payload_size > 0 && message->data() == nullptr;
@@ -273,6 +346,8 @@ class RoutedMetadataPayloadExchange {
 
     /// @brief The communication state of a single peer.
     struct PeerState {
+        // Messages to send, in order.
+        std::deque<Outgoing> outgoing;
         // Received messages waiting for their payload receive to start, in order.
         std::deque<Incoming> incoming;
         // Messages whose payload receive has started, in order.
@@ -295,11 +370,25 @@ class RoutedMetadataPayloadExchange {
         }
 
         [[nodiscard]] bool io_idle() const noexcept {
-            return incoming.empty() && in_transit.empty() && retained.empty();
+            return outgoing.empty() && incoming.empty() && in_transit.empty()
+                   && retained.empty();
         }
     };
 
     [[nodiscard]] std::uint8_t select_route(MemoryType input) const;
+    [[nodiscard]] std::unique_ptr<Buffer> allocate_staging(
+        std::size_t size,
+        std::span<MemoryType const> accepted,
+        AllocationMode mode,
+        SpillManager::HeadroomRequester& requester
+    );
+    [[nodiscard]] std::shared_future<void> submit_staging_copy(
+        Buffer& dst, Buffer const& src, std::size_t size
+    );
+    void start_sends();
+    [[nodiscard]] bool try_attach_staging_buffer(Outgoing& out, AllocationMode mode);
+    void force_staging_progress_if_stalled();
+    void send_outgoing(Rank dst, Outgoing& out);
     void receive_metadata();
     void start_payload_receives();
     [[nodiscard]] bool try_attach_receive_buffer(Incoming& incoming, AllocationMode mode);
@@ -313,14 +402,13 @@ class RoutedMetadataPayloadExchange {
     ReceiveBufferPolicy receive_buffer_policy_;
     Duration const allocation_timeout_;
     BufferResource* br_;
+    ReservationContext reservation_context_;
     std::shared_ptr<Statistics> statistics_;
 
     // The routes, in order of preference. The trailer of a message holds the index
     // of the route of its payload.
     std::vector<std::unique_ptr<Route>> routes_;
     // The memory types payloads can be sent in, in decreasing order of preference.
-    std::vector<MemoryType> sendable_memory_types_;
-
     std::unordered_map<Rank, PeerState> peers_;
 
     // Receive buffer allocation state:
@@ -331,6 +419,15 @@ class RoutedMetadataPayloadExchange {
     std::size_t total_awaiting_buffer_{0};
     std::optional<Clock::time_point> allocation_stall_start_{};
     std::uint64_t next_arrival_{0};
+    SpillManager::HeadroomRequester receive_headroom_{};
+
+    // Send staging buffer allocation state, like the receive buffer allocation state:
+    // - `total_awaiting_staging_`: messages waiting for a staging buffer.
+    // - `staging_stall_start_`: start of the current period without a successful
+    //   staging buffer allocation, set while a message to send is waiting for one.
+    std::size_t total_awaiting_staging_{0};
+    std::optional<Clock::time_point> staging_stall_start_{};
+    SpillManager::HeadroomRequester send_headroom_{};
 
     // Whether `finish()` has been called.
     bool finished_{false};

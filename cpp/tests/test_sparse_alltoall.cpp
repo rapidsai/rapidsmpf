@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -166,7 +168,7 @@ TEST_F(SparseAlltoallTest, validate_constructor) {
     auto const size = comm->nranks();
     EXPECT_THROW(
         std::ignore = rapidsmpf::coll::SparseAlltoall(comm, 0, br.get(), {self}, {}),
-        std::out_of_range
+        std::invalid_argument
     );
     EXPECT_THROW(
         std::ignore = rapidsmpf::coll::SparseAlltoall(comm, 0, br.get(), {size}, {}),
@@ -174,11 +176,21 @@ TEST_F(SparseAlltoallTest, validate_constructor) {
     );
     EXPECT_THROW(
         std::ignore = rapidsmpf::coll::SparseAlltoall(comm, 0, br.get(), {}, {self}),
-        std::out_of_range
+        std::invalid_argument
     );
     EXPECT_THROW(
         std::ignore = rapidsmpf::coll::SparseAlltoall(comm, 0, br.get(), {}, {size}),
         std::out_of_range
+    );
+    EXPECT_THROW(
+        std::ignore =
+            rapidsmpf::coll::SparseAlltoall(comm, 0, br.get(), {self, self}, {self}),
+        std::invalid_argument
+    );
+    EXPECT_THROW(
+        std::ignore =
+            rapidsmpf::coll::SparseAlltoall(comm, 0, br.get(), {self}, {self, self}),
+        std::invalid_argument
     );
     if (comm->nranks() > 1) {
         auto peer = (self + 1) % size;
@@ -197,20 +209,31 @@ TEST_F(SparseAlltoallTest, validate_constructor) {
 
 class SparseAlltoallMemoryTest
     : public SparseAlltoallTest,
-      public ::testing::WithParamInterface<rapidsmpf::MemoryType> {};
+      public ::testing::WithParamInterface<std::tuple<rapidsmpf::MemoryType, bool>> {};
 
 INSTANTIATE_TEST_SUITE_P(
     SparseAlltoall,
     SparseAlltoallMemoryTest,
-    ::testing::Values(rapidsmpf::MemoryType::HOST, rapidsmpf::MemoryType::DEVICE),
+    ::testing::Combine(
+        ::testing::Values(rapidsmpf::MemoryType::HOST, rapidsmpf::MemoryType::DEVICE),
+        ::testing::Bool()
+    ),
     [](auto const& info) {
-        return info.param == rapidsmpf::MemoryType::HOST ? "host" : "device";
+        return std::string(
+                   std::get<0>(info.param) == rapidsmpf::MemoryType::HOST ? "host"
+                                                                          : "device"
+               )
+               + (std::get<1>(info.param) ? "_with_self" : "_remote");
     }
 );
 
 TEST_P(SparseAlltoallMemoryTest, basic_ring_exchange) {
     auto const& comm = GlobalEnvironment->comm_;
     auto [srcs, dsts] = ring_peers(comm);
+    if (std::get<1>(GetParam())) {
+        srcs.push_back(comm->rank());
+        dsts.push_back(comm->rank());
+    }
     int callback_count{0};
     std::mutex mutex;
     std::condition_variable cv;
@@ -222,9 +245,8 @@ TEST_P(SparseAlltoallMemoryTest, basic_ring_exchange) {
         cv.notify_one();
     });
 
-    auto const mem_type = GetParam();
-    if (!dsts.empty()) {
-        auto const dst = dsts.front();
+    auto const mem_type = std::get<0>(GetParam());
+    for (auto dst : dsts) {
         for (int i = 0; i < 3; ++i) {
             exchange.insert(
                 dst,
@@ -244,10 +266,9 @@ TEST_P(SparseAlltoallMemoryTest, basic_ring_exchange) {
         cv.wait_for(lk, std::chrono::seconds{30}, [&]() { return callback_count > 0; });
     }
     EXPECT_EQ(callback_count, 1);
-    if (!srcs.empty()) {
-        auto received = exchange.extract(srcs.front());
+    for (auto src : srcs) {
+        auto received = exchange.extract(src);
         ASSERT_EQ(received.size(), 3);
-        auto const src = srcs.front();
         for (int i = 0; i < 3; ++i) {
             EXPECT_EQ(decode_metadata(received[i]), src * 10 + i);
             EXPECT_EQ(decode_payload(received[i]), src * 100 + i);
@@ -255,9 +276,28 @@ TEST_P(SparseAlltoallMemoryTest, basic_ring_exchange) {
     }
 }
 
-TEST_F(SparseAlltoallTest, inserts_disk_backed_data) {
+// Exercise the same behavior with remote peers and with only local data.
+class SparseAlltoallPeerTest : public SparseAlltoallTest,
+                               public ::testing::WithParamInterface<bool> {
+  protected:
+    auto peers(std::shared_ptr<rapidsmpf::Communicator> const& comm) {
+        return GetParam()
+                   ? std::pair<
+                         std::vector<rapidsmpf::Rank>,
+                         std::vector<rapidsmpf::Rank>>{{comm->rank()}, {comm->rank()}}
+                   : ring_peers(comm);
+    }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    SparseAlltoall, SparseAlltoallPeerTest, ::testing::Bool(), [](auto const& info) {
+        return info.param ? "self" : "remote";
+    }
+);
+
+TEST_P(SparseAlltoallPeerTest, inserts_disk_backed_data) {
     auto const& comm = GlobalEnvironment->comm_;
-    auto [srcs, dsts] = ring_peers(comm);
+    auto [srcs, dsts] = peers(comm);
     TempDir temp_dir;
     auto disk_br = create_br(temp_dir.path());
     rapidsmpf::coll::SparseAlltoall exchange(comm, 0, disk_br.get(), srcs, dsts);
@@ -286,17 +326,22 @@ TEST_F(SparseAlltoallTest, inserts_disk_backed_data) {
         auto received = exchange.extract(src);
         ASSERT_EQ(received.size(), 3);
         for (int i = 0; i < 3; ++i) {
+            if (GetParam()) {
+                EXPECT_EQ(received[i].data->mem_type(), rapidsmpf::MemoryType::DISK);
+                received[i].data = disk_br->ensure_memory_type(
+                    std::move(received[i].data), std::array{rapidsmpf::MemoryType::HOST}
+                );
+            }
             EXPECT_EQ(decode_metadata(received[i]), src * 10 + i);
             EXPECT_EQ(decode_payload(received[i]), src * 100 + i);
         }
     }
 }
 
-// Spilling only touches the ready (fully received) chunks: after completion, a spill
-// request moves received device data to host memory without corrupting it.
-TEST_F(SparseAlltoallTest, spill_ready_chunks) {
+// Retained chunks can spill to host memory without corrupting their contents.
+TEST_P(SparseAlltoallPeerTest, spill_ready_chunks) {
     auto const& comm = GlobalEnvironment->comm_;
-    auto [srcs, dsts] = ring_peers(comm);
+    auto [srcs, dsts] = peers(comm);
     constexpr int n_messages = 3;
 
     rapidsmpf::coll::SparseAlltoall exchange(comm, 0, br.get(), srcs, dsts);
@@ -337,10 +382,10 @@ TEST_F(SparseAlltoallTest, spill_ready_chunks) {
     }
 }
 
-TEST_F(SparseAlltoallTest, payload_statistics) {
+TEST_P(SparseAlltoallPeerTest, payload_statistics) {
     auto const& comm = GlobalEnvironment->comm_;
     ClearedStatistics statistics{comm->progress_thread()->statistics()};
-    auto [srcs, dsts] = ring_peers(comm);
+    auto [srcs, dsts] = peers(comm);
     constexpr int n_messages = 3;
 
     rapidsmpf::coll::SparseAlltoall exchange(comm, 0, br.get(), srcs, dsts);
@@ -361,7 +406,7 @@ TEST_F(SparseAlltoallTest, payload_statistics) {
     exchange.insert_finished();
     exchange.wait(std::chrono::seconds{30});
 
-    if (comm->nranks() == 1) {
+    if (GetParam() || comm->nranks() == 1) {
         EXPECT_THROW(
             statistics->get_stat("sparsealltoall-payload-send"), std::out_of_range
         );
@@ -523,13 +568,13 @@ TEST_F(SparseAlltoallTest, ordered_by_sender_insertion_with_stream_reordering) {
     EXPECT_EQ(decode_payload(received[1]), src * 100 + 1);
 }
 
-TEST_F(SparseAlltoallTest, concurrent_insertions) {
+TEST_P(SparseAlltoallPeerTest, concurrent_insertions) {
     auto const& comm = GlobalEnvironment->comm_;
-    if (comm->nranks() < 2) {
+    if (!GetParam() && comm->nranks() < 2) {
         GTEST_SKIP() << "requires at least 2 ranks";
     }
 
-    auto [srcs, dsts] = ring_peers(comm);
+    auto [srcs, dsts] = peers(comm);
     rapidsmpf::coll::SparseAlltoall exchange(comm, 0, br.get(), srcs, dsts);
 
     constexpr int num_threads = 4;
@@ -604,9 +649,9 @@ TEST_F(SparseAlltoallTest, invalid_usage) {
     }
 }
 
-TEST_F(SparseAlltoallTest, tag_reuse_after_wait) {
+TEST_P(SparseAlltoallPeerTest, tag_reuse_after_wait) {
     auto const& comm = GlobalEnvironment->comm_;
-    auto [srcs, dsts] = ring_peers(comm);
+    auto [srcs, dsts] = peers(comm);
 
     for (int iteration = 0; iteration < 2; ++iteration) {
         rapidsmpf::coll::SparseAlltoall exchange(comm, 0, br.get(), srcs, dsts);
@@ -691,14 +736,14 @@ TEST_F(SparseAlltoallTest, simultaneous_different_tags) {
 
 // The reservations made by a SparseAlltoall carry the context it was constructed with:
 // the receive buffers allocated by the progress thread and the spill of received chunks.
-TEST_F(SparseAlltoallTest, reservation_context_is_recorded) {
+TEST_P(SparseAlltoallPeerTest, reservation_context_is_recorded) {
     auto const context = rapidsmpf::ReservationContextCreator{}.create();
     constexpr int n_messages = 3;
     auto const& comm = GlobalEnvironment->comm_;
-    if (comm->nranks() < 2) {
+    if (!GetParam() && comm->nranks() < 2) {
         GTEST_SKIP() << "Test requires at least 2 ranks";
     }
-    auto [srcs, dsts] = ring_peers(comm);
+    auto [srcs, dsts] = peers(comm);
 
     // Generate the payloads first, since `make_payload()` makes its own reservations
     // without a context.
@@ -791,5 +836,85 @@ TEST_F(SparseAlltoallTest, forces_receive_allocations_without_memory) {
             EXPECT_EQ(decode_metadata(received[i]), srcs.front() * 10 + i);
             EXPECT_EQ(decode_payload(received[i]), srcs.front() * 100 + i);
         }
+    }
+}
+
+TEST_F(SparseAlltoallTest, self_extract_with_pending_writes) {
+    auto const& comm = GlobalEnvironment->comm_;
+    auto const self = comm->rank();
+    rapidsmpf::coll::SparseAlltoall exchange(comm, 0, br.get(), {self}, {self});
+    auto first = make_payload(
+        0, 1, rapidsmpf::MemoryType::DEVICE, *br, br->stream_pool()->get_stream(1)
+    );
+    auto second = make_payload(
+        1, 2, rapidsmpf::MemoryType::DEVICE, *br, br->stream_pool()->get_stream(2)
+    );
+    std::vector<rapidsmpf::PackedData> received;
+    {
+        StreamBlocker blocker{first.data->stream()};
+        first.data->write_access([](std::byte* ptr, cuda::stream_ref stream) {
+            RAPIDSMPF_CUDA_TRY(cudaMemsetAsync(ptr, 0, sizeof(int), stream.get()));
+        });
+        EXPECT_FALSE(first.data->is_latest_write_done());
+        exchange.insert(self, std::move(first));
+        exchange.insert(self, std::move(second));
+        EXPECT_THROW(std::ignore = exchange.extract(self), std::logic_error);
+        exchange.insert_finished();
+        exchange.wait(std::chrono::seconds{30});
+        received = exchange.extract(self);
+        EXPECT_EQ(received.size(), 2);
+        if (received.size() == 2) {
+            // Local extraction preserves stream ordering without waiting for the write.
+            EXPECT_FALSE(received[0].data->is_latest_write_done());
+            EXPECT_EQ(decode_metadata(received[0]), 0);
+            EXPECT_EQ(decode_metadata(received[1]), 1);
+        }
+    }
+    ASSERT_EQ(received.size(), 2);
+    EXPECT_EQ(decode_payload(received[0]), 0);
+    EXPECT_EQ(decode_payload(received[1]), 2);
+    EXPECT_TRUE(exchange.extract(self).empty());
+    EXPECT_THROW(
+        exchange.insert(
+            self,
+            make_payload(
+                2, 3, rapidsmpf::MemoryType::HOST, *br, br->stream_pool()->get_stream()
+            )
+        ),
+        std::logic_error
+    );
+}
+
+TEST_F(SparseAlltoallTest, self_empty_and_unextracted_cleanup) {
+    auto const& comm = GlobalEnvironment->comm_;
+    auto const self = comm->rank();
+    auto const available = br->memory_available(rapidsmpf::MemoryType::DEVICE);
+    for (int n_messages : {0, 3}) {
+        std::atomic<int> callbacks{0};
+        {
+            rapidsmpf::coll::SparseAlltoall exchange(
+                comm, 0, br.get(), {self}, {self}, [&] { ++callbacks; }
+            );
+            for (int i = 0; i < n_messages; ++i) {
+                exchange.insert(
+                    self,
+                    make_payload(
+                        i,
+                        i,
+                        rapidsmpf::MemoryType::DEVICE,
+                        *br,
+                        br->stream_pool()->get_stream()
+                    )
+                );
+            }
+            exchange.insert_finished();
+            exchange.wait(std::chrono::seconds{30});
+            EXPECT_TRUE(eventually([&] { return callbacks.load() == 1; }));
+            if (n_messages == 0) {
+                EXPECT_TRUE(exchange.extract(self).empty());
+            }
+        }
+        EXPECT_EQ(callbacks.load(), 1);
+        EXPECT_EQ(br->memory_available(rapidsmpf::MemoryType::DEVICE), available);
     }
 }

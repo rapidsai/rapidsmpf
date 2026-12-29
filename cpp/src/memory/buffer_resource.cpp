@@ -380,17 +380,21 @@ std::unique_ptr<Buffer> BufferResource::allocate(
     std::unique_ptr<Buffer> ret;
     switch (mem_type) {
     case MemoryType::HOST:
+        // Host memory is allocated synchronously, and freed only once the stream of its
+        // previous buffer is done, so a new host buffer has no pending write.
         ret = std::unique_ptr<Buffer>(new Buffer(
             std::make_unique<HostBuffer>(size, stream, host_mr()),
             stream,
-            MemoryType::HOST
+            MemoryType::HOST,
+            Buffer::ReadyImmediately::YES
         ));
         break;
     case MemoryType::PINNED_HOST:
         ret = std::unique_ptr<Buffer>(new Buffer(
             std::make_unique<HostBuffer>(size, stream, pinned_mr()),
             stream,
-            MemoryType::PINNED_HOST
+            MemoryType::PINNED_HOST,
+            Buffer::ReadyImmediately::NO
         ));
         break;
     case MemoryType::DEVICE:
@@ -446,9 +450,12 @@ std::unique_ptr<Buffer> BufferResource::move(
         auto pinned_host_buffer = std::make_unique<HostBuffer>(
             HostBuffer::from_rmm_device_buffer(std::move(data), stream)
         );
-        auto ret = std::unique_ptr<Buffer>(
-            new Buffer(std::move(pinned_host_buffer), stream, MemoryType::PINNED_HOST)
-        );
+        auto ret = std::unique_ptr<Buffer>(new Buffer(
+            std::move(pinned_host_buffer),
+            stream,
+            MemoryType::PINNED_HOST,
+            Buffer::ReadyImmediately::NO
+        ));
         ret->spill_track_token_ = std::move(spill_token);
         return ret;
     }
@@ -662,6 +669,10 @@ std::shared_ptr<StreamPool> const& BufferResource::stream_pool() const {
 
 SpillManager& BufferResource::spill_manager() {
     return spill_manager_;
+}
+
+CopyWorker& BufferResource::copy_worker() noexcept {
+    return copy_worker_;
 }
 
 std::shared_ptr<Statistics> BufferResource::statistics() const noexcept {

@@ -11,11 +11,17 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.streaming.coll import Collective
 from rapidsmpf.streaming.coll.allgather import AllGather
 from rapidsmpf.streaming.coll.shuffler import ShufflerAsync
 from rapidsmpf.streaming.coll.sparse_alltoall import SparseAlltoall
-from rapidsmpf.testing import make_partition_data, validate_partition_data
+from rapidsmpf.testing import (
+    generate_packed_data,
+    make_partition_data,
+    validate_packed_data,
+    validate_partition_data,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -49,6 +55,13 @@ def make_sparse_alltoall(
     return SparseAlltoall(ctx, comm, op_id, srcs, dsts)
 
 
+def make_sparse_alltoall_with_self(
+    ctx: Context, comm: Communicator, op_id: int
+) -> SparseAlltoall:
+    srcs, dsts = ring_peers(comm)
+    return SparseAlltoall(ctx, comm, op_id, [*srcs, comm.rank], [*dsts, comm.rank])
+
+
 def make_allgather(ctx: Context, comm: Communicator, op_id: int) -> AllGather:
     return AllGather(ctx, comm, op_id)
 
@@ -56,11 +69,13 @@ def make_allgather(ctx: Context, comm: Communicator, op_id: int) -> AllGather:
 FACTORIES = {
     "shuffler": make_shuffler,
     "sparse_alltoall": make_sparse_alltoall,
+    "sparse_alltoall_with_self": make_sparse_alltoall_with_self,
     "allgather": make_allgather,
 }
 ASYNC_WITH_FACTORIES = {
     "shuffler": make_shuffler,
     "sparse_alltoall": make_sparse_alltoall,
+    "sparse_alltoall_with_self": make_sparse_alltoall_with_self,
 }
 
 
@@ -256,6 +271,52 @@ def test_shuffler_op_id_reuse_after_aclose(
     asyncio.run(run())
 
 
+def test_sparse_alltoall_op_id_reuse_after_aclose(
+    context: Context, comm: Communicator, stream: Stream
+) -> None:
+    srcs, dsts = ring_peers(comm)
+
+    async def exchange(base: int) -> None:
+        async with make_sparse_alltoall_with_self(context, comm, 0) as coll:
+            for dst in [*dsts, comm.rank]:
+                coll.insert(
+                    dst, generate_packed_data(1, base + comm.rank, stream, context.br())
+                )
+            await coll.insert_finished()
+            for src in [*srcs, comm.rank]:
+                results = coll.extract(src)
+                assert len(results) == 1
+                validate_packed_data(results[0], 1, base + src)
+
+    async def run() -> None:
+        await exchange(42)
+        await exchange(123)
+
+    asyncio.run(run())
+
+
+def test_sparse_alltoall_releases_unextracted_data(
+    context: Context, comm: Communicator, stream: Stream
+) -> None:
+    br = context.br()
+    available = br.memory_available(MemoryType.DEVICE)
+
+    async def wait_for_release() -> None:
+        while br.memory_available(MemoryType.DEVICE) != available:
+            await asyncio.sleep(0.001)
+
+    async def run() -> None:
+        async with make_sparse_alltoall_with_self(context, comm, 0) as coll:
+            for value in range(3):
+                coll.insert(comm.rank, generate_packed_data(1, value, stream, br))
+            await coll.insert_finished()
+        await assert_closed(coll)
+        # The C++ waiter can still own the collective while its frame unwinds.
+        await asyncio.wait_for(wait_for_release(), timeout=5)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("factory", FACTORIES.values(), ids=FACTORIES.keys())
 def test_cancelled_aclose_with_stuck_peer(
     context: Context, comm: Communicator, factory: Callable[..., Any]
@@ -327,7 +388,7 @@ def test_drop_while_waiting(
         # Each collective gets its own op_id, since rank 0 cannot tell when the
         # dropped collective has completed. If it has not completed when the context
         # shuts down, it leaks for the rest of the session and keeps its op_id on
-        # the session communicator, so no other test may use op_ids 10 to 12.
+        # the session communicator, so no other test may use op_ids 10 to 13.
         coll = factory(context, comm, op_id)
         if comm.rank == 0:
             with contextlib.suppress(TimeoutError):

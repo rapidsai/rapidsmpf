@@ -1263,9 +1263,10 @@ cdef class BufferResource:
 
         Notes
         -----
-        The buffer is stream-ordered on ``stream``, for host memory types too, so
-        a new host buffer may need its stream synchronized before host access
-        (e.g. :meth:`~rapidsmpf.memory.buffer.Buffer.host_view`).
+        The buffer is stream-ordered on ``stream``. A new pinned host buffer is
+        allocated in stream order, so it may need its stream synchronized before
+        host access (e.g. :meth:`~rapidsmpf.memory.buffer.Buffer.host_view`). A new
+        host or disk buffer is ready right away.
         """
         cdef unique_ptr[cpp_Buffer] handle
         with nogil:
