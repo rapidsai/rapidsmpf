@@ -42,7 +42,9 @@ Buffer::Buffer(
     latest_write_event_.record(stream_);
 }
 
-Buffer::Buffer(std::unique_ptr<rmm::device_buffer> device_buffer, MemoryType mem_type)
+Buffer::Buffer(
+    std::unique_ptr<cuda::device_buffer<std::uint8_t>> device_buffer, MemoryType mem_type
+)
     : size{device_buffer ? device_buffer->size() : 0},
       mem_type_{mem_type},
       storage_{std::move(device_buffer)} {
@@ -127,7 +129,7 @@ Buffer::DeviceBufferT Buffer::release_device_buffer() {
     if (auto ref = std::get_if<DeviceBufferT>(&storage_)) {
         return std::move(*ref);
     }
-    RAPIDSMPF_FAIL("Buffer doesn't hold a rmm::device_buffer");
+    RAPIDSMPF_FAIL("Buffer doesn't hold a cuda::device_buffer");
 }
 
 Buffer::HostBufferT Buffer::release_host_buffer() {

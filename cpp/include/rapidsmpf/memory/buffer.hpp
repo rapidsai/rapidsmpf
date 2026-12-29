@@ -7,15 +7,15 @@
 #include <atomic>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <variant>
 
 #include <cuda_runtime.h>
 
+#include <cuda/buffer>
 #include <cuda/stream>
-
-#include <rmm/device_buffer.hpp>
 
 #include <rapidsmpf/cuda_event.hpp>
 #include <rapidsmpf/disk/disk_buffer.hpp>
@@ -41,9 +41,9 @@ namespace rapidsmpf {
  * the most recent write has completed before the hand off. This can be done by
  * synchronizing the buffer's stream or by checking `is_latest_write_done()`.
  *
- * To obtain an `rmm::device_buffer` from a `Buffer`, first ensure that the buffer's
- * memory type is one of the types listed in `device_buffer_types` (moving the buffer if
- * necessary), then call `release_device_buffer()`.
+ * To obtain a `cuda::device_buffer<std::uint8_t>` from a `Buffer`, first ensure that the
+ * buffer's memory type is one of the types listed in `device_buffer_types` (moving the
+ * buffer if necessary), then call `release_device_buffer()`.
  *
  * @note The constructors are private. Buffers are created through `BufferResource`.
  */
@@ -60,7 +60,7 @@ class Buffer {
 
   public:
     /// @brief Storage type for a device buffer.
-    using DeviceBufferT = std::unique_ptr<rmm::device_buffer>;
+    using DeviceBufferT = std::unique_ptr<cuda::device_buffer<std::uint8_t>>;
 
     /// @brief Storage type for a host buffer.
     using HostBufferT = std::unique_ptr<HostBuffer>;
@@ -249,7 +249,7 @@ class Buffer {
      * Changes the buffer's associated stream to @p new_stream and ensures proper
      * synchronization: @p new_stream will wait for any pending work on the current
      * stream before proceeding. The underlying storage stream (e.g., the stream of
-     * an `rmm::device_buffer` or `HostBuffer`) is also updated.
+     * a `cuda::device_buffer` or `HostBuffer`) is also updated.
      *
      * @param new_stream The new CUDA stream.
      *
@@ -366,7 +366,10 @@ class Buffer {
      * @warning The caller is responsible to ensure @p mem_type is suitable for @p
      * device_buffer. An unsuitable memory type leads to an irrecoverable condition.
      */
-    Buffer(std::unique_ptr<rmm::device_buffer> device_buffer, MemoryType mem_type);
+    Buffer(
+        std::unique_ptr<cuda::device_buffer<std::uint8_t>> device_buffer,
+        MemoryType mem_type
+    );
 
     /**
      * @brief Construct a stream-ordered Buffer from a disk-backed handle.

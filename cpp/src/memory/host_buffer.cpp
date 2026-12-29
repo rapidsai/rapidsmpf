@@ -186,4 +186,41 @@ HostBuffer HostBuffer::from_rmm_device_buffer(
     };
 }
 
+HostBuffer HostBuffer::from_host_device_buffer(
+    std::unique_ptr<HostDeviceBuffer> pinned_host_buffer, cuda::stream_ref stream
+) {
+    RAPIDSMPF_EXPECTS(
+        stream != cuda::invalid_stream, "stream must be valid", std::invalid_argument
+    );
+    RAPIDSMPF_EXPECTS(
+        pinned_host_buffer != nullptr,
+        "pinned_host_buffer must not be null",
+        std::invalid_argument
+    );
+
+    // Order `stream` after pending work on the buffer's stream. An empty buffer owns
+    // no memory, so there is no work to join.
+    if (pinned_host_buffer->size() > 0) {
+        cuda_stream_join(stream, pinned_host_buffer->stream());
+    }
+    pinned_host_buffer->set_stream(stream);
+
+    // Wrap in shared_ptr so the lambda is copyable (required by std::function).
+    std::shared_ptr<HostDeviceBuffer> shared_buf = std::move(pinned_host_buffer);
+    std::span<std::byte> span{
+        reinterpret_cast<std::byte*>(shared_buf->data()), shared_buf->size()
+    };
+
+    return HostBuffer{
+        span,
+        stream,
+        // Deallocate on the HostBuffer's current stream, which `set_stream()` may
+        // have changed since construction.
+        [shared_buf_ = std::move(shared_buf)](cuda::stream_ref s) mutable {
+            shared_buf_->set_stream(s);
+            shared_buf_.reset();
+        }
+    };
+}
+
 }  // namespace rapidsmpf

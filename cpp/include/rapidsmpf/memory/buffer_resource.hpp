@@ -20,10 +20,12 @@
 #include <utility>
 #include <vector>
 
+#include <cuda/buffer>
 #include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <rmm/cuda_stream_pool.hpp>
+#include <rmm/device_buffer.hpp>
 
 #include <rapidsmpf/disk/disk_resource.hpp>
 #include <rapidsmpf/error.hpp>
@@ -707,6 +709,11 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * spilled the data. Must be null for device memory.
      * @return Unique pointer to the resulting Buffer.
      *
+     * @note Compatibility shim (deprecated). Host-accessible memory is adopted without
+     * a copy. Device memory is copied device-to-device into a new allocation, so the
+     * footprint transiently doubles; this allocation is outside any reservation.
+     * Prefer the `cuda::device_buffer` overload.
+     *
      * @throws std::invalid_argument If @p spill_token is set and @p data is not
      * host-accessible, or if @p stream is `cuda::invalid_stream`.
      */
@@ -714,6 +721,47 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
         std::unique_ptr<rmm::device_buffer> data,
         cuda::stream_ref stream,
         std::shared_ptr<SpillTrackToken> spill_token = nullptr
+    );
+
+    /**
+     * @brief Adopt a host and device accessible buffer (e.g. pinned) as a PINNED_HOST
+     * Buffer without copying.
+     *
+     * @p stream is ordered after any work pending on the buffer's current stream, and
+     * the memory is deallocated on the Buffer's stream. An empty buffer owns no memory,
+     * so no synchronization is performed.
+     *
+     * @param data Unique pointer to the buffer. Must be non-null.
+     * @param stream CUDA stream associated with the new Buffer.
+     * @param spill_token The spill token the new Buffer adopts, for a caller that
+     * spilled the data.
+     * @return Unique pointer to the resulting Buffer.
+     *
+     * @throws std::invalid_argument If @p data is null or @p stream is
+     * `cuda::invalid_stream`.
+     */
+    std::unique_ptr<Buffer> move(
+        std::unique_ptr<HostDeviceBuffer> data,
+        cuda::stream_ref stream,
+        std::shared_ptr<SpillTrackToken> spill_token = nullptr
+    );
+
+    /**
+     * @brief Adopt a `cuda::device_buffer` as a DEVICE Buffer without copying.
+     *
+     * @p stream is ordered after any work pending on the buffer's current stream, and
+     * the buffer's stream is updated to @p stream. An empty buffer owns no memory, so
+     * no synchronization is performed.
+     *
+     * @param data Unique pointer to the device buffer. Must be non-null.
+     * @param stream CUDA stream associated with the new Buffer.
+     * @return Unique pointer to the resulting Buffer.
+     *
+     * @throws std::invalid_argument If @p data is null or @p stream is
+     * `cuda::invalid_stream`.
+     */
+    std::unique_ptr<Buffer> move(
+        std::unique_ptr<cuda::device_buffer<std::uint8_t>> data, cuda::stream_ref stream
     );
 
     /**
@@ -779,11 +827,32 @@ class BufferResource : public std::enable_shared_from_this<BufferResource> {
      * @param reservation Memory reservation used if a copy is required.
      * @return A unique pointer to the resulting device buffer.
      *
+     * @note Compatibility shim (deprecated): this copies device-to-device into a new
+     * `rmm::device_buffer`. Prefer `move_to_cuda_device_buffer()`.
+     *
      * @throws std::invalid_argument If the reservation's memory type isn't device memory.
      * @throws rapidsmpf::reservation_error if the memory requirement exceeds the
      * reservation.
      */
     std::unique_ptr<rmm::device_buffer> move_to_device_buffer(
+        std::unique_ptr<Buffer> buffer, MemoryReservation& reservation
+    );
+
+    /**
+     * @brief Move a Buffer to a `cuda::device_buffer` without an extra copy.
+     *
+     * If the Buffer already resides in device memory, no copy is performed. Otherwise,
+     * the Buffer is copied to device memory using its own CUDA stream.
+     *
+     * @param buffer The buffer to move.
+     * @param reservation Memory reservation used if a copy is required.
+     * @return A unique pointer to the resulting device buffer.
+     *
+     * @throws std::invalid_argument If the reservation's memory type isn't device memory.
+     * @throws rapidsmpf::reservation_error if the memory requirement exceeds the
+     * reservation.
+     */
+    std::unique_ptr<cuda::device_buffer<std::uint8_t>> move_to_cuda_device_buffer(
         std::unique_ptr<Buffer> buffer, MemoryReservation& reservation
     );
 

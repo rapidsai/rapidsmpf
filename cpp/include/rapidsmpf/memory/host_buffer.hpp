@@ -13,6 +13,7 @@
 #include <span>
 #include <vector>
 
+#include <cuda/buffer>
 #include <cuda/memory_resource>
 #include <cuda/stream>
 
@@ -23,6 +24,15 @@
 
 namespace rapidsmpf {
 
+/**
+ * @brief A `cuda::buffer` of bytes that is both host and device accessible (e.g. pinned
+ * host memory).
+ *
+ * Stand-in for a `cuda::host_device_buffer<std::uint8_t>` alias, which CCCL doesn't
+ * provide yet.
+ */
+using HostDeviceBuffer =
+    cuda::buffer<std::uint8_t, cuda::mr::host_accessible, cuda::mr::device_accessible>;
 
 /**
  * @brief Block of host memory.
@@ -207,9 +217,31 @@ class HostBuffer {
      *
      * @warning The caller is responsible to ensure @p pinned_host_buffer is of pinned
      * host memory type. If non-pinned host buffer leads to an irrecoverable condition.
+     *
+     * @deprecated Use the `HostDeviceBuffer` overload instead. This one is kept for
+     * callers that still hold an `rmm::device_buffer`.
      */
     static HostBuffer from_rmm_device_buffer(
         std::unique_ptr<rmm::device_buffer> pinned_host_buffer, cuda::stream_ref stream
+    );
+
+    /**
+     * @brief Construct a `HostBuffer` by taking ownership of a `HostDeviceBuffer`.
+     *
+     * No copy is performed. @p stream is ordered after any work pending on the
+     * buffer's stream, and the memory is deallocated on the `HostBuffer`'s stream.
+     * An empty buffer owns no memory, so no synchronization is performed.
+     *
+     * @param pinned_host_buffer Host and device accessible buffer to take ownership of.
+     * @param stream CUDA stream to associate with this buffer.
+     *
+     * @return A new `HostBuffer` owning the buffer's memory.
+     *
+     * @throws std::invalid_argument if @p pinned_host_buffer is null or @p stream is
+     * `cuda::invalid_stream`.
+     */
+    static HostBuffer from_host_device_buffer(
+        std::unique_ptr<HostDeviceBuffer> pinned_host_buffer, cuda::stream_ref stream
     );
 
   private:
